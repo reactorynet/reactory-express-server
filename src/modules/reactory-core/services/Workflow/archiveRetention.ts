@@ -121,14 +121,32 @@ export function asPositiveIntegerParam(value: unknown, name: string): number {
   return parsed;
 }
 
-/** Resolve the archive workflow's window: explicit override → env → default (30). */
+/**
+ * Resolve the archive workflow's window: `max(explicit override, env ?? default)`.
+ *
+ * The override may only make the check STRICTER. If a caller could lower it,
+ * `archiveWindowDays: 1` with `olderThanDays: 2` would pass the C1 assertion and
+ * the purge would delete last month's bucket — the assertion it is supposed to
+ * be governed by would be switched off by the very parameter that documents
+ * "raising it can only make the purge more careful".
+ *
+ * The value that governs is the ONE RUNNING CONFIGURATION (`env`), or the
+ * built-in default when that is unset. An override above it wins; an override
+ * below it is ignored (and reported back to the caller, who can see the
+ * effective value in `archiveWindowDays` on the result).
+ */
 export function resolveArchiveWindowDays(override?: unknown): number {
-  if (override !== undefined && override !== null && override !== '') {
-    return asPositiveIntegerParam(override, 'archiveWindowDays');
-  }
   const raw = process.env[ARCHIVE_WINDOW_ENV_KEY];
-  if (raw === undefined || String(raw).trim() === '') return DEFAULT_ARCHIVE_WINDOW_DAYS;
-  return asPositiveIntegerParam(raw, ARCHIVE_WINDOW_ENV_KEY);
+  const configured =
+    raw === undefined || String(raw).trim() === ''
+      ? DEFAULT_ARCHIVE_WINDOW_DAYS
+      : asPositiveIntegerParam(raw, ARCHIVE_WINDOW_ENV_KEY);
+
+  if (override === undefined || override === null || override === '') {
+    return configured;
+  }
+
+  return Math.max(asPositiveIntegerParam(override, 'archiveWindowDays'), configured);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -235,13 +253,28 @@ export function resolveBucketAge(
     };
   }
 
+  // C2 fallback: a legacy / hand-placed directory has no date in its name, so
+  // fall back to filesystem mtime — but to the NEWEST mtime in the tree, not the
+  // directory's own. A directory's mtime only moves when an entry is added,
+  // removed or renamed, NOT when a file inside it is rewritten, so a legacy
+  // directory holding a file written an hour ago would otherwise be aged from
+  // an unchanged directory stamp and purged while it still holds fresh data.
+  // `max(dir mtime, newest file mtime)` keeps fresh content alive, which is what
+  // the C2 rationale ("restored → looks new → retained") promises.
   const stats = fs.statSync(bucketPath);
+  const newestContent = newestMtime(bucketPath);
+  const effectiveMs = Math.max(
+    stats.mtime.getTime(),
+    newestContent ? newestContent.getTime() : Number.NEGATIVE_INFINITY,
+  );
+  const effectiveDate = new Date(effectiveMs);
+
   return {
     ageSource: 'mtime',
     bucketMonth: null,
-    effectiveDate: stats.mtime,
-    ageDays: Math.floor((now.getTime() - stats.mtime.getTime()) / DAY_MS),
-    olderThanCutoff: stats.mtime.getTime() < cutoff.getTime(),
+    effectiveDate,
+    ageDays: Math.floor((now.getTime() - effectiveMs) / DAY_MS),
+    olderThanCutoff: effectiveMs < cutoff.getTime(),
   };
 }
 
@@ -281,6 +314,8 @@ export interface IResolvedArchiveRoot {
   archiveRoot: string;
   /** Absolute, symlink-resolved `<REACTORY_DATA>/workflows`. */
   workflowsRoot: string;
+  /** Absolute, symlink-resolved `<REACTORY_DATA>/workflows/archive` — the only legal base. */
+  archiveBase: string;
   /** Absolute, symlink-resolved `<REACTORY_DATA>/workflows/catalog`. */
   catalogRoot: string;
   /** The raw value the caller supplied (or the default). */
@@ -290,13 +325,19 @@ export interface IResolvedArchiveRoot {
 /**
  * Validate a configurable archive root.
  *
- * Refuses:
- *  - when REACTORY_DATA is not set (cannot validate at all),
- *  - any root that does not resolve strictly inside `<REACTORY_DATA>/workflows`,
- *    including `/`, `../../`, and a symlink whose target escapes,
- *  - `<REACTORY_DATA>/workflows` itself (a bucket scan there would descend into
- *    the catalog),
- *  - anything inside `<REACTORY_DATA>/workflows/catalog` (live logs, not archives).
+ * ALLOW-LIST, not deny-list. Archive buckets are written to exactly one place —
+ * `<REACTORY_DATA>/workflows/archive` — so the resolved root must be that
+ * directory or a directory inside it. Refuses everything else, including:
+ *  - `/`, `../../`, and a symlink whose target escapes the workflows tree;
+ *  - `<REACTORY_DATA>/workflows` itself (a 4-deep scan there reads
+ *    `catalog/<ns>/<name>/<ver>` as "buckets" — every definition directory);
+ *  - its live siblings `catalog`, `schedules`, `config`, `reactory` (each holds
+ *    4-deep directories that would age out through the legacy mtime fallback).
+ *
+ * A deny-list cannot express this: `workflows/schedules` is neither `workflows`
+ * nor `catalog`, and deleting it is exactly as destructive as deleting the
+ * catalog. The PR's own rationale — "a purge rooted outside the workflows tree
+ * could delete live data" — is equally true inside it.
  */
 export function resolveArchiveRootPath(
   params: { archiveRoot?: string; dataRoot?: string } = {},
@@ -317,45 +358,27 @@ export function resolveArchiveRootPath(
     );
   }
   const workflowsRoot = fs.realpathSync(workflowsRootRequested);
+  const archiveBase = realpathOfNearestExisting(path.join(workflowsRoot, 'archive'));
   const catalogRoot = realpathOfNearestExisting(path.join(workflowsRoot, 'catalog'));
 
   const requestedRaw = params.archiveRoot === undefined || params.archiveRoot === null
     ? ''
     : String(params.archiveRoot).trim();
-  const requested = requestedRaw || path.join(workflowsRoot, 'archive');
+  const requested = requestedRaw || archiveBase;
   const archiveRoot = realpathOfNearestExisting(requested);
 
-  const relation = path.relative(workflowsRoot, archiveRoot);
-  const escapes =
-    relation === '' ||
+  const relation = path.relative(archiveBase, archiveRoot);
+  const outsideArchiveBase =
     relation === '..' ||
     relation.startsWith(`..${path.sep}`) ||
     path.isAbsolute(relation);
 
-  if (escapes) {
+  if (outsideArchiveBase) {
     throw new WorkflowArchiveRetentionError(
       'PATH_GUARD',
-      `Refusing to use archiveRoot "${requested}" (resolved: ${archiveRoot}): it must be strictly inside ` +
-        `${workflowsRoot}. A purge rooted outside the workflows tree could delete live data.`,
-    );
-  }
-
-  const insideCatalog =
-    archiveRoot === catalogRoot ||
-    archiveRoot.startsWith(`${catalogRoot}${path.sep}`);
-
-  if (insideCatalog) {
-    throw new WorkflowArchiveRetentionError(
-      'PATH_GUARD',
-      `Refusing to use archiveRoot "${requested}": it resolves inside the workflow catalog (${catalogRoot}). ` +
-        'Archive buckets live under the archive root, never inside the catalog.',
-    );
-  }
-
-  if (!fs.existsSync(workflowsRoot)) {
-    throw new WorkflowArchiveRetentionError(
-      'PATH_GUARD',
-      `Cannot validate the archive root: ${workflowsRoot} does not exist.`,
+      `Refusing to use archiveRoot "${requested}" (resolved: ${archiveRoot}): archive buckets live under ` +
+        `${archiveBase}, so the archive root must be that directory or a directory inside it. ` +
+        `A purge rooted anywhere else under ${workflowsRoot} (the catalog, schedules, config) would delete live data.`,
     );
   }
 
@@ -368,7 +391,7 @@ export function resolveArchiveRootPath(
     );
   }
 
-  return { archiveRoot, workflowsRoot, catalogRoot, requested };
+  return { archiveRoot, workflowsRoot, archiveBase, catalogRoot, requested };
 }
 
 export interface IBucketPathCheck {
@@ -684,39 +707,78 @@ export function readBucketManifest(bucketPath: string): IBucketManifestFacts {
 export interface IDeleteTreeResult {
   files: number;
   directories: number;
+  /** Bytes actually unlinked (the sizes of the files removed). */
+  bytes: number;
+  /** Absolute paths the walk could not remove, with the reason. */
+  failures: Array<{ path: string; error: string }>;
 }
+
+export const emptyDeleteResult = (): IDeleteTreeResult => ({
+  files: 0,
+  directories: 0,
+  bytes: 0,
+  failures: [],
+});
 
 /**
  * Delete everything *inside* `target`, bottom-up, without following symlinks.
  * The target directory itself is left for the caller to remove, so the caller
  * controls the last, irreversible step.
+ *
+ * The accumulator is MUTATED as the walk proceeds and is returned to the caller
+ * even when the walk throws, so a deletion that fails partway can report exactly
+ * what it removed. Without that, an irreversible operation either claims it
+ * touched nothing (a lie) or claims a clean delete (a worse lie).
+ *
+ * A file that cannot be unlinked does not abandon the rest of the bucket: the
+ * walk records the failure, continues, and the caller decides what to report.
  */
-export function deleteTreeContents(target: string): IDeleteTreeResult {
-  const result: IDeleteTreeResult = { files: 0, directories: 0 };
-
+export function deleteTreeContents(
+  target: string,
+  accumulator: IDeleteTreeResult = emptyDeleteResult(),
+): IDeleteTreeResult {
   const walk = (dir: string): void => {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      accumulator.failures.push({ path: dir, error: (error as Error)?.message || String(error) });
+      return;
+    }
 
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) {
-        fs.unlinkSync(full);
-        result.files += 1;
-        continue;
-      }
-      if (entry.isDirectory()) {
+
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
         walk(full);
-        fs.rmdirSync(full);
-        result.directories += 1;
+        try {
+          fs.rmdirSync(full);
+          accumulator.directories += 1;
+        } catch (error) {
+          accumulator.failures.push({ path: full, error: (error as Error)?.message || String(error) });
+        }
         continue;
       }
-      fs.unlinkSync(full);
-      result.files += 1;
+
+      let size = 0;
+      try {
+        size = fs.lstatSync(full).size;
+      } catch {
+        /* the entry may vanish between readdir and lstat; still try to unlink */
+      }
+
+      try {
+        fs.unlinkSync(full);
+        accumulator.files += 1;
+        accumulator.bytes += size;
+      } catch (error) {
+        accumulator.failures.push({ path: full, error: (error as Error)?.message || String(error) });
+      }
     }
   };
 
   walk(target);
-  return result;
+  return accumulator;
 }
 
 /** Append one NDJSON record. Creates the file (never truncates). */
@@ -741,22 +803,46 @@ export interface IOrphanedLogCandidate {
   logsPath: string;
   /** Path relative to the workflows root, for reporting. */
   relativePath: string;
+  /** `ns.name@ver` of the definition directory the logs belong to. */
+  workflowId: string;
   bytes: number;
   files: number;
   newestMtime: string | null;
 }
 
+export interface IOrphanScanOptions {
+  /**
+   * True when `ns.name@ver` is a definition the runner currently has
+   * REGISTERED — including CODE workflows, which never have a YAML file.
+   *
+   * Required, not optional: without it "orphaned" cannot be decided, and the
+   * fail-safe answer (everything is registered → nothing is a candidate) is the
+   * only answer that cannot delete a live definition's run history.
+   */
+  isRegistered: (workflowId: string) => boolean;
+}
+
 /**
- * Find `<workflows>/catalog/<ns>/<name>/<ver>/logs` directories whose version
- * directory holds NO YAML definition — definitions nothing will ever archive
- * through the workflow-driven path (Ticket C4).
+ * Find `<workflows>/catalog/<ns>/<name>/<ver>/logs` directories that belong to a
+ * definition nothing will ever archive through the workflow-driven path.
  *
- * `logs` must be exactly four levels below `catalog`. A version directory that
- * still has a `.yaml`/`.yml` file is never a candidate, whatever its age.
+ * "Orphaned" is NOT "no YAML file". Code workflows are registered from
+ * TypeScript (`workflows.push(CleanCacheWorkflow.meta)`) and never have a YAML
+ * file, so a YAML-only test flags EVERY live code definition — including
+ * `core.CleanCacheWorkflow`, the very example the first draft of the docs gave
+ * as "no longer has a YAML file". A directory is orphaned only when BOTH hold:
+ *
+ *   1. `ns.name@ver` is NOT in the workflow registry (no code definition and no
+ *      registered YAML definition), and
+ *   2. its version directory holds no `.yaml`/`.yml` file.
+ *
+ * `logs` must be exactly four levels below `catalog`. A readable version
+ * directory that still holds a definition is never a candidate, whatever its age.
  */
 export function scanOrphanedLogDirs(
   catalogRoot: string,
   cutoff: Date,
+  options: IOrphanScanOptions,
 ): IOrphanedLogCandidate[] {
   const candidates: IOrphanedLogCandidate[] = [];
   if (!fs.existsSync(catalogRoot)) return candidates;
@@ -785,6 +871,12 @@ export function scanOrphanedLogDirs(
         }
         if (!logStats.isDirectory() || logStats.isSymbolicLink()) continue;
 
+        // R3 — a REGISTERED definition is live, whether it was loaded from YAML
+        // or registered from code. Code workflows never have a YAML file, so the
+        // registry check must come first or every code definition is "orphaned".
+        const workflowId = `${ns.name}.${definition.name}@${version.name}`;
+        if (options.isRegistered(workflowId)) continue;
+
         let hasDefinition = false;
         try {
           hasDefinition = fs
@@ -806,6 +898,7 @@ export function scanOrphanedLogDirs(
         candidates.push({
           logsPath,
           relativePath: path.relative(catalogRoot, logsPath),
+          workflowId,
           bytes: measured.bytes,
           files: measured.files,
           newestMtime: newest.toISOString(),

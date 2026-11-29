@@ -47,6 +47,7 @@ import {
   assertSafeBucketPath,
   computeCutoff,
   deleteTreeContents,
+  emptyDeleteResult,
   formatBytes,
   measureTree,
   readBucketManifest,
@@ -56,6 +57,7 @@ import {
   scanArchiveBuckets,
   scanOrphanedLogDirs,
   type IArchiveBucketCandidate,
+  type IDeleteTreeResult,
   type IBucketAge,
 } from './archiveRetention';
 
@@ -93,7 +95,12 @@ export interface IPurgeArchivesParams {
   /**
    * The archive workflow's own window, in days. Defaults to
    * `REACTORY_WORKFLOW_ARCHIVE_DAYS` (30). Exists so the assertion can see the
-   * configured archive window; raising it can only make the purge more careful.
+   * configured archive window.
+   *
+   * An override may RAISE the effective window but never lower it: the effective
+   * value is `max(override, env ?? default)` (R1). Lowering it would switch off
+   * the C1 assertion with the very parameter that documents "raising it can only
+   * make the purge more careful".
    */
   archiveWindowDays?: number | string;
 }
@@ -113,18 +120,34 @@ export interface IPurgeBucketRecord {
   files: number;
   instanceCount: number | null;
   archivedAt: string | null;
-  status: 'would-delete' | 'deleted' | 'skipped';
+  /**
+   * `would-delete` / `deleted` are clean outcomes.
+   * `partially-deleted` means the deletion STARTED and did not finish: some files
+   * are already gone and cannot be put back. It is never reported as `skipped`
+   * (which means nothing was touched).
+   * `skipped` means a guard refused before any byte was removed.
+   */
+  status: 'would-delete' | 'deleted' | 'partially-deleted' | 'skipped';
+  /** Bytes actually removed (0 for would-delete / skipped). */
+  bytesRemoved: number;
+  /** Files actually removed. */
+  filesRemoved: number;
+  /** For `skipped` (why the guard refused) or `partially-deleted` (what failed). */
   skippedReason?: string;
+  /** Per-path failures from a partial deletion. */
+  failures?: Array<{ path: string; error: string }>;
 }
 
 export interface IPurgeOrphanedLogRecord {
   /** Path relative to the workflow catalog. */
   path: string;
   absolutePath: string;
+  /** `ns.name@ver` the logs belong to. */
+  workflowId: string;
   bytes: number;
   files: number;
   newestMtime: string | null;
-  status: 'would-delete' | 'deleted' | 'skipped';
+  status: 'would-delete' | 'deleted' | 'partially-deleted' | 'skipped';
   skippedReason?: string;
 }
 
@@ -147,13 +170,28 @@ export interface IPurgeArchivesResult {
   newest: string | null;
   deletedBuckets: number;
   deletedBytes: number;
+  /**
+   * Buckets whose deletion STARTED and did not finish. Non-zero means bytes were
+   * removed that cannot be restored, so `success` is false even though the run
+   * completed. Never folded into `skipped`.
+   */
+  partiallyDeletedBuckets: number;
+  /** Bytes actually removed from those buckets. */
+  partiallyDeletedBytes: number;
   skipped: Array<{ path: string; reason: string }>;
+  /** Non-fatal problems worth surfacing (partial deletions, registry unavailable). */
+  warnings: string[];
   orphanedLiveLogs: {
     requested: boolean;
     dirs: IPurgeOrphanedLogRecord[];
     bytes: number;
     deletedDirs: number;
     deletedBytes: number;
+    /**
+     * Whether the workflow registry could be read. "Orphaned" is decided against
+     * it (R3); when it is unavailable nothing is swept and `warning` says why.
+     */
+    registry: { available: boolean; registeredCount: number; error?: string };
   };
   /** Audit trail file (`<archiveRoot>/purge.log.ndjson`). */
   purgeLog: string;
@@ -244,13 +282,17 @@ class WorkflowArchiveService {
       newest: null,
       deletedBuckets: 0,
       deletedBytes: 0,
+      partiallyDeletedBuckets: 0,
+      partiallyDeletedBytes: 0,
       skipped: [],
+      warnings: [],
       orphanedLiveLogs: {
         requested: purgeOrphanedLiveLogs,
         dirs: [],
         bytes: 0,
         deletedDirs: 0,
         deletedBytes: 0,
+        registry: { available: true, registeredCount: 0 },
       },
       purgeLog: purgeLogPath,
       lock: { acquired: false, path: lockPath },
@@ -265,33 +307,20 @@ class WorkflowArchiveService {
       );
     }
 
+    const warnings: string[] = [];
+
     // ── Run lock (C6) — real runs only; a dry run writes nothing. ────────────
     let lockHeld = false;
     if (!dryRun) {
-      try {
-        const fd = fs.openSync(lockPath, 'wx');
-        fs.writeSync(
-          fd,
-          `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), olderThanDays })}\n`,
-        );
-        fs.closeSync(fd);
-        lockHeld = true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
-          throw new WorkflowArchiveRetentionError(
-            'PURGE_LOCKED',
-            `Refusing to purge: another purge run holds ${lockPath}. If no purge is running, ` +
-              'inspect that file and remove it before retrying.',
-          );
-        }
-        throw error;
-      }
+      lockHeld = this.acquirePurgeLock(lockPath, olderThanDays, warnings);
     }
 
     const buckets: IPurgeBucketRecord[] = [];
     const skipped: Array<{ path: string; reason: string }> = [];
     let deletedBuckets = 0;
     let deletedBytes = 0;
+    let partiallyDeletedBuckets = 0;
+    let partiallyDeletedBytes = 0;
 
     try {
       const scan = scanArchiveBuckets(resolved.archiveRoot);
@@ -315,7 +344,16 @@ class WorkflowArchiveService {
         buckets.push(outcome.record);
         if (outcome.record.status === 'deleted') {
           deletedBuckets += 1;
-          deletedBytes += outcome.record.bytes;
+          deletedBytes += outcome.record.bytesRemoved;
+        }
+        if (outcome.record.status === 'partially-deleted') {
+          partiallyDeletedBuckets += 1;
+          partiallyDeletedBytes += outcome.record.bytesRemoved;
+          warnings.push(
+            `PARTIAL DELETION: ${outcome.record.bucket} — ${outcome.record.bytesRemoved} byte(s) removed before ` +
+              `the deletion stopped (${outcome.record.skippedReason || 'unknown error'}). Those bytes are gone; ` +
+              'inspect the bucket and the purge log before re-running.',
+          );
         }
         if (outcome.record.status === 'skipped') {
           skipped.push({
@@ -332,48 +370,87 @@ class WorkflowArchiveService {
         bytes: 0,
         deletedDirs: 0,
         deletedBytes: 0,
+        registry: { available: true, registeredCount: 0 },
       };
 
       if (purgeOrphanedLiveLogs) {
-        const candidates = scanOrphanedLogDirs(resolved.catalogRoot, cutoff);
-        for (const orphan of candidates) {
-          const record: IPurgeOrphanedLogRecord = {
-            path: orphan.relativePath,
-            absolutePath: orphan.logsPath,
-            bytes: orphan.bytes,
-            files: orphan.files,
-            newestMtime: orphan.newestMtime,
-            status: dryRun ? 'would-delete' : 'deleted',
-          };
+        const registry = this.readWorkflowRegistry();
+        orphaned.registry = registry.summary;
 
-          if (!dryRun) {
-            const refusal = this.guardOrphanLogDir(orphan.logsPath, resolved.catalogRoot);
-            if (refusal) {
-              record.status = 'skipped';
-              record.skippedReason = refusal;
-              skipped.push({ path: record.path, reason: refusal });
-            } else {
-              appendPurgeLog(purgeLogPath, {
-                type: 'orphaned-logs',
-                bucket: orphan.relativePath,
-                instanceCount: null,
-                bytes: orphan.bytes,
-                archivedAt: null,
-                files: orphan.files,
-                newestMtime: orphan.newestMtime,
-                deletedAt: new Date().toISOString(),
-                cutoff: cutoff.toISOString(),
-                olderThanDays,
-              });
-              deleteTreeContents(orphan.logsPath);
-              fs.rmdirSync(orphan.logsPath);
-              orphaned.deletedDirs += 1;
-              orphaned.deletedBytes += orphan.bytes;
+        if (!registry.available) {
+          // R3 — "orphaned" is decided against the registry. Without it we cannot
+          // tell a live code workflow (no YAML, still registered) from a dead
+          // one, and guessing deletes run history that cannot be restored.
+          warnings.push(
+            `Orphaned live log sweep skipped: the workflow registry could not be read ` +
+              `(${registry.summary.error || 'unknown error'}). Nothing was deleted — orphan status cannot be ` +
+              'determined without it.',
+          );
+        } else {
+          const candidates = scanOrphanedLogDirs(resolved.catalogRoot, cutoff, {
+            isRegistered: registry.isRegistered,
+          });
+
+          for (const orphan of candidates) {
+            const record: IPurgeOrphanedLogRecord = {
+              path: orphan.relativePath,
+              absolutePath: orphan.logsPath,
+              workflowId: orphan.workflowId,
+              bytes: orphan.bytes,
+              files: orphan.files,
+              newestMtime: orphan.newestMtime,
+              status: dryRun ? 'would-delete' : 'deleted',
+            };
+
+            if (!dryRun) {
+              const refusal = this.guardOrphanLogDir(orphan.logsPath, resolved.catalogRoot, registry.isRegistered);
+              if (refusal) {
+                record.status = 'skipped';
+                record.skippedReason = refusal;
+                skipped.push({ path: record.path, reason: refusal });
+              } else {
+                appendPurgeLog(purgeLogPath, {
+                  type: 'orphaned-logs',
+                  bucket: orphan.relativePath,
+                  workflowId: orphan.workflowId,
+                  instanceCount: null,
+                  bytes: orphan.bytes,
+                  archivedAt: null,
+                  files: orphan.files,
+                  newestMtime: orphan.newestMtime,
+                  deletedAt: new Date().toISOString(),
+                  cutoff: cutoff.toISOString(),
+                  olderThanDays,
+                });
+
+                const removed = deleteTreeContents(orphan.logsPath);
+                if (removed.failures.length === 0) {
+                  try {
+                    fs.rmdirSync(orphan.logsPath);
+                    orphaned.deletedDirs += 1;
+                    orphaned.deletedBytes += removed.bytes;
+                  } catch (error) {
+                    removed.failures.push({
+                      path: orphan.logsPath,
+                      error: (error as Error)?.message || String(error),
+                    });
+                  }
+                }
+
+                if (removed.failures.length > 0) {
+                  record.status = 'partially-deleted';
+                  record.skippedReason = removed.failures[0].error;
+                  warnings.push(
+                    `PARTIAL DELETION: orphaned logs ${orphan.relativePath} — ${removed.bytes} byte(s) removed ` +
+                      `before the deletion stopped (${removed.failures[0].error}).`,
+                  );
+                }
+              }
             }
-          }
 
-          if (record.status !== 'skipped') orphaned.bytes += orphan.bytes;
-          orphaned.dirs.push(record);
+            if (record.status !== 'skipped') orphaned.bytes += orphan.bytes;
+            orphaned.dirs.push(record);
+          }
         }
       }
 
@@ -399,27 +476,47 @@ class WorkflowArchiveService {
           bucketsExamined: scan.buckets.length,
           bucketsDeleted: deletedBuckets,
           bytesDeleted: deletedBytes,
+          bucketsPartiallyDeleted: partiallyDeletedBuckets,
+          bytesPartiallyDeleted: partiallyDeletedBytes,
           orphanedLogDirsDeleted: orphaned.deletedDirs,
           orphanedLogBytesDeleted: orphaned.deletedBytes,
           purgeOrphanedLiveLogs,
+          warnings,
           startedAt: new Date(startedAt).toISOString(),
           finishedAt: new Date().toISOString(),
           durationMs,
         });
       }
 
-      const message = this.describe(dryRun, eligible.length, bytes, cutoff, orphaned);
+      const summary = {
+        bucketCount: eligible.length,
+        bytes,
+        deletedBuckets,
+        deletedBytes,
+        partiallyDeletedBuckets,
+        partiallyDeletedBytes,
+        cutoff,
+        orphaned,
+      };
+      const message = this.describe(dryRun, summary);
 
-      this.log(dryRun ? 'info' : 'warn', message, {
+      // A partial deletion is not a success: bytes are gone and cannot be restored,
+      // so the caller (and the workflow step) must see the failure explicitly.
+      const success = partiallyDeletedBuckets === 0 &&
+        !(orphaned.dirs || []).some((dir) => dir.status === 'partially-deleted');
+
+      this.log(dryRun ? 'info' : success ? 'warn' : 'error', message, {
         archiveRoot: resolved.archiveRoot,
         cutoff: cutoff.toISOString(),
         buckets: eligible.length,
         bytes,
+        partiallyDeletedBuckets,
         orphanedLogDirs: orphaned.dirs.length,
+        warnings,
       });
 
       return {
-        success: true,
+        success,
         message,
         dryRun,
         cutoff: cutoff.toISOString(),
@@ -432,7 +529,10 @@ class WorkflowArchiveService {
         newest,
         deletedBuckets,
         deletedBytes,
+        partiallyDeletedBuckets,
+        partiallyDeletedBytes,
         skipped,
+        warnings,
         orphanedLiveLogs: orphaned,
         purgeLog: purgeLogPath,
         lock: { acquired: lockHeld, path: lockPath },
@@ -483,6 +583,8 @@ class WorkflowArchiveService {
           ageDays: -1,
           bytes: 0,
           files: 0,
+          bytesRemoved: 0,
+          filesRemoved: 0,
           instanceCount: null,
           archivedAt: null,
           status: 'skipped',
@@ -521,6 +623,8 @@ class WorkflowArchiveService {
       ageDays: age.ageDays,
       bytes: measured.bytes,
       files: measured.files,
+      bytesRemoved: 0,
+      filesRemoved: 0,
       instanceCount: manifest.instanceCount,
       archivedAt: manifest.archivedAt,
       status: dryRun ? 'would-delete' : 'deleted',
@@ -537,6 +641,12 @@ class WorkflowArchiveService {
     }
 
     if (dryRun) return { record };
+
+    // R2 — a guard refusal (nothing touched) and a failure partway through the
+    // deletion are DIFFERENT outcomes and must not share a status. `progress` is
+    // mutated by the walk, so even a throw leaves us knowing what was removed.
+    const progress: IDeleteTreeResult = emptyDeleteResult();
+    let guardRefused = false;
 
     try {
       // Re-validate immediately before deleting; never trust the scan alone.
@@ -557,15 +667,51 @@ class WorkflowArchiveService {
         olderThanDays,
       });
 
-      deleteTreeContents(guard.bucketPath);
-      fs.rmdirSync(guard.bucketPath);
+      deleteTreeContents(guard.bucketPath, progress);
+
+      if (progress.failures.length === 0) {
+        try {
+          fs.rmdirSync(guard.bucketPath);
+        } catch (error) {
+          progress.failures.push({
+            path: guard.bucketPath,
+            error: (error as Error)?.message || String(error),
+          });
+        }
+      }
     } catch (error) {
       const reason = (error as Error)?.message || String(error);
-      record.status = 'skipped';
-      record.skippedReason = reason;
-      this.log('error', `Refusing to delete ${candidate.relativePath}: ${reason}`, {
-        bucket: candidate.relativePath,
-      });
+      if (progress.files === 0 && progress.directories === 0) {
+        // Nothing was removed: this really was a refusal (a guard) or an
+        // unreadable bucket. Report it as skipped, with no bytes claimed.
+        guardRefused = true;
+        record.status = 'skipped';
+        record.skippedReason = reason;
+        this.log('error', `Refusing to delete ${candidate.relativePath}: ${reason}`, {
+          bucket: candidate.relativePath,
+        });
+      } else {
+        progress.failures.push({ path: candidate.bucketPath, error: reason });
+      }
+    }
+
+    record.bytesRemoved = progress.bytes;
+    record.filesRemoved = progress.files;
+
+    if (progress.failures.length > 0) {
+      // Bytes are already gone and there is no recycle bin. Say so, in the
+      // record and in the run's message, and let `success` go false.
+      record.status = 'partially-deleted';
+      record.failures = progress.failures;
+      record.skippedReason = progress.failures[0].error;
+      this.log(
+        'error',
+        `PARTIAL deletion of ${candidate.relativePath}: ${progress.files} file(s), ${progress.bytes} byte(s) ` +
+          `removed before it stopped (${progress.failures[0].error}).`,
+        { bucket: candidate.relativePath, failures: progress.failures.length },
+      );
+    } else if (!guardRefused) {
+      record.status = 'deleted';
     }
 
     return { record };
@@ -574,9 +720,14 @@ class WorkflowArchiveService {
   /**
    * Re-check an orphaned `logs` directory immediately before deleting it: it
    * must still be exactly `<catalog>/<ns>/<name>/<ver>/logs`, still a real
-   * directory, and its version directory must still have no YAML definition.
+   * directory, and its definition must STILL not be registered or present as
+   * YAML (re-checked here because the scan's answer may be minutes old).
    */
-  private guardOrphanLogDir(logsPath: string, catalogRoot: string): string | null {
+  private guardOrphanLogDir(
+    logsPath: string,
+    catalogRoot: string,
+    isRegistered: (workflowId: string) => boolean,
+  ): string | null {
     const relative = path.relative(path.resolve(catalogRoot), path.resolve(logsPath));
     const segments = relative.split(path.sep).filter(Boolean);
 
@@ -595,6 +746,12 @@ class WorkflowArchiveService {
     const stats = fs.lstatSync(logsPath);
     if (stats.isSymbolicLink()) return 'logs directory is a symbolic link';
     if (!stats.isDirectory()) return 'logs path is not a directory';
+
+    // R3 — a definition that has been (re)registered since the scan is live.
+    const workflowId = `${segments[0]}.${segments[1]}@${segments[2]}`;
+    if (isRegistered(workflowId)) {
+      return `${workflowId} is registered in the workflow registry; its logs are live`;
+    }
 
     const versionDir = path.dirname(logsPath);
     const definitionPresent = fs
@@ -617,30 +774,227 @@ class WorkflowArchiveService {
     return null;
   }
 
+  /**
+   * Human-readable summary.
+   *
+   * R2 — this must never say "no buckets were found" (or claim a clean delete)
+   * for a run that removed some bytes and then stopped. Partial deletions are
+   * named separately, with the bytes actually removed.
+   */
   private describe(
     dryRun: boolean,
-    bucketCount: number,
-    bytes: number,
-    cutoff: Date,
-    orphaned: IPurgeArchivesResult['orphanedLiveLogs'],
+    summary: {
+      bucketCount: number;
+      bytes: number;
+      deletedBuckets: number;
+      deletedBytes: number;
+      partiallyDeletedBuckets: number;
+      partiallyDeletedBytes: number;
+      cutoff: Date;
+      orphaned: IPurgeArchivesResult['orphanedLiveLogs'];
+    },
   ): string {
-    const orphanNote = orphaned.requested
-      ? ` Orphaned live log directories: ${orphaned.dirs.length} ` +
-        `(${formatBytes(orphaned.bytes)})${dryRun ? ' would be deleted' : ` deleted, ${orphaned.deletedDirs} removed`}.`
+    const { bucketCount, bytes, deletedBuckets, deletedBytes, partiallyDeletedBuckets, partiallyDeletedBytes, cutoff, orphaned } = summary;
+
+    const partialNote = partiallyDeletedBuckets > 0
+      ? ` WARNING: ${partiallyDeletedBuckets} bucket(s) were PARTIALLY deleted (${formatBytes(partiallyDeletedBytes)} removed) — ` +
+        'those bytes are gone and the buckets are incomplete; inspect the purge log.'
       : '';
 
+    const lines: string[] = [];
+
     if (dryRun) {
-      return (
+      lines.push(
         `Dry run: ${bucketCount} archive bucket(s) (${formatBytes(bytes)}) older than ${cutoff.toISOString()} ` +
-        `would be deleted; nothing was deleted.${orphanNote}`
+        'would be deleted; nothing was deleted.',
+      );
+    } else if (deletedBuckets > 0) {
+      lines.push(
+        `Deleted ${deletedBuckets} archive bucket(s), ${formatBytes(deletedBytes)}, older than ${cutoff.toISOString()}.`,
+      );
+    } else if (partiallyDeletedBuckets === 0) {
+      lines.push(`No archive buckets older than ${cutoff.toISOString()} were found.`);
+    }
+
+    if (partiallyDeletedBuckets > 0 && deletedBuckets === 0) {
+      lines.push(
+        `${partiallyDeletedBuckets} archive bucket(s) could not be fully deleted ` +
+        `(${formatBytes(partiallyDeletedBytes)} removed).`,
       );
     }
 
-    if (bucketCount === 0) {
-      return `No archive buckets older than ${cutoff.toISOString()} were found.${orphanNote}`;
+    if (orphaned.requested) {
+      const orphanCount = orphaned.dirs.length;
+      const orphanPartial = orphaned.dirs.filter((dir) => dir.status === 'partially-deleted').length;
+      const orphanState = dryRun
+        ? 'would be deleted'
+        : `${orphaned.deletedDirs} removed${orphanPartial > 0 ? `, ${orphanPartial} partially deleted` : ''}`;
+      lines.push(`Orphaned live log directories: ${orphanCount} (${formatBytes(orphaned.bytes)}) ${orphanState}.`);
+      if (!orphaned.registry.available) {
+        lines.push('Orphaned-live-log sweep skipped: the workflow registry could not be read.');
+      }
     }
 
-    return `Deleted ${bucketCount} archive bucket(s), ${formatBytes(bytes)}, older than ${cutoff.toISOString()}.${orphanNote}`;
+    lines.push(partialNote.trim());
+
+    return lines.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Take the run lock, tolerating a STALE one.
+   *
+   * A crash between `openSync` and `unlinkSync` used to block every later run
+   * until a human removed the file. The lock records its pid, so a lock whose
+   * process is gone is taken over (and the takeover is reported). A lock whose
+   * process is alive — or whose pid cannot be parsed — still refuses.
+   */
+  private acquirePurgeLock(lockPath: string, olderThanDays: number, warnings: string[]): boolean {
+    const write = (): void => {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeSync(
+          fd,
+          `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), olderThanDays })}\n`,
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+
+    try {
+      write();
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+    }
+
+    const holderPid = this.readLockPid(lockPath);
+    if (holderPid !== null && this.isProcessAlive(holderPid)) {
+      throw new WorkflowArchiveRetentionError(
+        'PURGE_LOCKED',
+        `Refusing to purge: another purge run holds ${lockPath} (pid ${holderPid}). If no purge is running, ` +
+          'inspect that file and remove it before retrying.',
+      );
+    }
+
+    warnings.push(
+      `Removed a stale purge lock at ${lockPath} (holder pid ${holderPid ?? 'unknown'} is not running).`,
+    );
+    this.log('warn', `Taking over a stale purge lock at ${lockPath}`, { holderPid });
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      /* another process may have removed it first; the open below decides */
+    }
+
+    try {
+      write();
+      return true;
+    } catch (error) {
+      throw new WorkflowArchiveRetentionError(
+        'PURGE_LOCKED',
+        `Refusing to purge: ${lockPath} is held and could not be taken over (${(error as Error)?.message}). ` +
+          'Inspect that file before retrying.',
+      );
+    }
+  }
+
+  /** Pid recorded in a lock file, or null when it is absent/unreadable/not a pid. */
+  private readLockPid(lockPath: string): number | null {
+    try {
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      const pid = Number(JSON.parse(raw)?.pid);
+      return Number.isFinite(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isProcessAlive(pid: number): boolean {
+    if (pid === process.pid) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      // EPERM means the process exists but belongs to someone else.
+      return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+    }
+  }
+
+  /**
+   * Read the set of registered workflow ids (`ns.name@ver`) for R3.
+   *
+   * Sourced from `core.ReactoryWorkflowService@1.0.0.getWorkflowRegistry()`,
+   * which reads the runner's in-memory registration — code workflows included.
+   * When the registry cannot be read the sweep is refused (nothing deleted) and
+   * the reason is surfaced: "orphaned" cannot be decided without it.
+   */
+  private readWorkflowRegistry(): {
+    available: boolean;
+    isRegistered: (workflowId: string) => boolean;
+    summary: { available: boolean; registeredCount: number; error?: string };
+  } {
+    try {
+      const service = (this.context as any)?.getService?.('core.ReactoryWorkflowService@1.0.0');
+      if (!service || typeof service.getWorkflowRegistry !== 'function') {
+        return {
+          available: false,
+          isRegistered: () => true,
+          summary: {
+            available: false,
+            registeredCount: 0,
+            error: 'core.ReactoryWorkflowService@1.0.0 is not available on this context',
+          },
+        };
+      }
+
+      const registry = service.getWorkflowRegistry();
+      if (registry && typeof registry.then === 'function') {
+        return {
+          available: false,
+          isRegistered: () => true,
+          summary: {
+            available: false,
+            registeredCount: 0,
+            error: 'getWorkflowRegistry returned a promise; a synchronous registry read is required',
+          },
+        };
+      }
+
+      const workflows: any[] = Array.isArray(registry?.workflows) ? registry.workflows : [];
+      if (workflows.length === 0) {
+        return {
+          available: false,
+          isRegistered: () => true,
+          summary: { available: false, registeredCount: 0, error: 'the workflow registry is empty' },
+        };
+      }
+
+      const ids = new Set<string>();
+      workflows.forEach((workflow) => {
+        const id = workflow?.id ||
+          (workflow?.nameSpace && workflow?.name && workflow?.version
+            ? `${workflow.nameSpace}.${workflow.name}@${workflow.version}`
+            : null);
+        if (id) ids.add(String(id));
+      });
+
+      return {
+        available: true,
+        isRegistered: (workflowId: string) => ids.has(workflowId),
+        summary: { available: true, registeredCount: ids.size },
+      };
+    } catch (error) {
+      return {
+        available: false,
+        isRegistered: () => true,
+        summary: {
+          available: false,
+          registeredCount: 0,
+          error: (error as Error)?.message || String(error),
+        },
+      };
+    }
   }
 
   // ── Service lifecycle ─────────────────────────────────────────────────────

@@ -13,6 +13,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import WorkflowArchiveService from '../Workflow/WorkflowArchiveService';
+import * as retention from '../Workflow/archiveRetention';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { YamlStepRegistry } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/steps/registry/YamlStepRegistry';
 
@@ -56,6 +57,11 @@ const removeTree = (root: string): void => {
 
 // ── Service harness ────────────────────────────────────────────────────────
 
+/** Definitions the fake workflow registry reports as registered (code workflows
+ * have no YAML file, so only the registry can tell them from dead ones). */
+let registeredWorkflowIds: string[] = [];
+let registryAvailable = true;
+
 const context = {
   user: { _id: 'test-user' },
   partner: { key: 'REACTORY' },
@@ -64,6 +70,18 @@ const context = {
   error: jest.fn(),
   warn: jest.fn(),
   debug: jest.fn(),
+  getService: (id: string) => {
+    if (id !== 'core.ReactoryWorkflowService@1.0.0') return null;
+    return {
+      getWorkflowRegistry: () => {
+        if (!registryAvailable) throw new Error('registry unavailable');
+        return {
+          workflows: registeredWorkflowIds.map((workflowId) => ({ id: workflowId })),
+          stats: {},
+        };
+      },
+    };
+  },
 };
 
 let originalReactoryData: string | undefined;
@@ -83,6 +101,8 @@ const resetHarness = () => {
   fs.mkdirSync(catalogRoot, { recursive: true });
   process.env.REACTORY_DATA = tmpRoot;
   delete process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+  registeredWorkflowIds = ['core.CleanCacheWorkflow@1.0.0'];
+  registryAvailable = true;
   service = new WorkflowArchiveService({} as any, context as any);
 };
 
@@ -264,7 +284,7 @@ describe('path-traversal guard', () => {
     const bucket = writeBucket(`core/Def/1.0.0/${OLD}`);
 
     await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false, archiveRoot: '/' })).rejects.toThrow(
-      /must be strictly inside/,
+      /must be that directory or a directory inside it/,
     );
 
     expect(fs.existsSync(path.join(bucket, 'instances.json'))).toBe(true);
@@ -275,7 +295,7 @@ describe('path-traversal guard', () => {
 
     await expect(
       service.purgeArchives({ olderThanDays: 180, dryRun: false, archiveRoot: '../../' }),
-    ).rejects.toThrow(/must be strictly inside/);
+    ).rejects.toThrow(/must be that directory or a directory inside it/);
 
     expect(fs.existsSync(path.join(outside, `core/Def/1.0.0/${OLD}`, 'instances.json'))).toBe(true);
   });
@@ -287,15 +307,17 @@ describe('path-traversal guard', () => {
 
     await expect(
       service.purgeArchives({ olderThanDays: 180, dryRun: false, archiveRoot: link }),
-    ).rejects.toThrow(/must be strictly inside/);
+    ).rejects.toThrow(/must be that directory or a directory inside it/);
 
     expect(fs.existsSync(path.join(outside, `core/Def/1.0.0/${OLD}`, 'instances.json'))).toBe(true);
   });
 
   it('refuses a pointable root inside the workflow catalog', async () => {
+    // The catalog is no longer a special case: it is simply not under archive/,
+    // so the allow-list refuses it (R5).
     await expect(
       service.purgeArchives({ olderThanDays: 180, dryRun: false, archiveRoot: catalogRoot }),
-    ).rejects.toThrow(/inside the workflow catalog/);
+    ).rejects.toThrow(/must be that directory or a directory inside it/);
   });
 });
 
@@ -386,6 +408,9 @@ describe('deleting run', () => {
     fs.mkdirSync(legacyOld, { recursive: true });
     fs.writeFileSync(path.join(legacyOld, 'instance.json'), '{}');
     const ancient = new Date('2000-01-01T00:00:00.000Z');
+    // R4: the age of a legacy directory is max(dir mtime, newest content), so the
+    // CONTENT has to be old too for it to be a candidate.
+    fs.utimesSync(path.join(legacyOld, 'instance.json'), ancient, ancient);
     fs.utimesSync(legacyOld, ancient, ancient);
 
     const legacyYoung = path.join(archiveRoot, 'core/Def/1.0.0/recent-hand-placed');
@@ -410,8 +435,14 @@ describe('deleting run', () => {
 // ── Acceptance 8: orphaned live logs are opt-in ────────────────────────────
 
 describe('C4 — orphaned live logs', () => {
-  const writeOrphanLogs = (): string => {
-    const logsDir = path.join(catalogRoot, 'core/CleanCacheWorkflow/1.0.0/logs');
+  /**
+   * `core/DeadWorkflow` is NOT in the fake registry and has no YAML, so it is
+   * genuinely orphaned. `core/CleanCacheWorkflow` IS registered (a code workflow,
+   * no YAML file) and must never be treated as orphaned (R3).
+   */
+  const writeOrphanLogs = (definition = 'DeadWorkflow'): string => {
+    registeredWorkflowIds = ['core.CleanCacheWorkflow@1.0.0'];
+    const logsDir = path.join(catalogRoot, `core/${definition}/1.0.0/logs`);
     fs.mkdirSync(logsDir, { recursive: true });
     fs.writeFileSync(path.join(logsDir, 'run-1.json'), '{"run":1}');
     const ancient = new Date('2000-01-01T00:00:00.000Z');
@@ -441,10 +472,12 @@ describe('C4 — orphaned live logs', () => {
     expect(result.orphanedLiveLogs.requested).toBe(true);
     expect(result.orphanedLiveLogs.dirs).toHaveLength(1);
     expect(result.orphanedLiveLogs.dirs[0]).toMatchObject({
-      path: `core/CleanCacheWorkflow/1.0.0/logs`,
+      path: `core/DeadWorkflow/1.0.0/logs`,
+      workflowId: 'core.DeadWorkflow@1.0.0',
       status: 'would-delete',
       files: 1,
     });
+    expect(result.orphanedLiveLogs.registry).toMatchObject({ available: true, registeredCount: 1 });
     expect(result.orphanedLiveLogs.bytes).toBe(9);
     expect(fs.existsSync(path.join(logsDir, 'run-1.json'))).toBe(true);
   });
@@ -460,7 +493,7 @@ describe('C4 — orphaned live logs', () => {
 
     expect(result.orphanedLiveLogs.deletedDirs).toBe(1);
     expect(fs.existsSync(logsDir)).toBe(false);
-    expect(fs.existsSync(path.join(catalogRoot, 'core/CleanCacheWorkflow/1.0.0'))).toBe(true);
+    expect(fs.existsSync(path.join(catalogRoot, 'core/DeadWorkflow/1.0.0'))).toBe(true);
     expect(readPurgeLog().some((record) => record.type === 'orphaned-logs')).toBe(true);
   });
 
@@ -481,6 +514,242 @@ describe('C4 — orphaned live logs', () => {
 
     expect(result.orphanedLiveLogs.dirs).toEqual([]);
     expect(fs.existsSync(path.join(logsDir, 'run-1.json'))).toBe(true);
+  });
+
+  // R3 — code workflows are registered from TypeScript and NEVER have a YAML
+  // file. Deciding "orphaned" from the YAML file alone deletes their history.
+  it('never treats a registered CODE workflow as orphaned (no YAML file, still live)', async () => {
+    const logsDir = writeOrphanLogs('CleanCacheWorkflow');
+    expect(registeredWorkflowIds).toContain('core.CleanCacheWorkflow@1.0.0');
+    expect(fs.existsSync(path.join(catalogRoot, 'core/CleanCacheWorkflow/1.0.0/CleanCacheWorkflow.yaml'))).toBe(false);
+
+    const result = await service.purgeArchives({
+      olderThanDays: 180,
+      dryRun: false,
+      purgeOrphanedLiveLogs: true,
+    });
+
+    expect(result.orphanedLiveLogs.dirs).toEqual([]);
+    expect(fs.existsSync(path.join(logsDir, 'run-1.json'))).toBe(true);
+  });
+
+  // R3 — without the registry, "orphaned" cannot be decided. Refuse, and say so.
+  it('skips the sweep entirely (deleting nothing) when the registry cannot be read', async () => {
+    const logsDir = writeOrphanLogs();
+    registryAvailable = false;
+
+    const result = await service.purgeArchives({
+      olderThanDays: 180,
+      dryRun: false,
+      purgeOrphanedLiveLogs: true,
+    });
+
+    expect(result.orphanedLiveLogs.registry.available).toBe(false);
+    expect(result.orphanedLiveLogs.registry.error).toMatch(/registry unavailable/);
+    expect(result.orphanedLiveLogs.dirs).toEqual([]);
+    expect(result.orphanedLiveLogs.deletedDirs).toBe(0);
+    expect(result.warnings.join(' ')).toMatch(/registry could not be read/);
+    expect(fs.existsSync(path.join(logsDir, 'run-1.json'))).toBe(true);
+  });
+});
+
+// ── R1: the archive window cannot be lowered by the caller ──────────────────
+
+describe('R1 — archiveWindowDays may only make the check stricter', () => {
+  it('cannot unlock a smaller olderThanDays by passing a lower archiveWindowDays', async () => {
+    const bucket = writeBucket(`core/Def/1.0.0/${NEW}`);
+
+    await expect(
+      service.purgeArchives({ olderThanDays: 2, archiveWindowDays: 1, dryRun: false }),
+    ).rejects.toThrow(/strictly greater than the archive window \(30 days\)/);
+
+    // The probe from the review: last month's bucket must NOT become eligible.
+    expect(fs.existsSync(path.join(bucket, 'instances.json'))).toBe(true);
+    expect(readPurgeLog()).toEqual([]);
+  });
+
+  it('still honours an override that RAISES the window above the configured one', async () => {
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+
+    await expect(
+      service.purgeArchives({ olderThanDays: 180, archiveWindowDays: 200, dryRun: false }),
+    ).rejects.toThrow(/strictly greater than the archive window \(200 days\)/);
+  });
+
+  it('never reports an effective window below the configured one', async () => {
+    process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS = '60';
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+
+    const result = await service.purgeArchives({
+      olderThanDays: 61,
+      archiveWindowDays: 10,
+      dryRun: true,
+    });
+
+    expect(result.archiveWindowDays).toBe(60);
+    expect(result.buckets).toHaveLength(1);
+  });
+});
+
+// ── R4: a legacy directory is aged by its CONTENTS too ─────────────────────
+
+describe('R4 — legacy directories are aged by max(dir mtime, newest content)', () => {
+  it('keeps a legacy directory whose directory stamp is old but whose content is fresh', async () => {
+    const legacy = path.join(archiveRoot, 'core/Def/1.0.0/legacy-export');
+    fs.mkdirSync(legacy, { recursive: true });
+    // Fresh content, then an old DIRECTORY stamp (a directory's mtime does not
+    // move when a file inside it is written — that is the bug being pinned).
+    fs.writeFileSync(path.join(legacy, 'fresh.json'), '{}');
+    const ancient = new Date('2000-01-01T00:00:00.000Z');
+    fs.utimesSync(legacy, ancient, ancient);
+
+    const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+    expect(result.buckets).toEqual([]);
+    expect(fs.existsSync(path.join(legacy, 'fresh.json'))).toBe(true);
+  });
+
+  it('still purges a legacy directory whose content is genuinely old', async () => {
+    const legacy = path.join(archiveRoot, 'core/Def/1.0.0/stale-export');
+    fs.mkdirSync(legacy, { recursive: true });
+    fs.writeFileSync(path.join(legacy, 'old.json'), '{}');
+    const ancient = new Date('2000-01-01T00:00:00.000Z');
+    fs.utimesSync(path.join(legacy, 'old.json'), ancient, ancient);
+    fs.utimesSync(legacy, ancient, ancient);
+
+    const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+    expect(result.deletedBuckets).toBe(1);
+    expect(result.buckets[0]).toMatchObject({ ageSource: 'mtime', bucket: 'core/Def/1.0.0/stale-export' });
+    expect(fs.existsSync(legacy)).toBe(false);
+  });
+});
+
+// ── R5: the archive root is allow-listed to <workflows>/archive ────────────
+
+describe('R5 — archive root allow-list', () => {
+  it('refuses a live sibling such as <workflows>/schedules', async () => {
+    const schedules = path.join(workflowsRoot, 'schedules');
+    const liveDeep = path.join(schedules, 'a/b/c/old');
+    fs.mkdirSync(liveDeep, { recursive: true });
+
+    await expect(
+      service.purgeArchives({ olderThanDays: 180, dryRun: false, archiveRoot: schedules }),
+    ).rejects.toThrow(/must be that directory or a directory inside it/);
+
+    expect(fs.existsSync(liveDeep)).toBe(true);
+  });
+
+  it('still accepts the archive root itself and a directory inside it', async () => {
+    const tenantRoot = path.join(archiveRoot, 'tenant-a');
+    writeBucket('tenant-a/core/Def/1.0.0/' + OLD); // lives under archiveRoot
+    expect(fs.existsSync(tenantRoot)).toBe(true);
+
+    const result = await service.purgeArchives({
+      olderThanDays: 180,
+      dryRun: true,
+      archiveRoot: tenantRoot,
+    });
+
+    expect(result.buckets.map((bucket) => bucket.bucket)).toEqual([`core/Def/1.0.0/${OLD}`]);
+  });
+});
+
+// ── R2: a deletion that fails partway is reported truthfully ───────────────
+
+describe('R2 — partial deletions are reported, not swallowed', () => {
+  it('reports partially-deleted with the bytes actually removed and success: false', async () => {
+    const bucket = writeBucket(`core/Def/1.0.0/${OLD}`, {
+      'a.json': 'x'.repeat(10),
+      'blocked.json': 'y'.repeat(20),
+    });
+    // The service works on the realpath-resolved tree (macOS /var -> /private/var),
+    // so match on the resolved paths.
+    const blocked = path.join(fs.realpathSync(bucket), 'blocked.json');
+    const realUnlink = fs.unlinkSync.bind(fs);
+
+    const unlinkSpy = jest.spyOn(fs, 'unlinkSync').mockImplementation(((target: any) => {
+      if (String(target) === blocked) {
+        const error: any = new Error('EACCES: permission denied, unlink \'blocked.json\'');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return realUnlink(target);
+    }) as any);
+
+    try {
+      const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+      const record = result.buckets[0];
+      expect(record.status).toBe('partially-deleted');
+      expect(record.status).not.toBe('skipped');
+      expect(record.bytesRemoved).toBe(10);
+      expect(record.filesRemoved).toBe(1);
+      expect(record.failures?.[0].error).toMatch(/EACCES/);
+
+      expect(result.success).toBe(false);
+      expect(result.deletedBuckets).toBe(0);
+      expect(result.partiallyDeletedBuckets).toBe(1);
+      expect(result.partiallyDeletedBytes).toBe(10);
+      expect(result.message).toMatch(/PARTIALLY deleted/);
+      expect(result.message).not.toMatch(/No archive buckets/);
+      expect(result.warnings.join(' ')).toMatch(/PARTIAL DELETION/);
+
+      // The half-deleted bucket is still there, with only the removable file gone.
+      expect(fs.existsSync(path.join(bucket, 'a.json'))).toBe(false);
+      expect(fs.existsSync(blocked)).toBe(true);
+    } finally {
+      unlinkSpy.mockRestore();
+    }
+  });
+});
+
+// ── R6: the two guards the mutation run could delete without a failure ─────
+
+describe('R6 — root === <workflows> refusal is pinned', () => {
+  it('refuses archiveRoot equal to the workflows directory', async () => {
+    // With this root the depth-4 scan reads catalog/<ns>/<name>/<ver> as buckets.
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    const catalogVersion = path.join(catalogRoot, 'core/Def/1.0.0');
+    fs.mkdirSync(path.join(catalogVersion, 'logs'), { recursive: true });
+
+    await expect(
+      service.purgeArchives({ olderThanDays: 180, dryRun: false, archiveRoot: workflowsRoot }),
+    ).rejects.toThrow(/must be that directory or a directory inside it/);
+
+    expect(fs.existsSync(catalogVersion)).toBe(true);
+  });
+});
+
+describe('R6 — the pre-delete re-check is pinned', () => {
+  it('re-validates the bucket immediately before deleting and refuses the whole bucket', async () => {
+    const bucket = writeBucket(`core/Def/1.0.0/${OLD}`, { 'a.json': 'x'.repeat(5) });
+    // The service works on the realpath-resolved tree (macOS /var -> /private/var),
+    // so match on the resolved path.
+    const bucketReal = fs.realpathSync(bucket);
+    const realLstat = fs.lstatSync.bind(fs);
+
+    // Simulate the tree changing between the scan and the delete: the bucket now
+    // looks like a symlink. Only the PRE-DELETE guard calls lstat on this exact
+    // path, so removing that call makes this test delete the bucket and fail.
+    const lstatSpy = jest.spyOn(fs, 'lstatSync').mockImplementation(((target: any, ...rest: any[]) => {
+      if (path.resolve(String(target)) === bucketReal) {
+        return { isSymbolicLink: () => true, isDirectory: () => false } as any;
+      }
+      return (realLstat as any)(target, ...rest);
+    }) as any);
+
+    try {
+      const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+      expect(result.buckets[0].status).toBe('skipped');
+      expect(result.buckets[0].skippedReason).toMatch(/symbolic link/);
+      expect(result.buckets[0].bytesRemoved).toBe(0);
+      expect(result.deletedBuckets).toBe(0);
+      expect(fs.existsSync(path.join(bucket, 'a.json'))).toBe(true);
+    } finally {
+      lstatSpy.mockRestore();
+    }
   });
 });
 

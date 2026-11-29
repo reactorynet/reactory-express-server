@@ -69,25 +69,32 @@ inputs:
     type: string
     required: false
     description: >-
-      Absolute archive root. Defaults to <REACTORY_DATA>/workflows/archive and
-      must resolve strictly inside <REACTORY_DATA>/workflows (path-traversal
-      guard). REACTORY_WORKFLOW_ARCHIVE_ROOT is the environment fallback.
+      Absolute archive root. It must resolve to <REACTORY_DATA>/workflows/archive
+      or a directory inside it — the root is ALLOW-LISTED, not merely checked for
+      traversal, because its live siblings (catalog, schedules, config) hold
+      4-deep directories that a bucket scan would treat as archives.
+      REACTORY_WORKFLOW_ARCHIVE_ROOT is the environment fallback.
   purgeOrphanedLiveLogs:
     type: boolean
     required: false
     default: false
     description: >-
       Opt-in (C4): also delete catalog/<ns>/<name>/<ver>/logs directories that
-      have NO YAML definition and whose newest log is older than the cutoff.
-      Destructive for a live-but-temporarily-unregistered definition — off by
-      default.
+      are ORPHANED — not registered in the workflow registry AND with no YAML
+      definition — and whose newest log is older than the cutoff. A code
+      workflow never has a YAML file, so the registry is what tells a live code
+      definition from a dead one. If the registry cannot be read the sweep is
+      skipped and nothing is deleted. Off by default: a live-but-temporarily-
+      unregistered definition would lose its logs.
   archiveWindowDays:
     type: number
     required: false
     description: >-
       The archive workflow's own window, used by the ordering assertion.
-      Defaults to REACTORY_WORKFLOW_ARCHIVE_DAYS (30). Raising it can only make
-      the purge more careful.
+      Defaults to REACTORY_WORKFLOW_ARCHIVE_DAYS (30). The effective value is
+      max(this, REACTORY_WORKFLOW_ARCHIVE_DAYS or 30): this input can only make
+      the purge MORE careful, never less — passing a smaller number here cannot
+      unlock a smaller olderThanDays.
 
 steps:
   - id: start
@@ -134,29 +141,26 @@ steps:
         archiveRoot: "${input.archiveRoot || env.REACTORY_WORKFLOW_ARCHIVE_ROOT}"
         archiveWindowDays: "${input.archiveWindowDays || env.REACTORY_WORKFLOW_ARCHIVE_DAYS}"
 
-  # Observability only: this engine executes steps linearly, so the branch is
-  # recorded in the step outputs rather than driving nested steps. The service
-  # already iterated the buckets it reports.
-  - id: anyCandidates
-    name: Did any bucket match?
-    type: condition
-    dependsOn: purge
-    config:
-      condition: "step.purge.outputs.result.buckets.length > 0"
-
+  # The summary is logged from the service's own result, using the path the
+  # template resolver actually reads (`steps.<id>.outputs.result.*`). The earlier
+  # `steps.<id>.result.*` form resolves to nothing, and a second `condition` step
+  # (`anyCandidates`) was dead weight: nothing depended on it and the linear
+  # executor does not branch.
   - id: logSummary
     name: Log the summary
     type: log
     dependsOn: purge
     config:
       level: warn
-      message: "${steps.purge.result.message}"
+      message: "${steps.purge.outputs.result.message}"
       data:
-        cutoff: "${steps.purge.result.cutoff}"
-        archiveRoot: "${steps.purge.result.archiveRoot}"
-        bytes: "${steps.purge.result.bytes}"
-        deletedBuckets: "${steps.purge.result.deletedBuckets}"
-        purgeLog: "${steps.purge.result.purgeLog}"
+        cutoff: "${steps.purge.outputs.result.cutoff}"
+        archiveRoot: "${steps.purge.outputs.result.archiveRoot}"
+        bytes: "${steps.purge.outputs.result.bytes}"
+        deletedBuckets: "${steps.purge.outputs.result.deletedBuckets}"
+        partiallyDeletedBuckets: "${steps.purge.outputs.result.partiallyDeletedBuckets}"
+        success: "${steps.purge.outputs.result.success}"
+        purgeLog: "${steps.purge.outputs.result.purgeLog}"
 
   - id: end
     name: End

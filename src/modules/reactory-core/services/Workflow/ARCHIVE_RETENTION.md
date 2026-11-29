@@ -43,6 +43,14 @@ represent has been reclaimed. Use a larger olderThanDays (default 180) or fix
 REACTORY_WORKFLOW_ARCHIVE_DAYS.
 ```
 
+**The `archiveWindowDays` input may only RAISE the window.** The effective value
+is `max(input, REACTORY_WORKFLOW_ARCHIVE_DAYS ?? 30)`. An input below the
+configured value is ignored, because otherwise a caller could switch the
+assertion off with the very parameter documented as "raising it can only make the
+purge more careful" — `olderThanDays: 2, archiveWindowDays: 1` would have deleted
+last month's bucket. The effective value is returned in
+`result.archiveWindowDays`.
+
 ## Age comes from the bucket NAME (C2)
 
 `mtime` changes on copy, rsync, restore-from-backup and on any tool that touches
@@ -52,8 +60,11 @@ the tree, so a restored archive would look brand new and be retained forever.
   cutoff (`monthEndUtc < cutoff`). Using the month end rather than the month
   start keeps the newest bucket alive for the days it legitimately holds data.
 * A directory whose name does not parse as `YYYY-MM` (legacy / hand-placed) falls
-  back to `mtime`, and the run logs a `warn` naming the directory so the operator
-  knows the age was guessed.
+  back to `mtime` — specifically **`max(directory mtime, newest file mtime in the
+  tree)`** — and the run logs a `warn` naming the directory, so the operator knows
+  the age was guessed. The `max` matters: a directory's mtime does not move when a
+  file *inside* it is rewritten, so a legacy directory holding an hour-old export
+  would otherwise be aged from a stale directory stamp and deleted.
 * All arithmetic is UTC. "6 months" is never computed in local time.
 
 ## Deletion procedure (C3)
@@ -69,21 +80,46 @@ For each bucket older than the cutoff:
 Never deleted: the archive root, the bucket's parent definition directory,
 `manifest.index.json`, `purge.log.ndjson`, `.purge.lock`.
 
+### Statuses
+
+| Status | Meaning |
+|---|---|
+| `would-delete` | dry run; the bucket matches and nothing was touched |
+| `deleted` | the bucket was removed completely |
+| `partially-deleted` | the deletion **started and did not finish**; `bytesRemoved`/`filesRemoved` say what is gone, `failures` says what stopped it |
+| `skipped` | a guard refused **before any byte was removed** |
+
+A partial deletion sets `success: false` and adds a `PARTIAL DELETION` warning to
+`result.warnings` and to the message. It is never reported as `skipped`, and a
+run that partially deleted a bucket never says "No archive buckets … were found".
+
 ### Guards
 
 | Guard | Refusal |
 |---|---|
-| `archiveRoot` outside `<REACTORY_DATA>/workflows` | `PATH_GUARD` — includes `/`, `../../`, and a symlink whose target escapes |
-| `archiveRoot` equal to `<REACTORY_DATA>/workflows` | `PATH_GUARD` — a scan there would descend into the catalog |
-| `archiveRoot` inside `<REACTORY_DATA>/workflows/catalog` | `PATH_GUARD` — the catalog is live data, not archives |
+| `archiveRoot` not `<workflows>/archive` or below it | `PATH_GUARD` — this is an **allow-list**: it also refuses `<workflows>` itself (`/`, `../../` and symlink escapes fall out of the same check) and its live siblings `catalog`, `schedules`, `config` |
 | bucket shallower than `<ns>/<name>/<ver>/<YYYY-MM>` | `BUCKET_GUARD` |
 | bucket is a symlink / not a directory | `BUCKET_GUARD` |
 | bucket resolves outside the root through a symlinked ancestor | `BUCKET_GUARD` |
 | another purge holds `archive/.purge.lock` | `PURGE_LOCKED` |
 | bucket holds `.lock` or `.archive.lock` | skipped (an archive run may be writing it) |
 
+A deny-list could not express the root rule: `workflows/schedules` is neither
+`workflows` nor `catalog`, and deleting it is exactly as destructive as deleting
+the catalog. Archive buckets are written to one place, so that place is the only
+legal root.
+
 Bucket-level guards are re-checked immediately before deletion — the scan's
-answer is never trusted on its own.
+answer is never trusted on its own. Both the pre-delete re-check and the
+`root === <workflows>` refusal are pinned by tests that fail if the guard is
+removed.
+
+### Locking (C6)
+
+A deleting run takes `archive/.purge.lock` with `O_EXCL`. The lock records its
+pid; if the holder is no longer running, the lock is taken over (and the takeover
+is reported as a warning) instead of blocking every future run until a human
+removes the file. A live holder still refuses the run.
 
 ## `dryRun`
 
@@ -93,36 +129,44 @@ no audit record, no directory. It reports:
 ```ts
 {
   buckets: [{ bucket, bytes, files, bucketMonth, ageSource, effectiveDate,
-              ageDays, instanceCount, archivedAt, status: 'would-delete' }],
+              ageDays, instanceCount, archivedAt, bytesRemoved, status }],
   bytes, oldest, newest,
   cutoff, olderThanDays, archiveWindowDays, archiveRoot,
-  orphanedLiveLogs: { requested, dirs, bytes },
-  purgeLog, lock, durationMs, success, message
+  orphanedLiveLogs: { requested, dirs, bytes, registry },
+  purgeLog, lock, warnings, durationMs, success, message
 }
 ```
 
 `bytes`, `oldest` and `newest` describe the buckets that are (or would be)
-removed; a bucket skipped because it is locked is listed with `status:
-'skipped'` and a reason, and is excluded from the totals.
+removed; a bucket skipped by a guard is listed with `status: 'skipped'` and a
+reason, and is excluded from the totals.
 
 ## C4 — the orphaned live logs: **opt-in, off by default**
 
 Decision recorded here as the ticket requires.
 
 The tree also holds definition-scoped run logs under
-`catalog/<ns>/<name>/<ver>/logs/`. Some belong to definitions that no longer have
-a YAML file (`catalog/core/CleanCacheWorkflow/1.0.0/logs/` is the known
-example) — nothing will ever archive those through the workflow-driven path, and
-they are the largest single pile of reclaimable bytes.
+`catalog/<ns>/<name>/<ver>/logs/`, and some of them belong to definitions that
+are no longer registered — the largest single pile of reclaimable bytes.
 
-`purgeArchives({ purgeOrphanedLiveLogs: true })` will also delete such a `logs`
-directory when **all** of the following hold:
+**"Orphaned" is not "no YAML file".** Code workflows are registered from
+TypeScript (`workflows.push(CleanCacheWorkflow.meta)`) and never have a YAML
+file, so a YAML-only test flags every live code definition — including
+`core.CleanCacheWorkflow`, which an earlier draft of this document wrongly gave as
+the example of a dead one. A `logs` directory is a candidate only when **all** of
+the following hold:
 
 1. it is exactly `<catalog>/<ns>/<name>/<ver>/logs` (depth-checked);
-2. its version directory contains **no** `.yaml` / `.yml` file — re-checked
+2. `ns.name@ver` is **not registered** in the workflow registry
+   (`core.ReactoryWorkflowService@1.0.0.getWorkflowRegistry()`), and
+3. its version directory contains **no** `.yaml` / `.yml` file — both re-checked
    immediately before deletion, so a definition that reappears in between wins;
-3. its **newest** log file is older than the cutoff;
-4. it is not a symlink and does not resolve outside the catalog.
+4. its **newest** log file is older than the cutoff;
+5. it is not a symlink and does not resolve outside the catalog.
+
+If the registry cannot be read, the sweep is **skipped entirely** (nothing
+deleted) and the reason is reported in `warnings` and
+`orphanedLiveLogs.registry.error`: orphan status cannot be decided without it.
 
 It defaults to `false`: a live-but-temporarily-unregistered definition (during a
 redeploy, or a definition being edited) would lose its logs. Enabling it is a
@@ -132,8 +176,8 @@ deliberate, separate decision — the workflow exposes it as its own input.
 
 The ticket prefers a service over `cli_command rm -rf`, and that preference is
 followed completely: `core.PurgeWorkflowArchives@1.0.0` is a thin driver
-(`start → log → set_variable → service_invoke → condition → log → end`). There is
-no `cli_command`, no path interpolation and no `-rf` anywhere in the path from
+(`start → log → set_variable → service_invoke → log → end`). There is no
+`cli_command`, no path interpolation and no `-rf` anywhere in the path from
 workflow input to deletion. The service's own `deleteTreeContents` is the only
 deletion primitive.
 
@@ -150,7 +194,7 @@ Not scheduled by this ticket. When it is:
 ## Risks the operator owns
 
 * **Irreversible.** There is no recycle bin. `dryRun: true` by default, the C1
-  assertion and the path guard are load-bearing, not polish.
+  assertion and the root allow-list are load-bearing, not polish.
 * **Backups.** If `reactory-data/backups/` includes the archive tree, purging
   locally does not free backup space, and a restore would resurrect purged
   buckets. Confirm retention policy with whoever owns backups before the first
@@ -173,4 +217,5 @@ bin/reactory workflow start core.PurgeWorkflowArchives@1.0.0 \
 Audit trail: `<REACTORY_DATA>/workflows/archive/purge.log.ndjson` — one
 `type: "bucket"` record per deletion (written before the bytes go), one
 `type: "orphaned-logs"` record when that opt-in is used, and one `type: "run"`
-summary per deleting run.
+summary per deleting run (which now also carries
+`bucketsPartiallyDeleted`/`bytesPartiallyDeleted` and any `warnings`).
