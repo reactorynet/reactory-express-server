@@ -24,12 +24,13 @@ import {
 import { clearArchiveLookupCaches } from '../archiveIo';
 import { resolveInstanceLogTarget } from '../logResolution';
 import {
+  clearArchivePathCache,
   denyArchivedStatic,
   isArchivePath,
   isArchivedPayloadPath,
   isArchivedWorkflowLogPath,
   isAuthenticatedUser,
-  resolveArchivedLogFile,
+  resolveArchiveDecision,
   serveArchivedWorkflowLog,
 } from '../../../../../express/routes/serveArchivedWorkflowLog';
 
@@ -219,7 +220,7 @@ describe('CDNRouter wiring (N3)', () => {
     expect(limiterAt).toBeLessThan(decoderAt);
 
     // Scoped: non-archive CDN traffic must not be throttled by a log limit.
-    expect(routerSource).toMatch(/skip:\s*\(req[^)]*\)\s*=>\s*!isArchivedWorkflowLogPath/);
+    expect(routerSource).toMatch(/skip:\s*\(req[^)]*\)\s*=>\s*!isArchivedLogRequest/);
   });
 
   // B1: the deny MUST be mounted ahead of express.static, or the archive is
@@ -286,11 +287,17 @@ describe('serveArchivedWorkflowLog (F3)', () => {
 
   beforeEach(() => {
     dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-cdn-'));
+    // Both roots point at the temp dir: that equality is what places the archive
+    // under the static root, which is the case being guarded.
+    delete process.env.REACTORY_DATA;
     process.env.APP_DATA_ROOT = dataRoot;
+    clearArchivePathCache();
   });
 
   afterEach(() => {
     delete process.env.APP_DATA_ROOT;
+    delete process.env.REACTORY_DATA;
+    clearArchivePathCache();
     removeTree(dataRoot);
   });
 
@@ -304,32 +311,48 @@ describe('serveArchivedWorkflowLog (F3)', () => {
   // REJECTED (400), not normalised into a file that merely happens to be inside
   // the root. Each segment has to pass an allowlist that cannot express `..`.
   it('REJECTS a traversal attempt outright', () => {
-    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/../../etc/passwd')).toBeNull();
-    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/a/../../../etc/passwd')).toBeNull();
-    // Dot-only and dot-leading segments are not names we serve.
-    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/./a.log.gz')).toBeNull();
-    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/.hidden/a.log.gz')).toBeNull();
-    // Encoded/absolute tricks survive as literal segments and must fail the allowlist.
-    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/%2e%2e/a.log.gz')).toBeNull();
-    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/a b/a.log.gz')).toBeNull();
+    // `..` is collapsed by the resolver, so these land OUTSIDE the archive (or
+    // outside the root) and are not archive requests at all — never payload/log.
+    for (const attempt of [
+      '/workflows/archive/../../etc/passwd',
+      '/workflows/archive/a/../../../etc/passwd',
+      '/workflows/archive/%2e%2e/%2e%2e/etc/passwd',
+    ]) {
+      expect(resolveArchiveDecision(attempt).kind).not.toBe('log');
+      expect(resolveArchiveDecision(attempt).kind).not.toBe('payload');
+    }
+
+    // A malformed escape is a bad request, not something to resolve.
+    expect(resolveArchiveDecision('/workflows/archive/%ZZ/a.log.gz').kind).toBe('bad-path');
   });
 
-  it('serves a legitimate archived log path and nothing degenerate', () => {
-    const resolved = resolveArchivedLogFile(
-      dataRoot,
-      '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/run-1.log.gz',
-    );
-    expect(resolved).toBe(
-      path.join(
-        dataRoot,
-        'workflows', 'archive', 'core', 'DemoWorkflow', '1.0.0', '2026-10', 'logs', 'run-1.log.gz',
-      ),
-    );
+  it('resolves a legitimate archived log path to the real file', () => {
+    const relative = '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/run-1.log.gz';
+    const file = path.join(dataRoot, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'x');
 
-    // No data root, empty path, or a path of only slashes → nothing to serve.
-    expect(resolveArchivedLogFile('', '/workflows/archive/a.log.gz')).toBeNull();
-    expect(resolveArchivedLogFile(dataRoot, '')).toBeNull();
-    expect(resolveArchivedLogFile(dataRoot, '///')).toBeNull();
+    const decision = resolveArchiveDecision(relative);
+    expect(decision.kind).toBe('log');
+    // Resolved through realpath, so it is the canonical on-disk location.
+    expect(fs.realpathSync(decision.file as string)).toBe(fs.realpathSync(file));
+
+    // An empty path is not malformed — it is simply not the archive (express
+    // resolves it to the root and 404s or serves the index as it always did).
+    expect(resolveArchiveDecision('').kind).toBe('not-archive');
+  });
+
+  it('classifies a non-log archive artefact as a payload, existing or not', () => {
+    expect(
+      resolveArchiveDecision('/workflows/archive/core/A/1.0.0/2026-10/instances.ndjson.gz').kind,
+    ).toBe('payload');
+    expect(
+      resolveArchiveDecision('/workflows/archive/core/A/1.0.0/2026-10/manifest.json').kind,
+    ).toBe('payload');
+    expect(resolveArchiveDecision('/workflows/archive/manifest.index.json').kind).toBe('payload');
+
+    // A path outside the archive is not our business.
+    expect(resolveArchiveDecision('/themes/dark.css').kind).toBe('not-archive');
   });
 
   it('serves an archived log as DECODED text, not gzip bytes', async () => {

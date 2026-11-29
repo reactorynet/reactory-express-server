@@ -23,22 +23,31 @@
  * inputs, variables and step results, sometimes with credentials — was fetchable
  * by anyone.
  *
- * Three things close that:
- *  1. `denyArchivedStatic` runs BEFORE `express.static` and 404s the entire
- *     archive subtree, so no file in it is ever served as a static asset.
- *  2. `serveArchivedWorkflowLog` is the only way in, and it requires a REAL
- *     authenticated user — `passport.authenticate(['jwt','anonymous'])` never
- *     rejects, because the anonymous strategy always succeeds, so being "past
- *     passport" proves nothing.
- *  3. The instance payloads (`instances*.ndjson.gz`, `manifest.json`) have NO
- *     web route at all. They are export artefacts for restore/audit, not
- *     downloadables.
+ * DECIDE ON THE FILE, NOT THE URL (review round 2)
+ * ------------------------------------------------
+ * A first attempt matched `req.path` against `/workflows/archive`. That is not the
+ * string `express.static` acts on: serve-static percent-decodes, joins and
+ * normalises the path before opening anything, so `/workflows/%61rchive/...`,
+ * `/workflows//archive/...`, `/workflows/./archive/...` and (on a case-insensitive
+ * volume) `/Workflows/Archive/...` all reached the disk while the raw-string check
+ * saw none of them. Every one of those leaked the payload.
  *
- * PATH SAFETY
- * -----------
- * The requested path is attacker-influenced, so it is never handed to the
- * filesystem as-is. Each segment must match an allowlist that cannot express
- * traversal, and the assembled path is then checked to stay under the data root.
+ * So the decision is made on the resolved filesystem path instead:
+ *   1. decode exactly once (`decodeURIComponent`; a malformed escape is a 400),
+ *   2. `path.resolve` against the static root — this collapses `//`, `.` and `..`,
+ *   3. `realpath` the longest existing prefix, which resolves symlinks AND
+ *      canonicalises case on a case-insensitive filesystem,
+ *   4. compare against the realpath of the archive root.
+ * Whatever the URL looked like, a request is only "not archive" if the FILE it
+ * would open is not inside the archive.
+ *
+ * Access rules once inside:
+ *   - `<…>/logs/<id>.log.gz` → serve decoded, but ONLY to a real authenticated
+ *     user (the anonymous strategy always succeeds, so being past passport proves
+ *     nothing);
+ *   - anything else in the subtree (the NDJSON payload, the manifests, any future
+ *     artefact) → 404, even for an authenticated caller. They are restore/audit
+ *     export artefacts, not downloads.
  */
 
 import * as fs from 'fs';
@@ -47,42 +56,40 @@ import * as zlib from 'zlib';
 
 import logger from '@reactory/server-core/logging';
 
-/** Every archived artefact lives under this prefix. */
+/** Every archived artefact lives under this prefix (for cheap pre-checks/tests). */
 export const ARCHIVE_ROOT_PREFIX = '/workflows/archive';
 
-/** App-data-relative paths the decoder owns. */
-const ARCHIVED_LOG_PATH = /^\/workflows\/archive\/.+\.log\.gz$/;
+/** The only file shape this route will ever send. */
+const ARCHIVED_LOG_SUFFIX = '.log.gz';
+const LOGS_DIR = 'logs';
 
-/**
- * One URL path segment we are willing to resolve.
- *
- * Must start with an alphanumeric, underscore or hyphen — so it can never be `.`
- * or `..` — and may then contain dots (version strings, bucket months and log
- * filenames all need them).
- */
-const SAFE_PATH_SEGMENT = /^(?!\.+$)[A-Za-z0-9_-][A-Za-z0-9_.-]*$/;
+export type ArchiveDecisionKind = 'not-archive' | 'payload' | 'log' | 'bad-path';
 
-/** True for anything inside the archive subtree. */
+export interface IArchiveDecision {
+  kind: ArchiveDecisionKind;
+  /** Absolute, realpath-resolved path of the file the request would open. */
+  file?: string;
+  /** Absolute realpath of the archive root, for diagnostics. */
+  archiveRoot?: string;
+}
+
+/** True for anything that LOOKS like the archive prefix before decoding. */
 export function isArchivePath(requestPath: string): boolean {
   const value = String(requestPath ?? '');
   return value === ARCHIVE_ROOT_PREFIX || value.startsWith(`${ARCHIVE_ROOT_PREFIX}/`);
 }
 
-/**
- * True when `requestPath` is an archived workflow LOG this handler serves.
- * Exported so the route can be reasoned about (and tested) without Express.
- */
+/** True when `requestPath` is spelled as an archived log (raw, undecoded). */
 export function isArchivedWorkflowLogPath(requestPath: string): boolean {
-  return ARCHIVED_LOG_PATH.test(requestPath);
+  const value = String(requestPath ?? '');
+  return isArchivePath(value) && value.endsWith(ARCHIVED_LOG_SUFFIX);
 }
 
 /**
  * True for archive artefacts that must NEVER be served over HTTP.
  *
- * That is everything in the subtree that is not a decoded log: the NDJSON
- * payload, the bucket manifest, the root index, and anything else a future
- * version might write. Expressed as "archive path AND not a log" so a new
- * artefact is denied by default rather than leaking by omission.
+ * Expressed as "inside the archive AND not a log" so a new artefact type is
+ * denied by default rather than leaking by omission.
  */
 export function isArchivedPayloadPath(requestPath: string): boolean {
   return isArchivePath(requestPath) && !isArchivedWorkflowLogPath(requestPath);
@@ -91,17 +98,14 @@ export function isArchivedPayloadPath(requestPath: string): boolean {
 /**
  * True when the request carries a REAL identity.
  *
- * The anonymous strategy always succeeds with `{ id: -1, anon: true }`, so the
+ * ReactoryAnonStrategy always succeeds with `{ id: -1, anon: true }`, so the
  * presence of `req.user` is not evidence of authentication. Both markers are
- * checked: a caller that lost the `anon` flag but kept id -1 is still anonymous.
+ * checked, plus the absence of an id entirely.
  */
 export function isAuthenticatedUser(user: any): boolean {
   if (!user || typeof user !== 'object') return false;
-  // ReactoryAnonStrategy's guest. `JwtAuth` also short-circuits userId '-1'.
   if (user.anon === true) return false;
 
-  // A real user always carries an id (User.id is a String; the JWT strategy
-  // returns the User document). Absence of one is not an identity.
   const id = user.id;
   if (id === undefined || id === null || id === '') return false;
   if (id === -1 || id === '-1') return false;
@@ -110,65 +114,161 @@ export function isAuthenticatedUser(user: any): boolean {
 }
 
 /**
- * Resolve `requestPath` to an absolute file inside `dataRoot`.
+ * `realpath` the longest existing prefix of `target`, then re-append the rest.
  *
- * Returns null for anything we will not serve: a missing data root, an empty
- * path, a segment outside the allowlist, or a result that escapes the root. The
- * caller turns null into a 400 and never touches the filesystem.
+ * Lets us canonicalise a path that does not exist yet (a 404 candidate) the same
+ * way we canonicalise the archive root, and resolves symlinks + case folding for
+ * the part that does exist.
  */
-export function resolveArchivedLogFile(dataRoot: string, requestPath: string): string | null {
-  if (!dataRoot || !requestPath) return null;
+function realpathLongestExisting(target: string): string {
+  let current = path.resolve(target);
+  const tail: string[] = [];
 
-  const segments = String(requestPath).split('/').filter((segment) => segment.length > 0);
-  if (segments.length === 0) return null;
-
-  // Every segment must be an allowlisted name. This is what makes `..`
-  // (and absolute paths, and backslash tricks) impossible to express.
-  for (const segment of segments) {
-    if (!SAFE_PATH_SEGMENT.test(segment)) return null;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        // Nothing on this path exists; the lexical form is all we have.
+        return path.resolve(target);
+      }
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
   }
+}
 
-  const root = path.resolve(dataRoot);
-  const target = path.join(root, ...segments);
+/** Cache of the canonical archive root per data root (it does not move). */
+const archiveRootCache = new Map<string, string>();
 
-  // Belt and braces: even with validated segments, never serve outside the root.
-  if (target !== root && !target.startsWith(`${root}${path.sep}`)) return null;
-  return target;
+/** Test hook: forget the cached archive roots. */
+export function clearArchivePathCache(): void {
+  archiveRootCache.clear();
+}
+
+/** Static root the CDN serves. */
+export function resolveStaticRoot(): string {
+  return process.env.APP_DATA_ROOT || process.env.REACTORY_DATA || '';
+}
+
+/** Archive root as written by WorkflowArchiveService. */
+export function resolveArchiveRootForCdn(): string {
+  const dataRoot = process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '';
+  if (!dataRoot) return '';
+  return path.join(dataRoot, 'workflows', 'archive');
+}
+
+/** Canonical archive root, memoised per data root. */
+function archiveRootReal(archiveRoot: string): string {
+  const cached = archiveRootCache.get(archiveRoot);
+  if (cached) return cached;
+  const real = realpathLongestExisting(archiveRoot);
+  archiveRootCache.set(archiveRoot, real);
+  return real;
 }
 
 /**
- * Express middleware: hard-404 the whole archive subtree.
+ * Decide what to do with a request, based on the FILE it would open.
  *
- * Mounted BEFORE `express.static`, so no archived file is ever served as a static
- * asset. 404 rather than 403 so the response does not confirm that a bucket or
- * instance id exists.
+ * This is the single place the archive boundary is decided; the log route and the
+ * static deny both consume it, so they cannot disagree.
  */
-export function denyArchivedStatic(
-  req: { path: string },
-  res: any,
-  next: (error?: any) => void,
-): void {
-  if (!isArchivePath(req.path)) {
-    next();
-    return;
+export function resolveArchiveDecision(
+  rawPath: string,
+  options: { staticRoot?: string; archiveRoot?: string } = {},
+): IArchiveDecision {
+  const staticRoot = options.staticRoot || resolveStaticRoot();
+  const archiveRoot = options.archiveRoot || resolveArchiveRootForCdn();
+  if (!staticRoot || !archiveRoot) return { kind: 'bad-path' };
+
+  // 1. Decode once. A malformed escape is a bad request, not something to pass on.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(String(rawPath ?? ''));
+  } catch {
+    return { kind: 'bad-path' };
+  }
+  if (decoded.includes('\0')) return { kind: 'bad-path' };
+
+  // 2. Resolve against the static root — collapses `//`, `.` and `..`.
+  const candidate = path.resolve(staticRoot, `.${decoded.startsWith('/') ? '' : '/'}${decoded}`);
+  const rootResolved = path.resolve(staticRoot);
+  if (candidate !== rootResolved && !candidate.startsWith(`${rootResolved}${path.sep}`)) {
+    // Outside the served root entirely: express.static cannot serve it either.
+    return { kind: 'not-archive' };
   }
 
-  logger.warn('Refused a static request for an archived workflow artefact', { path: req.path });
-  res.status(404).send('Not found');
+  // 3 & 4. Canonicalise and compare with the canonical archive root.
+  const targetReal = realpathLongestExisting(candidate);
+  const archiveReal = archiveRootReal(archiveRoot);
+
+  // Case-insensitive volumes (macOS, Windows, some mounts) serve
+  // `/Workflows/Archive/...` from the same file, and `realpath` does NOT
+  // canonicalise the case of a component that already exists — it returns the
+  // casing it was asked for on those platforms. So fall back to a case-folded
+  // comparison. Over- denying is harmless: on a case-SENSITIVE filesystem a
+  // case-variant path does not exist, so 404 is the correct answer either way.
+  const exactInside =
+    targetReal === archiveReal || targetReal.startsWith(`${archiveReal}${path.sep}`);
+  const targetFold = targetReal.toLowerCase();
+  const archiveFold = archiveReal.toLowerCase();
+  const foldedInside =
+    targetFold === archiveFold || targetFold.startsWith(`${archiveFold}${path.sep}`);
+
+  if (!exactInside && !foldedInside) return { kind: 'not-archive' };
+
+  // Relative path is computed from the case-folded pair when only that matched.
+  const relative = exactInside
+    ? path.relative(archiveReal, targetReal)
+    : path.relative(archiveFold, targetFold);
+
+  const segments = relative.split(path.sep).filter((segment: string) => segment.length > 0);
+  const lastSegment = segments.length > 0 ? segments[segments.length - 1].toLowerCase() : '';
+  const parentSegment =
+    segments.length >= 2 ? segments[segments.length - 2].toLowerCase() : '';
+
+  const isLog =
+    segments.length >= 3 &&
+    parentSegment === LOGS_DIR &&
+    lastSegment.endsWith(ARCHIVED_LOG_SUFFIX);
+
+  return {
+    kind: isLog ? 'log' : 'payload',
+    file: targetReal,
+    archiveRoot: archiveReal,
+  };
 }
 
 /**
- * Express middleware: decode an archived log for an authenticated caller and send
- * it as `text/plain`; 401 without a real identity; `next()` for anything that is
- * not an archived log (so the deny middleware can handle the rest).
+ * Express middleware: the archive boundary.
+ *
+ * Mounted BEFORE `express.static`, and it handles every outcome itself for
+ * anything inside the archive — so static never sees an archived path at all.
  */
 export function serveArchivedWorkflowLog(
   req: { path: string; user?: any },
   res: any,
   next: (error?: any) => void,
 ): void {
-  if (!isArchivedWorkflowLogPath(req.path)) {
+  const decision = resolveArchiveDecision(req.path);
+
+  if (decision.kind === 'bad-path') {
+    logger.warn('Refused a malformed archived-artefact path', { path: req.path });
+    res.status(400).send('Invalid archived log path');
+    return;
+  }
+
+  if (decision.kind === 'not-archive') {
     next();
+    return;
+  }
+
+  if (decision.kind === 'payload') {
+    // The NDJSON and the manifests have no web route — not even for an admin.
+    logger.warn('Refused a request for an archived workflow payload', { path: req.path });
+    res.status(404).send('Not found');
     return;
   }
 
@@ -182,14 +282,7 @@ export function serveArchivedWorkflowLog(
     return;
   }
 
-  const dataRoot = process.env.APP_DATA_ROOT || process.env.REACTORY_DATA || '';
-  const file = resolveArchivedLogFile(dataRoot, req.path);
-
-  if (!file) {
-    logger.warn('Refused an archived workflow log path outside the data root', { path: req.path });
-    res.status(400).send('Invalid archived log path');
-    return;
-  }
+  const file = decision.file as string;
 
   // A single read, with no preceding existsSync: a check-then-use pair on the
   // same path is a race, and the read already tells us whether the file is there.
@@ -224,6 +317,43 @@ export function serveArchivedWorkflowLog(
       res.send(text);
     });
   });
+}
+
+/**
+ * Express middleware: belt-and-braces second barrier, mounted immediately before
+ * `express.static`.
+ *
+ * The main guard already intercepts everything inside the archive, so this should
+ * never fire. It exists so that a future re-ordering, or a path the guard's
+ * resolver somehow classifies as "not archive", still cannot publish a bucket.
+ */
+export function denyArchivedStatic(
+  req: { path: string; user?: any },
+  res: any,
+  next: (error?: any) => void,
+): void {
+  const decision = resolveArchiveDecision(req.path);
+
+  if (decision.kind === 'not-archive') {
+    next();
+    return;
+  }
+
+  if (decision.kind === 'bad-path') {
+    res.status(400).send('Invalid archived log path');
+    return;
+  }
+
+  logger.warn('Refused a static request for an archived workflow artefact', {
+    path: req.path,
+    kind: decision.kind,
+  });
+  res.status(404).send('Not found');
+}
+
+/** True when `rawPath` resolves to an archived log (used by the rate limiter). */
+export function isArchivedLogRequest(rawPath: string): boolean {
+  return resolveArchiveDecision(rawPath).kind === 'log';
 }
 
 export default serveArchivedWorkflowLog;

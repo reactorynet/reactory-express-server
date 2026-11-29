@@ -7,7 +7,7 @@ import rateLimit from 'express-rate-limit';
 
 import {
   denyArchivedStatic,
-  isArchivedWorkflowLogPath,
+  isArchivedLogRequest,
   serveArchivedWorkflowLog,
 } from './serveArchivedWorkflowLog';
 
@@ -20,20 +20,21 @@ const router: express.IRouter = express.Router({
 /**
  * Rate limit for archived workflow log downloads.
  *
- * These are the only CDN requests that touch the filesystem on the server's
- * behalf (they are read, gunzipped and sent), so they are the only ones that need
- * a ceiling: a client iterating instance ids would otherwise turn a cheap GET into
- * sustained disk + CPU work.
+ * These are the only CDN requests that read, gunzip and send a file on the
+ * server's behalf, so they are the only ones that need a ceiling: a client
+ * iterating instance ids would otherwise turn a cheap GET into sustained disk +
+ * CPU work.
  *
- * `skip` is deliberate — every other CDN path (themes, fonts, i18n, plugins) must
- * not be throttled by a limit introduced for logs.
+ * The predicate uses the SAME resolved-path decision as the handler, so an
+ * encoded spelling cannot dodge the limiter either. Every other CDN path
+ * (themes, fonts, i18n, plugins) is skipped and therefore unaffected.
  */
 const archivedLogLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 120,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req: express.Request) => !isArchivedWorkflowLogPath(req.path),
+  skip: (req: express.Request) => !isArchivedLogRequest(req.path),
   message: 'Too many archived log requests; retry shortly.',
 });
 
@@ -54,16 +55,16 @@ router.use('/profiles/:userId/home', (req, res, next) => {
 router.use('/',
   passport.authenticate(['jwt', 'anonymous'], { session: false }),
   bodyParser.urlencoded({ extended: true }),
-  // Archived workflow logs are stored gzipped; decode them so the log viewer's
-  // `fetch(url).then(r => r.text())` receives text rather than mojibake. Requires a
-  // real authenticated user (the anonymous strategy always succeeds, so "past
-  // passport" proves nothing). Scoped to /workflows/archive/**/*.log.gz.
+  // SECURITY (B1): the archive holds complete instance payloads and sits inside
+  // APP_DATA_ROOT, so `express.static` below would publish it. This guard decides
+  // on the RESOLVED FILESYSTEM PATH (decode -> resolve -> realpath), not on the URL
+  // string, so percent-encoded, double-slash, dot-segment and case-variant
+  // spellings cannot slip past it. Inside the archive it either serves a log to an
+  // authenticated user or refuses; it calls next() for everything else.
   archivedLogLimiter,
   serveArchivedWorkflowLog,
-  // SECURITY (B1): the archive holds complete instance payloads and sits inside
-  // APP_DATA_ROOT, so `express.static` below would publish it. This runs first and
-  // 404s the entire subtree: no archived file is ever served as a static asset,
-  // and the NDJSON/manifest artefacts have no web route at all.
+  // Belt and braces, immediately before static: nothing inside the archive may
+  // ever be served as a static asset, whatever the guard concluded.
   denyArchivedStatic,
   express.static(process.env.APP_DATA_ROOT));
 

@@ -23,6 +23,8 @@ import * as zlib from 'zlib';
 
 import express from 'express';
 
+import { clearArchivePathCache } from '../routes/serveArchivedWorkflowLog';
+
 jest.mock('../../logging', () => ({
   debug: jest.fn(),
   info: jest.fn(),
@@ -68,19 +70,26 @@ const removeTree = (target: string): void => {
 describe('CDNRouter archive exposure (B1)', () => {
   let dataRoot: string;
   let server: http.Server;
-  let baseUrl: string;
+  let host: string;
+  let port: number;
 
   /** A bucket laid out exactly as WorkflowArchiveService writes it. */
   const BUCKET = '/workflows/archive/core/ProcessAITicket/1.4.8/2026-10';
 
+  /**
+   * Raw GET with a LITERAL path.
+   *
+   * Deliberately does not go through `new URL(...)`: `URL` normalises `.`/`..`
+   * and would rewrite exactly the encodings this suite has to test. The literal
+   * path reaches Express byte-for-byte, as a hostile client's would.
+   */
   const get = (
     requestPath: string,
     headers: Record<string, string> = {},
   ): Promise<{ status: number; body: string; contentType?: string }> =>
     new Promise((resolve, reject) => {
-      const url = new URL(`${baseUrl}${requestPath}`);
       const req = http.request(
-        { hostname: url.hostname, port: url.port, path: url.pathname, method: 'GET', headers },
+        { hostname: host, port, path: `/cdn${requestPath}`, method: 'GET', headers },
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (chunk) => chunks.push(chunk as Buffer));
@@ -100,6 +109,7 @@ describe('CDNRouter archive exposure (B1)', () => {
   beforeEach((done) => {
     // Fresh module registry so the router binds THIS test's data root.
     jest.resetModules();
+    clearArchivePathCache();
     dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-cdnb1-'));
 
     // The payload documents the review found exposed, including a synthetic secret.
@@ -122,6 +132,11 @@ describe('CDNRouter archive exposure (B1)', () => {
       JSON.stringify({ schemaVersion: 1, buckets: {} }),
     );
 
+    // In the shipped configs APP_DATA_ROOT and REACTORY_DATA are the SAME directory;
+    // that equality is what put the archive under the static root, so the test must
+    // reproduce it. (`REACTORY_DATA` from .env would otherwise still point at the
+    // real data dir and the temp bucket would be outside the archive root.)
+    delete process.env.REACTORY_DATA;
     process.env.APP_DATA_ROOT = dataRoot;
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -130,14 +145,16 @@ describe('CDNRouter archive exposure (B1)', () => {
     app.use('/cdn', router);
     server = app.listen(0, () => {
       const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      baseUrl = `http://127.0.0.1:${port}/cdn`;
+      host = '127.0.0.1';
+      port = typeof address === 'object' && address ? address.port : 0;
       done();
     });
   });
 
   afterEach((done) => {
     delete process.env.APP_DATA_ROOT;
+    delete process.env.REACTORY_DATA;
+    clearArchivePathCache();
     server.close(() => {
       removeTree(dataRoot);
       done();
@@ -182,6 +199,68 @@ describe('CDNRouter archive exposure (B1)', () => {
     expect(instances.status).toBe(404);
     expect(manifest.status).toBe(404);
     expect(instances.body).not.toContain('sk-secret');
+  });
+
+  // ── B1 round 2: the deny must decide on the FILE, not the URL string ─────
+  //
+  // `express.static` percent-decodes, joins and normalises before it touches the
+  // disk. A check on the raw `req.path` therefore misses every spelling that
+  // differs before decoding and is identical after it — and each of those was
+  // served as a static file. These are raw requests so nothing client-side
+  // normalises them first.
+  const PAYLOAD_LEAK_VARIANTS = [
+    ['plain',                     `${BUCKET}/instances.ndjson.gz`],
+    ['percent-encoded "a"',       '/workflows/%61rchive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['percent-encoded "e"',       '/workflows/archiv%65/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['percent-encoded "w"',       '/%77orkflows/archive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['double slash',              '/workflows//archive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['dot segment',               '/workflows/./archive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['case variant',              '/Workflows/Archive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['encoded manifest',          '/workflows/%61rchive/core/ProcessAITicket/1.4.8/2026-10/manifest.json'],
+    ['encoded log',               '/workflows/%61rchive/core/ProcessAITicket/1.4.8/2026-10/logs/abc.log.gz'],
+    ['encoded + dot',             '/workflows/%61rchive/./core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['traversal into archive',    '/themes/../workflows/archive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+    ['encoded traversal',         '/themes/%2e%2e/workflows/archive/core/ProcessAITicket/1.4.8/2026-10/instances.ndjson.gz'],
+  ] as const;
+
+  it.each(PAYLOAD_LEAK_VARIANTS)(
+    'refuses the payload via %s, unauthenticated',
+    async (_label, requestPath) => {
+      const response = await get(requestPath);
+
+      // Never 200, never the payload bytes.
+      expect(response.status).not.toBe(200);
+      expect(response.body).not.toContain('sk-secret');
+    },
+  );
+
+  it.each([
+    ['encoded log path', '/workflows/%61rchive/core/ProcessAITicket/1.4.8/2026-10/logs/abc.log.gz'],
+    ['case-variant log',  '/Workflows/Archive/core/ProcessAITicket/1.4.8/2026-10/logs/abc.log.gz'],
+    ['dot-segment log',   '/workflows/./archive/core/ProcessAITicket/1.4.8/2026-10/logs/abc.log.gz'],
+  ] as const)('refuses the LOG via %s when unauthenticated', async (_label, requestPath) => {
+    const response = await get(requestPath);
+
+    // A log must be 401 (known, needs a user) — never a 200 carrying gzip bytes.
+    expect(response.status).not.toBe(200);
+    expect(response.body).not.toContain('run log line');
+  });
+
+  it('still serves the encoded log path to an authenticated caller', async () => {
+    const response = await get(
+      '/workflows/%61rchive/core/ProcessAITicket/1.4.8/2026-10/logs/abc.log.gz',
+      { 'x-test-user': 'real' },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.contentType).toContain('text/plain');
+    expect(response.body).toBe('run log line\n');
+  });
+
+  it('400s a malformed percent escape rather than passing it to static', async () => {
+    const response = await get('/workflows/archive/%ZZ/instances.ndjson.gz');
+    expect(response.status).toBe(400);
+    expect(response.body).not.toContain('sk-secret');
   });
 
   it('leaves every other CDN path serving normally', async () => {
