@@ -54,3 +54,16 @@ The lock rule is now *proof* of death, not a guess: same-host + dead pid, or pas
 
 Non-goals (recorded so a reviewer does not look for them): restoring a purged
 archive, off-host cold storage, and scheduling the workflow.
+
+## Follow-up #169 (GH #169) — items 1, 3 and 4
+
+| # | Criterion | Test | Mutation that now fails |
+|---|---|---|---|
+| 1 | `archiveWorkflowInstances` is role-guarded, and the SCHEDULED `core.ArchiveWorkflowRuns@1.0.0` path still runs retention | `services/Workflow/__tests__/ReactoryWorkflowService.test.ts` → `archiveWorkflowInstances authorisation (#169 item 1)`: refuses a no-role context; admits every role in `WORKFLOW_ARCHIVE_ROLES`; runs the REAL `archive` step parsed from the REAL YAML under a SYSTEM context; fails that step (deleting nothing) under a USER context | deleting `@roles(...)` → 2 failures; dropping `SYSTEM` from the list → 1 failure (the scheduled-path test) |
+| 3 | exactly one `resolveArchiveWindowDays`; the archiver imports it; raise-only clamp kept | `workflow/ArchiveManager/__tests__/WorkflowArchiveService.test.ts` → `lets an explicit caller value RAISE the window, and only raise it (#169 item 3)` and `is the SAME resolver the purge uses (one implementation, imported)` | re-adding a local resolver → the identity test fails; letting the override win outright → the clamp test fails |
+| 4 | `.purge.lock` cannot be stolen from a live run of arbitrary duration | `#169 — a long purge keeps its lock (heartbeat)`: mtime refresh un-stales a 2 h-old lock; `refreshArchiveLock` does not throw on a missing file; `deleteTreeContents` beats every N entries DURING a deletion; a real deleting run refreshes `.purge.lock`; a fresh lock naming a live same-host pid is refused however old its `startedAt` | removing the bucket/delete heartbeat → 1 failure (the service-level test) |
+
+Fixture note: the service resolves `REACTORY_DATA` through `realpath`, so on
+macOS the service's lock path is `/private/var/...` while the fixture's is
+`/var/...`. The service-level assertion compares the lock file NAME, not the
+absolute prefix.

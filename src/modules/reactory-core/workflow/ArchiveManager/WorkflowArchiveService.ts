@@ -89,6 +89,11 @@ import {
   type INdjsonPartVerification,
   type INdjsonPartWriteResult,
 } from './archiveIo';
+import {
+  ARCHIVE_WINDOW_ENV_KEY,
+  DEFAULT_ARCHIVE_WINDOW_DAYS,
+  resolveArchiveWindowDays,
+} from '../../services/Workflow/archiveRetention';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -105,86 +110,45 @@ export const ARCHIVE_WORKFLOW_ID = 'core.ArchiveWorkflowRuns@1.0.0';
 
 /** Defaults, documented in the ticket and mirrored by the YAML workflow. */
 export const ARCHIVE_DEFAULTS = {
-  olderThanDays: 30,
+  olderThanDays: DEFAULT_ARCHIVE_WINDOW_DAYS,
   batchSize: 100,
   maxBatches: 20,
   delayBetweenBatchesMs: 0,
 } as const;
 
-/**
- * Environment key that configures the archive window, in days.
- *
- * ONE SOURCE OF TRUTH (RC1). The purge workflow (Ticket C) resolves the archive
- * window from this same key to decide whether a purge is allowed at all
- * (`purgeWindow > archiveWindow`), and skips buckets that hold a lock. If the
- * window were hard-coded here instead, an operator could widen the archive (say
- * 200 days) and the purge would still believe it was 30 — permitting a purge
- * that deletes the bucket being written. So: this key, or the default, and
- * nothing else.
- */
-export const ARCHIVE_WINDOW_ENV_KEY = 'REACTORY_WORKFLOW_ARCHIVE_DAYS';
-
 /*
- * DUPLICATION TO CONSOLIDATE AT MERGE (review round 1).
- * The purge workflow (#166) exports its own `resolveArchiveWindowDays` for the
- * same key. Both read the same variable today, so neither can drift in practice —
- * but two implementations can diverge on EDGE CASES (what counts as "unset", how
- * a malformed value is treated). When both branches land, #166 should import this
- * one so there is a single definition. Related: #166 permits a caller to override
- * the window DOWNWARDS, which would break the "the two agree" invariant this
- * resolver is built to protect — that override should be removed or clamped to
- * the configured value.
- */
-
-/** Archive window used when neither the caller nor the environment says otherwise. */
-export const DEFAULT_ARCHIVE_WINDOW_DAYS = ARCHIVE_DEFAULTS.olderThanDays;
-
-/**
- * Resolve the archive window in days.
+ * THE ARCHIVE WINDOW (RC1, and follow-up #169 item 3) — ONE resolver, not two.
  *
- * Order: explicit caller value → `REACTORY_WORKFLOW_ARCHIVE_DAYS` → 30.
+ * Both sides of the archive pipeline resolve the window through
+ * `services/Workflow/archiveRetention.resolveArchiveWindowDays`:
  *
- * A value that is not a positive integer is a configuration error and throws:
- * silently falling back to 30 would make the archive and the purge disagree
- * about the window, which is the exact failure this resolver exists to prevent.
+ *   - this archiver (`core.ArchiveWorkflowRuns@1.0.0`), which decides the cutoff
+ *     and the bucket name, and
+ *   - the purge (`core.PurgeWorkflowArchives@1.0.0`), whose `assertPurgeWindow`
+ *     refuses a purge window at or below it.
+ *
+ * They must never disagree: if the archiver believed a wider window than the
+ * purge did, the purge would delete buckets the archiver is still writing. Two
+ * copies of the parser could drift on EDGE CASES (what counts as "unset", how a
+ * malformed value is treated), which is precisely what the shared key exists to
+ * prevent — so the purge module owns the only implementation and this file
+ * imports and re-exports it.
+ *
+ * Its semantics are unchanged from #166's version:
+ *  - a malformed `REACTORY_WORKFLOW_ARCHIVE_DAYS` is a configuration error (it
+ *    throws) rather than a silent fall back to 30, which is how the archive and
+ *    the purge would come to disagree;
+ *  - the caller's override is a RAISE-ONLY clamp: `max(override, env ?? 30)`. For
+ *    the archiver that means an explicit `olderThanDays` below the configured
+ *    window archives LESS, never more;
+ *  - an UNRESOLVED workflow template (`${input.olderThanDays}`) is "not
+ *    supplied" and falls through to the env.
  */
-export function resolveArchiveWindowDays(override?: unknown): number {
-  // "Not supplied" includes an empty value and an UNRESOLVED workflow template
-  // (`${input.olderThanDays}` when the step has no default): neither is a number
-  // an operator typed, and both must fall through to the environment rather than
-  // fail the run or be coerced to NaN.
-  const text = override === undefined || override === null ? '' : String(override).trim();
-  const supplied = text !== '' && !text.includes('${');
-
-  if (supplied) {
-    const parsed = toPositiveInteger(text);
-    if (parsed === null) {
-      throw new Error(
-        `archiveWorkflowInstances: olderThanDays must be a positive integer (received ${JSON.stringify(override)})`,
-      );
-    }
-    return parsed;
-  }
-
-  const raw = process.env[ARCHIVE_WINDOW_ENV_KEY];
-  if (raw === undefined || String(raw).trim() === '') return DEFAULT_ARCHIVE_WINDOW_DAYS;
-
-  const parsed = toPositiveInteger(raw);
-  if (parsed === null) {
-    throw new Error(
-      `${ARCHIVE_WINDOW_ENV_KEY} must be a positive integer number of days (received ${JSON.stringify(raw)})`,
-    );
-  }
-  return parsed;
-}
-
-function toPositiveInteger(value: unknown): number | null {
-  const text = String(value).trim();
-  if (!text) return null;
-  const parsed = Number(text);
-  if (!Number.isFinite(parsed) || parsed <= 0 || !Number.isInteger(parsed)) return null;
-  return parsed;
-}
+export {
+  ARCHIVE_WINDOW_ENV_KEY,
+  DEFAULT_ARCHIVE_WINDOW_DAYS,
+  resolveArchiveWindowDays,
+};
 
 /** Why a run stopped. Structured so callers need not parse the message. */
 export type WorkflowArchiveStopReason =

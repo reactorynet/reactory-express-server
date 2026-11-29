@@ -64,7 +64,9 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import yaml from 'js-yaml';
-import ReactoryWorkflowService from '../ReactoryWorkflowService';
+import ReactoryWorkflowService, { WORKFLOW_ARCHIVE_ROLES } from '../ReactoryWorkflowService';
+import { ServiceInvokeStep } from '../../../workflow/YamlFlow/steps/core/ServiceInvokeStep';
+import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { WorkflowArchiveService } from '../../../workflow/ArchiveManager/WorkflowArchiveService';
 import { WorkflowRunner } from '../../../workflow/WorkflowRunner/WorkflowRunner';
 import { 
@@ -91,6 +93,10 @@ describe('ReactoryWorkflowService', () => {
       user: {
         id: 'test-user-123'
       },
+      // `archiveWorkflowInstances` carries `@roles(WORKFLOW_ARCHIVE_ROLES)` and
+      // the decorator calls `context.hasRole`. Existing tests exercise that
+      // method, so the fixture must answer the way a real context does.
+      hasRole: (role: string) => role === 'WORKFLOW_ADMIN',
       colors: {
         green: (str: string) => str,
         red: (str: string) => str,
@@ -650,6 +656,162 @@ describe('ReactoryWorkflowService', () => {
       await expect(service.archiveWorkflowInstances({})).rejects.toMatchObject({
         name: 'WorkflowArchiveFailureError',
       });
+    });
+  });
+
+  // ── #169 item 1: the retention method is role-guarded ────────────────────
+  //
+  // The GraphQL mutation was guarded; the service METHOD was not, and every
+  // workflow reaches it through `service_invoke`. It deletes rows once they are
+  // archived, so it must refuse a context that does not hold an archive role —
+  // AND the scheduled `core.ArchiveWorkflowRuns@1.0.0` path must still be able
+  // to run it. Silently stopping retention is the failure mode these two tests
+  // exist to prevent.
+  describe('archiveWorkflowInstances authorisation (#169 item 1)', () => {
+    const archiveMock = jest.fn();
+
+    beforeEach(async () => {
+      await service.onStartup();
+      getMockRunner().getLifecycleManager.mockReturnValue({
+        archiveExpiredInstances: archiveMock,
+      });
+      archiveMock.mockReset();
+      archiveMock.mockResolvedValue({ success: true, message: 'Archived 0', archived: 0, deleted: 0 });
+    });
+
+    it('refuses a context with no archive role, and archives nothing', async () => {
+      const plainUserService = new ReactoryWorkflowService({}, {
+        ...mockContext,
+        user: { id: 'plain-user' },
+        hasRole: (role: string) => role === 'USER',
+      } as any);
+
+      let thrown: any = null;
+      try {
+        await plainUserService.archiveWorkflowInstances({});
+      } catch (error) {
+        thrown = error;
+      }
+      // `ApiError` is built on an `ExtendableBuiltin(Error)` shim that does not
+      // carry the subclass name, so assert the behaviour (an Error, whose message
+      // names the method) rather than the constructor name.
+      expect(thrown).toBeInstanceOf(Error);
+      expect(String(thrown && thrown.message)).toMatch(
+        /does not have permissions to execute archiveWorkflowInstances/,
+      );
+      expect(archiveMock).not.toHaveBeenCalled();
+    });
+
+    it('admits every role in WORKFLOW_ARCHIVE_ROLES', async () => {
+      for (const role of WORKFLOW_ARCHIVE_ROLES) {
+        archiveMock.mockClear();
+
+        const svc = new ReactoryWorkflowService({}, {
+          ...mockContext,
+          user: { id: `user-${role}` },
+          hasRole: (candidate: string) => candidate === role,
+        } as any);
+
+        await expect(svc.archiveWorkflowInstances({})).resolves.toBeTruthy();
+        expect(archiveMock).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('still runs the scheduled core.ArchiveWorkflowRuns@1.0.0 retention under its scheduled context', async () => {
+      // This drives the REAL `archive` step from the REAL YAML definition, so it
+      // fails if the guard's role list ever stops admitting the scheduled path.
+      //
+      // WHAT THIS DOES NOT PROVE (review S2 on #170): a schedule with no `runAs`
+      // does NOT simply inherit "the runner's context". The scheduler stamps
+      // `userEmail = SYSTEM_USER_EMAIL` and `createWorkflowContext` builds a NEW
+      // context (`forUser(email)`, `forPartner(key)`); `hasRole('SYSTEM')` is then
+      // evaluated against THAT context's partner. `InitializeSystemUser` grants
+      // SYSTEM on the REACTORY_CLIENT_KEY client only, so in production the guard
+      // passes only if the scheduled run resolves to that partner. `hasRole` here
+      // is a mock and cannot show it: confirm on a deployed host that the first
+      // scheduled run reports `success: true` for the `archive` step rather than
+      // a permissions refusal.
+      const systemContext: any = {
+        ...mockContext,
+        user: { _id: 'system-user', email: 'system@reactory.net' },
+        hasRole: (role: string) => role === 'SYSTEM',
+      };
+      const scheduledService = new ReactoryWorkflowService({}, systemContext);
+      systemContext.getService = () => scheduledService;
+
+      const yamlPath = path.join(
+        process.cwd(),
+        'src/modules/reactory-core/workflows/ArchiveWorkflowRuns.yaml',
+      );
+      const parsed = new YamlFlowParser().parseFromFile(yamlPath);
+      expect(parsed.errors).toEqual([]);
+
+      const archiveStepDef: any = parsed.workflow.steps.find((step: any) => step.id === 'archive');
+      expect(archiveStepDef.type).toBe('service_invoke');
+      expect(archiveStepDef.config.service).toBe('core.ReactoryWorkflowService@1.0.0');
+      expect(archiveStepDef.config.method).toBe('archiveWorkflowInstances');
+
+      // The definition's documented defaults (pinned by
+      // ArchiveWorkflowRuns.definition.test.ts). Passed explicitly because this
+      // unit test does not run the engine's input-defaulting step.
+      const inputs = { batchSize: 100, maxBatches: 20, dryRun: false, delayBetweenBatchesMs: 2000 };
+
+      const step = new ServiceInvokeStep('archive', archiveStepDef.config, archiveStepDef.inputs);
+      const result = await step.execute({
+        inputs,
+        // `${input.x}` resolves from `workflowInputs` in BaseYamlStep.
+        workflowInputs: inputs,
+        variables: {},
+        env: {},
+        stepResults: {},
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        reactoryContext: systemContext,
+        workflow: {
+          id: 'instance-1',
+          nameSpace: 'core',
+          name: 'ArchiveWorkflowRuns',
+          version: '1.0.0',
+          instanceId: 'instance-1',
+        },
+      } as any);
+
+      expect(result.success).toBe(true);
+      // RETENTION RAN. `service_invoke` stringifies params, which is exactly what
+      // the service's lenient coercion exists for.
+      expect(archiveMock).toHaveBeenCalledTimes(1);
+      const passed: any = archiveMock.mock.calls[0][0];
+      expect(String(passed.dryRun)).toBe('false');
+      expect(String(passed.batchSize)).toBe('100');
+    });
+
+    it('fails the same scheduled step, deleting nothing, when the context lacks an archive role', async () => {
+      const userContext: any = {
+        ...mockContext,
+        user: { _id: 'u1' },
+        hasRole: (role: string) => role === 'USER',
+      };
+      const userService = new ReactoryWorkflowService({}, userContext);
+      userContext.getService = () => userService;
+
+      const step = new ServiceInvokeStep('archive', {
+        service: 'core.ReactoryWorkflowService@1.0.0',
+        method: 'archiveWorkflowInstances',
+        params: { dryRun: 'false' },
+      });
+
+      const result = await step.execute({
+        inputs: {},
+        variables: {},
+        env: {},
+        stepResults: {},
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        reactoryContext: userContext,
+        workflow: { id: 'i', nameSpace: 'core', name: 'ArchiveWorkflowRuns', version: '1.0.0', instanceId: 'i' },
+      } as any);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/does not have permissions/);
+      expect(archiveMock).not.toHaveBeenCalled();
     });
   });
 

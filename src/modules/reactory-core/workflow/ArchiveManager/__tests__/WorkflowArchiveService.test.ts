@@ -874,13 +874,29 @@ describe('WorkflowArchiveService', () => {
       expect(purgeWouldBeAllowed(210)).toBe(true);
     });
 
-    it('lets an explicit caller value win over the env', async () => {
+    it('lets an explicit caller value RAISE the window, and only raise it (#169 item 3)', async () => {
       process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS = '200';
       primeRows([makeInstance('a')]);
 
-      const result = await service().archiveWorkflowInstances({ olderThanDays: 45 });
+      // Below the configured window: ignored. This is #166's raise-only clamp,
+      // which the archiver now SHARES (one resolver, imported). The clamp can
+      // only make the archiver archive LESS than the operator asked for, never
+      // more — and it keeps the archive and the purge agreeing about the window.
+      const clamped = await service().archiveWorkflowInstances({ olderThanDays: 45 });
+      expect(clamped.cutoff).toBe(new Date(FIXED_NOW - 200 * 86400 * 1000).toISOString());
 
-      expect(result.cutoff).toBe(new Date(FIXED_NOW - 45 * 86400 * 1000).toISOString());
+      // Above it: wins.
+      const raised = await service().archiveWorkflowInstances({ olderThanDays: 300 });
+      expect(raised.cutoff).toBe(new Date(FIXED_NOW - 300 * 86400 * 1000).toISOString());
+    });
+
+    it('is the SAME resolver the purge uses (one implementation, imported)', () => {
+      // The archiver re-exports the purge module's resolver rather than defining
+      // its own; a second copy could drift on edge cases and let the purge delete
+      // a bucket the archiver believes it is still writing.
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const purgeModule = require('../../../services/Workflow/archiveRetention');
+      expect(resolveArchiveWindowDays).toBe(purgeModule.resolveArchiveWindowDays);
     });
 
     it('falls back to 30 when neither is set', async () => {
@@ -1078,14 +1094,14 @@ describe('WorkflowArchiveService', () => {
   describe('input validation', () => {
     it('rejects a non-positive olderThanDays', async () => {
       await expect(service().archiveWorkflowInstances({ olderThanDays: 0 })).rejects.toThrow(
-        /positive integer/,
+        /positive whole number/,
       );
       await expect(service().archiveWorkflowInstances({ olderThanDays: -3 })).rejects.toThrow(
-        /positive integer/,
+        /positive whole number/,
       );
       // A non-integer is a configuration error, not something to round.
       await expect(service().archiveWorkflowInstances({ olderThanDays: 1.5 })).rejects.toThrow(
-        /positive integer/,
+        /positive whole number/,
       );
     });
 

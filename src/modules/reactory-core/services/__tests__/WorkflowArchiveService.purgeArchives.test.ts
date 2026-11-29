@@ -13,10 +13,13 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import WorkflowArchiveService from '../Workflow/WorkflowArchiveService';
+import * as retention from '../Workflow/archiveRetention';
 import {
+  deleteTreeContents,
   isArchiveLockStale,
   parseArchiveLockHolder,
   PURGE_LOCK_STALE_AFTER_MS,
+  refreshArchiveLock,
 } from '../Workflow/archiveRetention';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { YamlStepRegistry } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/steps/registry/YamlStepRegistry';
@@ -764,7 +767,6 @@ describe('R6 — the pre-delete re-check is pinned', () => {
 // ── R7: the run lock only moves on PROOF of death ──────────────────────────
 
 describe('R7 — isArchiveLockStale is a proof, not a guess', () => {
-  const NOW = Date.parse('2026-11-29T12:00:00.000Z');
   const fresh = { lockAgeMs: 1000 };
   const dead = () => false;
   const alive = () => true;
@@ -917,6 +919,188 @@ describe('R7 — the run lock is only taken over on proof of death', () => {
     await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
       /is held by pid 999999 on replica-other-host/,
     );
+  });
+});
+
+// ── #169 item 4: the run lock is a heartbeat, not a deadline ───────────────
+//
+// Before this, `.purge.lock` was written once and its mtime never moved, so
+// `PURGE_LOCK_STALE_AFTER_MS` measured TOTAL RUN LENGTH. A purge that ran longer
+// than the bound — a large first purge, or a direct service call outside the
+// workflow's 1 h timeout — could be taken over by another host WHILE IT WAS
+// STILL DELETING. The holder now refreshes the mtime as it works, so the bound
+// measures SILENCE: a run of arbitrary duration keeps its lock, and only a run
+// that stopped refreshing (crashed / killed) ages out.
+
+describe('#169 — a long purge keeps its lock (heartbeat)', () => {
+  const lockPathFor = (): string => path.join(archiveRoot, '.purge.lock');
+
+  it('refreshArchiveLock moves the mtime, so the same run stops looking abandoned', () => {
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }),
+    );
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(lockPathFor(), twoHoursAgo, twoHoursAgo);
+
+    const holder = parseArchiveLockHolder(fs.readFileSync(lockPathFor(), 'utf8'));
+    expect(
+      isArchiveLockStale({ holder, lockAgeMs: 2 * 60 * 60 * 1000, hostname: os.hostname() }),
+    ).toBe(true);
+
+    // One heartbeat from the (still running) holder.
+    expect(refreshArchiveLock(lockPathFor())).toBe(true);
+    const ageMs = Date.now() - fs.statSync(lockPathFor()).mtime.getTime();
+    expect(ageMs).toBeLessThan(5000);
+    expect(
+      isArchiveLockStale({ holder, lockAgeMs: ageMs, hostname: os.hostname(), isAlive: () => true }),
+    ).toBe(false);
+  });
+
+  it('reports a lock it cannot refresh instead of throwing mid-run', () => {
+    expect(refreshArchiveLock(path.join(archiveRoot, 'no-such-lock'))).toBe(false);
+  });
+
+  it('beats every N entries DURING a bucket deletion, not only between buckets', () => {
+    // One bucket can hold tens of thousands of files and `deleteTreeContents` is
+    // synchronous, so a between-buckets-only refresh would leave the lock
+    // unprotected for as long as that one bucket takes.
+    const dir = path.join(archiveRoot, 'core', 'Big', '1.0.0', OLD);
+    fs.mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 7; i += 1) {
+      fs.writeFileSync(path.join(dir, `f${i}.json`), '{}');
+    }
+
+    let beats = 0;
+    const removed = deleteTreeContents(dir, undefined, {
+      heartbeatEvery: 2,
+      onHeartbeat: () => {
+        beats += 1;
+      },
+    });
+
+    expect(removed.files).toBe(7);
+    expect(beats).toBe(3); // 7 entries, every 2 → at entries 2, 4 and 6
+  });
+
+  it('refreshes archive/.purge.lock while a real deleting run works', async () => {
+    writeBucket(`core/A/1.0.0/${OLD}`);
+    writeBucket(`core/B/1.0.0/${OLDER}`);
+
+    const touched: string[] = [];
+    const spy = jest.spyOn(retention, 'refreshArchiveLock').mockImplementation(((target: string) => {
+      touched.push(String(target));
+      return true;
+    }) as any);
+
+    try {
+      const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+      expect(result.deletedBuckets).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The heartbeat ran, and every refresh was for THIS run's lock. Compare the
+    // basename: the service resolves REACTORY_DATA through realpath (on macOS
+    // /var → /private/var), so the absolute prefix differs from the fixture's.
+    expect(touched.length).toBeGreaterThanOrEqual(2);
+    expect(touched.every((target) => path.basename(target) === '.purge.lock')).toBe(true);
+    // ...and the run still removes its own lock when it finishes.
+    expect(fs.existsSync(lockPathFor())).toBe(false);
+  });
+
+  it('never takes over a live same-host lock that is fresh, however old it CLAIMS to be', async () => {
+    // The takeover decision reads the mtime (time since the last heartbeat), never
+    // `startedAt`. A run that began three hours ago and is beating is alive.
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({
+        pid: process.pid, // alive on this host
+        host: os.hostname(),
+        startedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+      }),
+    );
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /is held by pid/,
+    );
+
+    // Nothing was deleted, and the holder's lock is untouched.
+    expect(fs.existsSync(path.join(archiveRoot, 'core/Def/1.0.0', OLD, 'instances.json'))).toBe(true);
+    expect(fs.existsSync(lockPathFor())).toBe(true);
+  });
+
+  // ── #169 R1 — the heartbeat that protects a SINGLE large bucket ─────────
+  // The reviewer's surviving mutant was "stop passing { onHeartbeat } into a
+  // bucket's deleteTreeContents". It survived because the between-buckets
+  // refresh alone satisfied `touched.length >= 2` with two buckets. Buckets are
+  // named after the CUTOFF month (item 5), so a first run or a backfill puts all
+  // older history into ONE bucket: only the in-deletion refresh keeps that
+  // lock alive. These tests fail if that wiring is removed.
+  it('beats DURING a single bucket deletion, not only between buckets (#169 R1)', async () => {
+    const files: Record<string, string> = { 'instances.json': '{}' };
+    for (let i = 0; i < 8; i += 1) files[`run-${i}.json`] = '{}';
+    writeBucket(`core/One/1.0.0/${OLD}`, files);
+
+    const touched: string[] = [];
+    const spy = jest.spyOn(retention, 'refreshArchiveLock').mockImplementation(((target: string) => {
+      touched.push(String(target));
+      return true;
+    }) as any);
+
+    let result: any;
+    try {
+      result = await service.purgeArchives({
+        olderThanDays: 180,
+        dryRun: false,
+        heartbeatEvery: 2,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(result.deletedBuckets).toBe(1);
+    // Exactly TWO refreshes are possible without the in-deletion heartbeat: the
+    // pre-bucket beat and the between-buckets beat for the one bucket. Deleting
+    // 9 entries at a cadence of 2 must produce strictly more.
+    expect(touched.length).toBeGreaterThan(2);
+    expect(touched.every((target) => path.basename(target) === '.purge.lock')).toBe(true);
+  });
+
+  it('beats DURING an orphaned-log deletion (#169 R1)', async () => {
+    registeredWorkflowIds = ['core.CleanCacheWorkflow@1.0.0'];
+    const logsDir = path.join(catalogRoot, 'core/DeadWorkflow/1.0.0/logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const ancient = new Date('2000-01-01T00:00:00.000Z');
+    for (let i = 0; i < 8; i += 1) {
+      const file = path.join(logsDir, `run-${i}.json`);
+      fs.writeFileSync(file, '{}');
+      fs.utimesSync(file, ancient, ancient);
+    }
+
+    const touched: string[] = [];
+    const spy = jest.spyOn(retention, 'refreshArchiveLock').mockImplementation(((target: string) => {
+      touched.push(String(target));
+      return true;
+    }) as any);
+
+    let result: any;
+    try {
+      result = await service.purgeArchives({
+        olderThanDays: 180,
+        dryRun: false,
+        purgeOrphanedLiveLogs: true,
+        heartbeatEvery: 2,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(result.orphanedLiveLogs.deletedDirs).toBe(1);
+    // The per-orphan refresh alone is ONE beat; deleting 8 entries at a cadence
+    // of 2 must add more, which only the in-deletion heartbeat can supply.
+    expect(touched.length).toBeGreaterThan(1);
   });
 });
 

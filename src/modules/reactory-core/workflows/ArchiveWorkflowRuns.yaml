@@ -54,10 +54,12 @@
 # will delete the bucket being appended to. To change the window, set the env var.
 #
 # OPERATIONAL NOTES
-# - 30 days is a STARTING POINT, not a measured optimum: the collection is
-#   dominated by recent runs (~2,000/day), so a 30-day window may remove only
-#   ~13% of it. Measure the age distribution before relying on this to speed up
-#   statistics queries.
+# - 30 days is the SHIPPED DEFAULT, not a decided optimum. #169 item 2 measured
+#   the live collection (85,058 docs) and left the choice of
+#   REACTORY_WORKFLOW_ARCHIVE_DAYS to the owner: 7 d reclaims 79.0%, 14 d 56.6%,
+#   30 d only 20.3%, 60 d 1.5%. The recommendation recorded in
+#   services/Workflow/ARCHIVE_RETENTION.md is 14 days. Sign-off is OUTSTANDING;
+#   changing the value is an environment change, not a code change.
 # - Streaming tens of thousands of 65 KB documents is a heavy read. Schedule it
 #   off-peak. `delayBetweenBatchesMs` leaves the database a gap between batches.
 # - Purge old buckets: this workflow only grows the archive. Removing them is the

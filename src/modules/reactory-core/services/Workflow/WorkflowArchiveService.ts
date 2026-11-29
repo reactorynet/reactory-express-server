@@ -57,6 +57,7 @@ import {
   readBucketManifest,
   resolveArchiveRootPath,
   resolveArchiveWindowDays,
+  refreshArchiveLock,
   resolveBucketAge,
   scanArchiveBuckets,
   scanOrphanedLogDirs,
@@ -107,6 +108,15 @@ export interface IPurgeArchivesParams {
    * make the purge more careful".
    */
   archiveWindowDays?: number | string;
+  /**
+   * Entries removed between two lock heartbeats DURING a deletion. Default 500
+   * (`deleteTreeContents`).
+   *
+   * Exposed because the in-deletion heartbeat is the one that keeps a lock alive
+   * through a single large bucket, and a test cannot demonstrate it without
+   * either writing 500 files or lowering this. Production never sets it.
+   */
+  heartbeatEvery?: number | string;
 }
 
 export interface IPurgeBucketRecord {
@@ -261,6 +271,15 @@ class WorkflowArchiveService {
       'purgeOrphanedLiveLogs',
       false,
     );
+    // #169 R1 — cadence of the heartbeat INSIDE a bucket/orphan deletion. Absent
+    // means "keep deleteTreeContents' own default"; it exists so a test can prove
+    // the in-deletion refresh is wired, which is the case that protects a single
+    // large bucket (buckets are named after the cutoff month, so a first run or a
+    // backfill puts all older history in one bucket).
+    const heartbeatEveryRaw = optionalParam(input.heartbeatEvery);
+    const heartbeatEvery = heartbeatEveryRaw
+      ? asPositiveIntegerParam(heartbeatEveryRaw, 'heartbeatEvery')
+      : undefined;
 
     // C1 — refuse BEFORE resolving paths or touching the tree.
     assertPurgeWindow(olderThanDays, archiveWindowDays);
@@ -319,6 +338,26 @@ class WorkflowArchiveService {
       lockHeld = this.acquirePurgeLock(lockPath, olderThanDays, warnings);
     }
 
+    // ── Lock heartbeat (#169 item 4) ─────────────────────────────────────────
+    // Staleness is decided from the lock file's mtime, so a run that takes
+    // longer than PURGE_LOCK_STALE_AFTER_MS must KEEP MOVING IT FORWARD or
+    // another host can take the lock over while this run is still deleting.
+    // The mtime is refreshed before every bucket, and again every few hundred
+    // entries INSIDE a bucket's deletion (a single bucket can be large), so the
+    // run's duration is unbounded while its liveness stays observable. Only a
+    // run that stopped refreshing — a crash or a kill — ages out.
+    let heartbeatWarned = false;
+    const heartbeat = (): void => {
+      if (!lockHeld) return;
+      if (refreshArchiveLock(lockPath)) return;
+      if (heartbeatWarned) return;
+      heartbeatWarned = true;
+      warnings.push(
+        `Could not refresh the purge lock at ${lockPath}. Another run may take it over; ` +
+          'inspect the archive root before treating this run as exclusive.',
+      );
+    };
+
     const buckets: IPurgeBucketRecord[] = [];
     const skipped: Array<{ path: string; reason: string }> = [];
     let deletedBuckets = 0;
@@ -333,6 +372,9 @@ class WorkflowArchiveService {
       }
 
       for (const candidate of scan.buckets) {
+        // #169 item 4 — refresh the run lock before touching this bucket.
+        heartbeat();
+
         const outcome = this.evaluateBucket({
           candidate,
           cutoff,
@@ -341,6 +383,8 @@ class WorkflowArchiveService {
           archiveRoot: resolved.archiveRoot,
           purgeLogPath,
           olderThanDays,
+          onHeartbeat: heartbeat,
+          heartbeatEvery,
         });
 
         if (!outcome) continue; // not older than the cutoff — never touched
@@ -396,6 +440,8 @@ class WorkflowArchiveService {
           });
 
           for (const orphan of candidates) {
+            heartbeat();
+
             const record: IPurgeOrphanedLogRecord = {
               path: orphan.relativePath,
               absolutePath: orphan.logsPath,
@@ -427,7 +473,12 @@ class WorkflowArchiveService {
                   olderThanDays,
                 });
 
-                const removed = deleteTreeContents(orphan.logsPath);
+                const removed = deleteTreeContents(orphan.logsPath, undefined, {
+                  onHeartbeat: heartbeat,
+                  // #169 R1 — same in-deletion refresh as a bucket: an orphaned log
+                  // directory can hold thousands of files.
+                  heartbeatEvery,
+                });
                 if (removed.failures.length === 0) {
                   try {
                     fs.rmdirSync(orphan.logsPath);
@@ -567,8 +618,22 @@ class WorkflowArchiveService {
     archiveRoot: string;
     purgeLogPath: string;
     olderThanDays: number;
+    /** Keeps the run lock fresh while a large bucket is being deleted. */
+    onHeartbeat?: () => void;
+    /** Entries between heartbeats inside the deletion. Default 500. */
+    heartbeatEvery?: number;
   }): { record: IPurgeBucketRecord } | null {
-    const { candidate, cutoff, now, dryRun, archiveRoot, purgeLogPath, olderThanDays } = args;
+    const {
+      candidate,
+      cutoff,
+      now,
+      dryRun,
+      archiveRoot,
+      purgeLogPath,
+      olderThanDays,
+      onHeartbeat,
+      heartbeatEvery,
+    } = args;
 
     let age: IBucketAge;
     try {
@@ -671,7 +736,11 @@ class WorkflowArchiveService {
         olderThanDays,
       });
 
-      deleteTreeContents(guard.bucketPath, progress);
+      // #169 R1. `onHeartbeat` refreshes the run lock, and `heartbeatEvery` keeps
+      // it firing DURING this walk rather than only between buckets. A single
+      // bucket is unbounded in size, so without this the lock could be taken over
+      // mid-delete.
+      deleteTreeContents(guard.bucketPath, progress, { onHeartbeat, heartbeatEvery });
 
       if (progress.failures.length === 0) {
         try {
@@ -851,6 +920,11 @@ class WorkflowArchiveService {
    * until a human removed the file. The lock records its pid, so a lock whose
    * process is gone is taken over (and the takeover is reported). A lock whose
    * process is alive — or whose pid cannot be parsed — still refuses.
+   *
+   * A lock is only taken over on PROOF of death (`isArchiveLockStale`): it has
+   * not been refreshed for PURGE_LOCK_STALE_AFTER_MS, or it names this host with
+   * a pid that no longer exists. A live run keeps refreshing it (#169 item 4), so
+   * "old" now means "abandoned", not "long-running".
    */
   private acquirePurgeLock(lockPath: string, olderThanDays: number, warnings: string[]): boolean {
     const write = (): void => {
@@ -932,9 +1006,13 @@ class WorkflowArchiveService {
   }
 
   /**
-   * Age of the lock FILE, in ms. The file is written once, atomically enough, so
-   * its mtime is the acquisition time — and unlike `startedAt` it cannot be
-   * forged or left blank by a crash mid-write.
+   * Age of the lock FILE, in ms — i.e. time since its last HEARTBEAT.
+   *
+   * The holder refreshes the mtime as it works (`refreshArchiveLock`), so this
+   * is not "how long has this run been going" but "how long has it been silent"
+   * — which is what makes a run of arbitrary duration safe to hold the lock for.
+   * Unlike `startedAt` in the body, an mtime cannot be forged or left blank by a
+   * crash mid-write.
    */
   private lockAgeMs(lockPath: string): number {
     try {
