@@ -58,11 +58,14 @@ export const PURGE_LOCK_FILENAME = '.purge.lock';
 export const BUCKET_LOCK_FILENAMES = ['.lock', '.archive.lock'];
 
 /**
- * How long a run lock may live before it is definitely abandoned.
+ * How long a run lock may stay SILENT before it is definitely abandoned.
  *
- * Matches the workflow's own `metadata.timeout` (1 h): a purge that legitimately
- * runs longer than this has already been killed by the engine, so a lock older
- * than the bound cannot belong to a live run.
+ * This is a heartbeat bound, NOT a maximum run duration (#169 item 4). The
+ * holder refreshes the lock's mtime as it works (`refreshArchiveLock`), so a
+ * purge of arbitrary length keeps its own lock alive; what expires is a run that
+ * stopped refreshing — i.e. a crashed or killed one. One hour is well above the
+ * cost of a single bucket, and matching the workflow's own `metadata.timeout`
+ * keeps the two numbers recognisable.
  */
 export const PURGE_LOCK_STALE_AFTER_MS = 60 * 60 * 1000;
 
@@ -133,16 +136,37 @@ export function asPositiveIntegerParam(value: unknown, name: string): number {
 /**
  * Resolve the archive workflow's window: `max(explicit override, env ?? default)`.
  *
- * The override may only make the check STRICTER. If a caller could lower it,
- * `archiveWindowDays: 1` with `olderThanDays: 2` would pass the C1 assertion and
- * the purge would delete last month's bucket — the assertion it is supposed to
- * be governed by would be switched off by the very parameter that documents
- * "raising it can only make the purge more careful".
+ * ONE SOURCE OF TRUTH (follow-up #169 / item 3). Both sides of the archive
+ * pipeline resolve the window through THIS function:
+ *
+ *   - the archiver (`workflow/ArchiveManager/WorkflowArchiveService.ts`,
+ *     i.e. `core.ArchiveWorkflowRuns@1.0.0`), and
+ *   - the purge (`services/Workflow/WorkflowArchiveService.ts`,
+ *     `core.PurgeWorkflowArchives@1.0.0`), whose `assertPurgeWindow` compares the
+ *     purge window against it.
+ *
+ * They must never disagree: if the archiver believed a wider window than the
+ * purge did, the purge would delete buckets the archiver is still writing. Hence
+ * one implementation, imported by the other, and NOT two copies that happen to
+ * agree today.
+ *
+ * The override may only make the check STRICTER (**raise-only clamp**). If a
+ * caller could lower it, `archiveWindowDays: 1` with `olderThanDays: 2` would
+ * pass the C1 assertion and the purge would delete last month's bucket — the
+ * assertion it is supposed to be governed by would be switched off by the very
+ * parameter that documents "raising it can only make the purge more careful".
+ * The same clamp makes the ARCHIVER more conservative: an explicit
+ * `olderThanDays` below the configured window archives less, never more.
  *
  * The value that governs is the ONE RUNNING CONFIGURATION (`env`), or the
  * built-in default when that is unset. An override above it wins; an override
  * below it is ignored (and reported back to the caller, who can see the
  * effective value in `archiveWindowDays` on the result).
+ *
+ * An UNRESOLVED workflow template (`${input.olderThanDays}` when the step has no
+ * default) is "not supplied": it must fall through to the env rather than fail
+ * the run or become NaN. `service_invoke` renders every value as a string, so
+ * this is a real production shape, not a test corner.
  */
 export function resolveArchiveWindowDays(override?: unknown): number {
   const raw = process.env[ARCHIVE_WINDOW_ENV_KEY];
@@ -151,11 +175,12 @@ export function resolveArchiveWindowDays(override?: unknown): number {
       ? DEFAULT_ARCHIVE_WINDOW_DAYS
       : asPositiveIntegerParam(raw, ARCHIVE_WINDOW_ENV_KEY);
 
-  if (override === undefined || override === null || override === '') {
+  const text = override === undefined || override === null ? '' : String(override).trim();
+  if (text === '' || text.includes('${')) {
     return configured;
   }
 
-  return Math.max(asPositiveIntegerParam(override, 'archiveWindowDays'), configured);
+  return Math.max(asPositiveIntegerParam(text, 'archiveWindowDays'), configured);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -194,8 +219,12 @@ export function assertPurgeWindow(olderThanDays: number, archiveWindowDays: numb
 // `.purge.lock` is therefore REFUSED by default; it is only taken over when this
 // side can PROVE the holder is gone. There are exactly two proofs:
 //
-//   1. the lock is older than PURGE_LOCK_STALE_AFTER_MS (the workflow's own 1 h
-//      timeout — a live run cannot be older than that), or
+//   1. the lock has not been refreshed for PURGE_LOCK_STALE_AFTER_MS (1 h). The
+//      holder touches the file as it works (`refreshArchiveLock`), so this is a
+//      heartbeat bound: a run of ANY duration keeps its lock alive, and only a
+//      run that stopped refreshing (crashed / killed) ages out. Before #169 the
+//      bound measured total run length, which let a purge that legitimately ran
+//      longer than an hour be taken over while it was still deleting, or
 //   2. the lock names THIS host and its pid no longer exists.
 //
 // Everything else refuses, including the two cases that used to be taken over by
@@ -236,7 +265,11 @@ export function parseArchiveLockHolder(raw: string | null | undefined): IArchive
 
 export interface IArchiveLockStalenessInput {
   holder: IArchiveLockHolder | null;
-  /** Age of the LOCK FILE (its mtime), in ms. Used for the age bound. */
+  /**
+   * Time since the holder last REFRESHED the lock, in ms — i.e. `now - mtime`.
+   * Because the holder touches the file while it works, this is "time since the
+   * last heartbeat", not "time since acquisition".
+   */
   lockAgeMs: number;
   staleAfterMs?: number;
   /** Host of the process asking, for the same-host pid check. */
@@ -250,9 +283,10 @@ export function isArchiveLockStale(input: IArchiveLockStalenessInput): boolean {
   const staleAfterMs = input.staleAfterMs ?? PURGE_LOCK_STALE_AFTER_MS;
   const isAlive = input.isAlive ?? isProcessAlive;
 
-  // (1) Age bound. Definitive: the engine kills a run at its timeout, so nothing
-  // legitimate is still holding a lock older than the bound. This is also the
-  // only recovery for an empty/foreign lock, which is why it must come first.
+  // (1) Heartbeat bound. Definitive: a run that has not refreshed its lock for
+  // the whole bound is no longer running (the holder touches the file as it
+  // works). This is also the only recovery for an empty/foreign lock, which is
+  // why it must come first.
   if (Number.isFinite(input.lockAgeMs) && input.lockAgeMs > staleAfterMs) return true;
 
   // (2) Same host + observed pid. Only a pid we can actually see may prove death.
@@ -289,6 +323,28 @@ export function isProcessAlive(pid: number): boolean {
   } catch (error) {
     // EPERM means the process exists but belongs to another user.
     return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+/**
+ * Refresh a held lock's mtime — the purge's heartbeat (#169 item 4).
+ *
+ * Staleness is decided from the lock file's mtime (see `isArchiveLockStale`), so
+ * a long run must move that mtime forward as it works or another host may decide
+ * it is abandoned and take the lock over while this run is still deleting. The
+ * mtime is touched rather than the BODY rewritten: a rewrite passes through a
+ * truncated/empty window, and an empty lock is deliberately not stealable, so a
+ * concurrent reader would be forced to refuse for the duration of the write.
+ *
+ * Returns false when the file could not be touched (typically it is gone because
+ * a takeover already happened). The caller reports that; it never throws mid-run.
+ */
+export function refreshArchiveLock(lockPath: string, now: Date = new Date()): boolean {
+  try {
+    fs.utimesSync(lockPath, now, now);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -834,6 +890,18 @@ export const emptyDeleteResult = (): IDeleteTreeResult => ({
   failures: [],
 });
 
+export interface IDeleteTreeOptions {
+  /**
+   * Called periodically while the tree is being removed — the purge's lock
+   * heartbeat. A single bucket can hold tens of thousands of files and its
+   * deletion is synchronous, so refreshing only BETWEEN buckets would leave a
+   * run unprotected for as long as one large bucket takes.
+   */
+  onHeartbeat?: () => void;
+  /** Entries removed between two heartbeats. Default 500. */
+  heartbeatEvery?: number;
+}
+
 /**
  * Delete everything *inside* `target`, bottom-up, without following symlinks.
  * The target directory itself is left for the caller to remove, so the caller
@@ -846,11 +914,35 @@ export const emptyDeleteResult = (): IDeleteTreeResult => ({
  *
  * A file that cannot be unlinked does not abandon the rest of the bucket: the
  * walk records the failure, continues, and the caller decides what to report.
+ *
+ * `options.onHeartbeat` is invoked every `heartbeatEvery` entries (never on a
+ * timer — the walk is synchronous), so a long deletion keeps its run lock fresh.
+ * A heartbeat that throws must not abandon a half-finished deletion, so it is
+ * swallowed here and the walk continues.
  */
 export function deleteTreeContents(
   target: string,
   accumulator: IDeleteTreeResult = emptyDeleteResult(),
+  options: IDeleteTreeOptions = {},
 ): IDeleteTreeResult {
+  const heartbeatEvery =
+    Number.isFinite(options.heartbeatEvery) && (options.heartbeatEvery as number) > 0
+      ? Math.floor(options.heartbeatEvery as number)
+      : 500;
+  let touchedSinceHeartbeat = 0;
+
+  const beat = (): void => {
+    if (!options.onHeartbeat) return;
+    touchedSinceHeartbeat += 1;
+    if (touchedSinceHeartbeat < heartbeatEvery) return;
+    touchedSinceHeartbeat = 0;
+    try {
+      options.onHeartbeat();
+    } catch {
+      /* a lock we cannot refresh is reported by its owner; keep deleting */
+    }
+  };
+
   const walk = (dir: string): void => {
     let entries: fs.Dirent[];
     try {
@@ -871,6 +963,7 @@ export function deleteTreeContents(
         } catch (error) {
           accumulator.failures.push({ path: full, error: (error as Error)?.message || String(error) });
         }
+        beat();
         continue;
       }
 
@@ -888,6 +981,7 @@ export function deleteTreeContents(
       } catch (error) {
         accumulator.failures.push({ path: full, error: (error as Error)?.message || String(error) });
       }
+      beat();
     }
   };
 

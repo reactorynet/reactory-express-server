@@ -97,3 +97,20 @@ The GraphQL resolver wrapper (`WorkflowResolver.workflowInstanceLogFileUrl`) is
 covered indirectly: case 14 proves the lookup it delegates to. The startup B5
 guard is unit-tested separately in `retentionOverlap.test.ts` against the pure
 decision function the runner uses.
+
+## Follow-up #169 item 3 — one archive-window resolver
+
+`resolveArchiveWindowDays` is no longer defined in this module: it is imported
+and re-exported from `services/Workflow/archiveRetention.ts`, the same function
+`core.PurgeWorkflowArchives@1.0.0` uses. That makes the archiver's window and the
+purge's "two clocks" check literally the same decision.
+
+Consequences pinned by tests:
+
+* an explicit `olderThanDays` BELOW `REACTORY_WORKFLOW_ARCHIVE_DAYS` is ignored
+  (raise-only clamp) — the archiver archives less, never more;
+* an explicit value ABOVE it still wins;
+* the re-exported function is the identical reference to the purge module's, so
+  a future copy-paste of the parser fails the test rather than passing quietly;
+* the invalid-window message now comes from `asPositiveIntegerParam`
+  ("positive whole number of days"), which the input-validation test asserts.

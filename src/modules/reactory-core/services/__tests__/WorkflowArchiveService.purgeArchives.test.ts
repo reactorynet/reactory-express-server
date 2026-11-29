@@ -13,10 +13,13 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import WorkflowArchiveService from '../Workflow/WorkflowArchiveService';
+import * as retention from '../Workflow/archiveRetention';
 import {
+  deleteTreeContents,
   isArchiveLockStale,
   parseArchiveLockHolder,
   PURGE_LOCK_STALE_AFTER_MS,
+  refreshArchiveLock,
 } from '../Workflow/archiveRetention';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { YamlStepRegistry } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/steps/registry/YamlStepRegistry';
@@ -917,6 +920,116 @@ describe('R7 — the run lock is only taken over on proof of death', () => {
     await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
       /is held by pid 999999 on replica-other-host/,
     );
+  });
+});
+
+// ── #169 item 4: the run lock is a heartbeat, not a deadline ───────────────
+//
+// Before this, `.purge.lock` was written once and its mtime never moved, so
+// `PURGE_LOCK_STALE_AFTER_MS` measured TOTAL RUN LENGTH. A purge that ran longer
+// than the bound — a large first purge, or a direct service call outside the
+// workflow's 1 h timeout — could be taken over by another host WHILE IT WAS
+// STILL DELETING. The holder now refreshes the mtime as it works, so the bound
+// measures SILENCE: a run of arbitrary duration keeps its lock, and only a run
+// that stopped refreshing (crashed / killed) ages out.
+
+describe('#169 — a long purge keeps its lock (heartbeat)', () => {
+  const lockPathFor = (): string => path.join(archiveRoot, '.purge.lock');
+
+  it('refreshArchiveLock moves the mtime, so the same run stops looking abandoned', () => {
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }),
+    );
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(lockPathFor(), twoHoursAgo, twoHoursAgo);
+
+    const holder = parseArchiveLockHolder(fs.readFileSync(lockPathFor(), 'utf8'));
+    expect(
+      isArchiveLockStale({ holder, lockAgeMs: 2 * 60 * 60 * 1000, hostname: os.hostname() }),
+    ).toBe(true);
+
+    // One heartbeat from the (still running) holder.
+    expect(refreshArchiveLock(lockPathFor())).toBe(true);
+    const ageMs = Date.now() - fs.statSync(lockPathFor()).mtime.getTime();
+    expect(ageMs).toBeLessThan(5000);
+    expect(
+      isArchiveLockStale({ holder, lockAgeMs: ageMs, hostname: os.hostname(), isAlive: () => true }),
+    ).toBe(false);
+  });
+
+  it('reports a lock it cannot refresh instead of throwing mid-run', () => {
+    expect(refreshArchiveLock(path.join(archiveRoot, 'no-such-lock'))).toBe(false);
+  });
+
+  it('beats every N entries DURING a bucket deletion, not only between buckets', () => {
+    // One bucket can hold tens of thousands of files and `deleteTreeContents` is
+    // synchronous, so a between-buckets-only refresh would leave the lock
+    // unprotected for as long as that one bucket takes.
+    const dir = path.join(archiveRoot, 'core', 'Big', '1.0.0', OLD);
+    fs.mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 7; i += 1) {
+      fs.writeFileSync(path.join(dir, `f${i}.json`), '{}');
+    }
+
+    let beats = 0;
+    const removed = deleteTreeContents(dir, undefined, {
+      heartbeatEvery: 2,
+      onHeartbeat: () => {
+        beats += 1;
+      },
+    });
+
+    expect(removed.files).toBe(7);
+    expect(beats).toBe(3); // 7 entries, every 2 → at entries 2, 4 and 6
+  });
+
+  it('refreshes archive/.purge.lock while a real deleting run works', async () => {
+    writeBucket(`core/A/1.0.0/${OLD}`);
+    writeBucket(`core/B/1.0.0/${OLDER}`);
+
+    const touched: string[] = [];
+    const spy = jest.spyOn(retention, 'refreshArchiveLock').mockImplementation(((target: string) => {
+      touched.push(String(target));
+      return true;
+    }) as any);
+
+    try {
+      const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+      expect(result.deletedBuckets).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The heartbeat ran, and every refresh was for THIS run's lock. Compare the
+    // basename: the service resolves REACTORY_DATA through realpath (on macOS
+    // /var → /private/var), so the absolute prefix differs from the fixture's.
+    expect(touched.length).toBeGreaterThanOrEqual(2);
+    expect(touched.every((target) => path.basename(target) === '.purge.lock')).toBe(true);
+    // ...and the run still removes its own lock when it finishes.
+    expect(fs.existsSync(lockPathFor())).toBe(false);
+  });
+
+  it('never takes over a live same-host lock that is fresh, however old it CLAIMS to be', async () => {
+    // The takeover decision reads the mtime (time since the last heartbeat), never
+    // `startedAt`. A run that began three hours ago and is beating is alive.
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({
+        pid: process.pid, // alive on this host
+        host: os.hostname(),
+        startedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+      }),
+    );
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /is held by pid/,
+    );
+
+    // Nothing was deleted, and the holder's lock is untouched.
+    expect(fs.existsSync(path.join(archiveRoot, 'core/Def/1.0.0', OLD, 'instances.json'))).toBe(true);
+    expect(fs.existsSync(lockPathFor())).toBe(true);
   });
 });
 

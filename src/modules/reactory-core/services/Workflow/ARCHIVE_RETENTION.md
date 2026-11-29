@@ -12,6 +12,23 @@ older than N days (default 6 months), configurable cutoff*.
 
 Filesystem only. Nothing here reads or writes MongoDB.
 
+## Authorisation (#169 item 1)
+
+| Entry point | Guard |
+|---|---|
+| `core.WorkflowArchiveService.purgeArchives` (this ticket) | `@roles(['ADMIN', 'SYSTEM'])` |
+| `core.ReactoryWorkflowService.archiveWorkflowInstances` (the archiver that `core.ArchiveWorkflowRuns@1.0.0` invokes) | `@roles(WORKFLOW_ARCHIVE_ROLES)` = `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN`, `SYSTEM` |
+
+The archiver's guard is on the METHOD, not only on the GraphQL mutation, because
+`service_invoke` reaches a service method without passing a resolver. The
+scheduled workflow runs with no `runAs`, so its step context is the SYSTEM
+context and retention keeps running; a schedule that sets `runAs` must name an
+ADMIN / WORKFLOW_ADMIN / SYSADMIN user.
+
+`ReactoryWorkflowService.sweepWorkflowInstances` (the `@auth`-only mutation
+alias) still reaches the archive through `LifecycleManager` and therefore does
+not inherit that guard — see the note on that method.
+
 ## What a bucket is
 
 The archive workflow writes:
@@ -22,11 +39,13 @@ The archive workflow writes:
     <instance files>
 ```
 
-`<YYYY-MM>` is the UTC month of the archive workflow's cutoff — the contents are
-**at least** that old, and may be older (the first run sweeps all history into
-one bucket). It is written once, by us. That only makes this purge more
-conservative: a bucket named for a recent month is retained even when part of
-its contents is older.
+`<YYYY-MM>` is **the month of the archive cutoff (contents are at least that
+old)** — not "the UTC month the bucket holds". The first run, and any backfill,
+therefore put older history into a single cutoff-named bucket, and the contents
+may be older than the name. It only ever reads one way: a bucket named for a
+recent month is RETAINED even when part of its contents is older, so the purge
+stays conservative. Compare `bucketNameForCutoff()` in
+`workflow/ArchiveManager/archivePaths.ts`, which decides the name.
 
 ## Two clocks (C1)
 
@@ -34,6 +53,34 @@ its contents is older.
 |---|---|---|---|---|
 | Archive workflow | 30 days | MongoDB → disk | 30 | `REACTORY_WORKFLOW_ARCHIVE_DAYS` |
 | Purge workflow | 180 days | disk → deleted | 180 | `olderThanDays` input |
+
+### The window value — measured, but **owner sign-off is outstanding** (#169 item 2)
+
+`REACTORY_WORKFLOW_ARCHIVE_DAYS` is a single environment variable, so choosing
+it is an owner decision, not a code change. This ticket deliberately does **not**
+change it: no deployed environment was touched, and the in-repo default is still
+**30** (one literal, `DEFAULT_ARCHIVE_WINDOW_DAYS` in `archiveRetention.ts`).
+
+#167 measured the live collection (85,058 documents) — how much of it would be
+eligible for archiving at each window:
+
+| window | terminal and older | % of collection |
+|---|---|---|
+| 7 d | 67,230 | 79.0% |
+| 14 d | 48,159 | 56.6% |
+| 30 d (default) | 17,273 | 20.3% |
+| 60 d | 1,302 | 1.5% |
+
+**Recommendation for the owner: 14 days.** At 30 days roughly 80% of the
+collection stays hot, which is unlikely to fix the slow statistics query; 14 days
+removes the majority of it while still leaving two weeks of run history in
+MongoDB for the dashboards and the instance inspector. 7 days is the most
+aggressive option and is only appropriate if two weeks of live history is not
+needed.
+
+**Status: OPEN.** Until the owner records a decision (and edits the deployed
+environment), the effective window is 30 days and the hot-collection share stays
+at ~79.7% (`100% − 20.3%`).
 
 `assertPurgeWindow` refuses a run whose `olderThanDays` is **not strictly
 greater** than the archive window. It throws before the archive root is even
@@ -54,6 +101,17 @@ assertion off with the very parameter documented as "raising it can only make th
 purge more careful" — `olderThanDays: 2, archiveWindowDays: 1` would have deleted
 last month's bucket. The effective value is returned in
 `result.archiveWindowDays`.
+
+### One resolver, not two (#169 item 3)
+
+`resolveArchiveWindowDays` lives **only** in `services/Workflow/archiveRetention.ts`.
+`workflow/ArchiveManager/WorkflowArchiveService.ts` (the archiver, #167) now
+imports and re-exports it instead of keeping its own copy, so the purge's two
+clocks and the archiver's window cannot disagree about what the environment says.
+The imported version keeps #166's raise-only clamp — which also makes the
+ARCHIVER more conservative (an explicit `olderThanDays` below the configured
+window archives less, never more) — and still treats an unresolved
+`${input.…}` template as "not supplied".
 
 ## Age comes from the bucket NAME (C2)
 
@@ -124,9 +182,18 @@ A deleting run takes `archive/.purge.lock` with `O_EXCL`. An existing lock is
 **refused** unless this side can *prove* the holder is gone, and only two things
 count as proof:
 
-1. the lock file is older than `PURGE_LOCK_STALE_AFTER_MS` (1 h — the workflow's
-   own `metadata.timeout`, so a legitimate run cannot outlive it), or
+1. the lock has not been **refreshed** for `PURGE_LOCK_STALE_AFTER_MS` (1 h), or
 2. the lock names **this host** and its pid no longer exists.
+
+The bound is a **heartbeat**, not a maximum run duration (#169 item 4). The
+holder refreshes the lock's mtime before every bucket and again every 500 entries
+inside a bucket's deletion (`refreshArchiveLock` + `deleteTreeContents`'s
+`onHeartbeat`), so a purge of arbitrary length keeps its own lock and only a run
+that stopped refreshing — crashed or killed — ages out. Before this, the mtime
+was written once at acquisition, so a purge that legitimately ran longer than an
+hour (a large first purge, or a direct service call outside the workflow's own
+timeout) could be taken over by another host while it was still deleting.
+`startedAt` in the lock body is informational only; the decision never reads it.
 
 Everything else refuses, including the two cases that must never be stolen:
 
@@ -250,16 +317,23 @@ Audit trail: `<REACTORY_DATA>/workflows/archive/purge.log.ndjson` — one
 summary per deleting run (which now also carries
 `bucketsPartiallyDeleted`/`bytesPartiallyDeleted` and any `warnings`).
 
-## Follow-ups once #167 (the archiver) lands
+## Follow-ups resolved by #169
 
-* **One window resolver, not two.** #167 and this PR each export their own
-  `resolveArchiveWindowDays`/archive-window logic. After both merge, one should
-  import the other (this module's version, which clamps with `max`).
+* **One window resolver, not two** — DONE. The archiver imports this module's
+  `resolveArchiveWindowDays`; there is exactly one implementation.
+* **Bucket naming** — DONE. Documented above as the cutoff month (contents are at
+  least that old), which is what #167 writes and what the age rule assumes. If it
+  ever changes to "the newest instance in the bucket", the age rule here
+  (`monthEndUtc < cutoff`) needs the same change, and the conservative direction
+  is to keep using the bucket name only when it is provably ≥ the contents' age.
+* **The archive window value** — STILL OPEN, and owned by the operator. See
+  "The window value" above; the measured table and the 14-day recommendation are
+  recorded, but sign-off has not been given.
+
+## Follow-up still open
+
 * **One lock implementation, not two.** #167's
   `ArchiveManager/archiveIo.isLockStale` and this module's
   `isArchiveLockStale` implement the same host-aware rule. They agree today by
-  construction; collapse them onto one exported helper.
-* **Bucket naming.** #167 names a bucket after its cutoff; this doc now says so.
-  If that ever changes to "the newest instance in the bucket", the age rule here
-  (`monthEndUtc < cutoff`) needs the same change, and the conservative direction
-  is to keep using the bucket name only when it is provably ≥ the contents' age.
+  construction; collapse them onto one exported helper. (Only `.purge.lock`
+  gained the heartbeat in #169; `.archive.lock` is short-lived per bucket.)

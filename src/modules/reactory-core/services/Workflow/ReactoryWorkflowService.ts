@@ -1,5 +1,6 @@
 import Reactory from '@reactorynet/reactory-core';
 import { service } from '@reactory/server-core/application/decorators';
+import { roles } from '@reactory/server-core/authentication/decorators';
 import {
   WorkflowRunner,
 } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/WorkflowRunner';
@@ -59,6 +60,28 @@ import { IWorkflowInstance, IWorkflowLifecycleStats, WorkflowStatus, WorkflowPri
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
 import { IScheduledWorkflow, ISchedulerStats } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
+
+/**
+ * Roles allowed to run the retention/archive path (`archiveWorkflowInstances`).
+ *
+ * #169 item 1: the GraphQL `sweepWorkflowInstances` mutation is `@auth`-guarded,
+ * but this service METHOD had no guard at all — and every workflow reaches it
+ * through `service_invoke`. It ARCHIVES and then DELETES rows from MongoDB, so a
+ * workflow running under any ordinary user could destroy history that was never
+ * exported. `core.WorkflowArchiveService.purgeArchives` has carried a guard since
+ * #166; this is the same rule for the archiver.
+ *
+ * `SYSTEM` is in the list on purpose: the scheduled
+ * `core.ArchiveWorkflowRuns@1.0.0` runs with no `runAs`, so the step's context is
+ * the system context (its user carries `SYSTEM`). Silently stopping retention is
+ * the failure mode to avoid here, so a schedule that DOES set `runAs` must name
+ * an ADMIN / WORKFLOW_ADMIN / SYSADMIN user — see the test that pins the
+ * scheduled path.
+ *
+ * `SYSADMIN` is included because it is the other platform role
+ * (`utils/platformRoles.PLATFORM_ROLES`) beside `SYSTEM`.
+ */
+export const WORKFLOW_ARCHIVE_ROLES: string[] = ['ADMIN', 'WORKFLOW_ADMIN', 'SYSADMIN', 'SYSTEM'];
 
 @service({
   name: "ReactoryWorkflowService",
@@ -1571,6 +1594,15 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
    *
    * Only COMPLETE and TERMINATED instances are eligible - Runnable and Suspended
    * instances are live work and are refused even if a caller asks for them.
+   *
+   * RESIDUAL GAP (#169 item 1). This alias reaches the archive through
+   * `lifecycleManager.archiveExpiredInstances` rather than through
+   * `this.archiveWorkflowInstances`, so it does NOT inherit that method's
+   * `@roles(WORKFLOW_ARCHIVE_ROLES)` guard — its only gate is the `@auth` on the
+   * GraphQL mutation, and a workflow can call it through `service_invoke` too.
+   * Routing it through the guarded method would change who may use the
+   * Operations dashboard (the form admits WORKFLOW_OPERATOR and USER), which is
+   * a product decision, so it is recorded here rather than changed silently.
    */
   async sweepWorkflowInstances(input: IWorkflowRetentionInput): Promise<IWorkflowRetentionResult> {
     const startedAt = Date.now();
@@ -1714,7 +1746,16 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
    *    remainder;
    *  - an empty eligible set is a clean no-op with a truthful message;
    *  - a batch whose written gzip fails verification leaves MongoDB untouched.
+   *
+   * AUTHORISATION (#169 item 1). This method deletes rows once they are archived,
+   * so it carries the same guard as the purge: {@link WORKFLOW_ARCHIVE_ROLES}.
+   * The guard is on the METHOD, not only on the GraphQL mutation, because a
+   * workflow reaches it through `service_invoke` without passing a resolver.
+   * The scheduled `core.ArchiveWorkflowRuns@1.0.0` path runs under the system
+   * context (`SYSTEM`), which the list includes; a runAs schedule must name an
+   * ADMIN / WORKFLOW_ADMIN / SYSADMIN user.
    */
+  @roles(WORKFLOW_ARCHIVE_ROLES)
   async archiveWorkflowInstances(input: IWorkflowArchiveInput): Promise<IWorkflowArchiveResult> {
     const startedAt = Date.now();
     // YAML `service_invoke` interpolates inputs to strings; parse leniently so a
