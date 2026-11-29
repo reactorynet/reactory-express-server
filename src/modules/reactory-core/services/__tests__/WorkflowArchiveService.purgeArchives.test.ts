@@ -767,7 +767,6 @@ describe('R6 — the pre-delete re-check is pinned', () => {
 // ── R7: the run lock only moves on PROOF of death ──────────────────────────
 
 describe('R7 — isArchiveLockStale is a proof, not a guess', () => {
-  const NOW = Date.parse('2026-11-29T12:00:00.000Z');
   const fresh = { lockAgeMs: 1000 };
   const dead = () => false;
   const alive = () => true;
