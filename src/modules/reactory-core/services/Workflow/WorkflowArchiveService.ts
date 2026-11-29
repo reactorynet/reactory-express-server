@@ -60,6 +60,7 @@ import {
   resolveBucketAge,
   scanArchiveBuckets,
   scanOrphanedLogDirs,
+  touchArchiveLock,
   type IArchiveBucketCandidate,
   type IDeleteTreeResult,
   type IBucketAge,
@@ -346,6 +347,10 @@ class WorkflowArchiveService {
         if (!outcome) continue; // not older than the cutoff — never touched
 
         buckets.push(outcome.record);
+        // Heartbeat: prove this run is still making progress so another host
+        // cannot age the lock out and start a second purge over this tree.
+        if (lockHeld) touchArchiveLock(lockPath);
+
         if (outcome.record.status === 'deleted') {
           deletedBuckets += 1;
           deletedBytes += outcome.record.bytesRemoved;
@@ -454,11 +459,16 @@ class WorkflowArchiveService {
 
             if (record.status !== 'skipped') orphaned.bytes += orphan.bytes;
             orphaned.dirs.push(record);
+            // Heartbeat, as for buckets: a long orphan sweep must not let the lock
+            // age out while it is still deleting.
+            if (lockHeld) touchArchiveLock(lockPath);
           }
         }
       }
 
       // ── Summary ───────────────────────────────────────────────────────────
+      // The lock is refreshed per bucket/orphan above, so its age bounds STALL
+      // time, not total run time. Nothing to do here beyond the final release.
       const eligible = buckets.filter((bucket) => bucket.status !== 'skipped');
       const bytes = eligible.reduce((total, bucket) => total + bucket.bytes, 0);
       const effectiveDates = eligible

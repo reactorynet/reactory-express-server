@@ -17,6 +17,7 @@ import {
   isArchiveLockStale,
   parseArchiveLockHolder,
   PURGE_LOCK_STALE_AFTER_MS,
+  touchArchiveLock,
 } from '../Workflow/archiveRetention';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { YamlStepRegistry } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/steps/registry/YamlStepRegistry';
@@ -764,7 +765,6 @@ describe('R6 — the pre-delete re-check is pinned', () => {
 // ── R7: the run lock only moves on PROOF of death ──────────────────────────
 
 describe('R7 — isArchiveLockStale is a proof, not a guess', () => {
-  const NOW = Date.parse('2026-11-29T12:00:00.000Z');
   const fresh = { lockAgeMs: 1000 };
   const dead = () => false;
   const alive = () => true;
@@ -917,6 +917,78 @@ describe('R7 — the run lock is only taken over on proof of death', () => {
     await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
       /is held by pid 999999 on replica-other-host/,
     );
+  });
+});
+
+// ── R7b: the lock heartbeat keeps a long LIVE run from aging out ───────────
+
+describe('R7b — a live run refreshes its lock as it makes progress', () => {
+  const lockPathFor = (): string => path.join(archiveRoot, '.purge.lock');
+
+  it('touchArchiveLock() moves the file timestamp forward', () => {
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    const lockPath = lockPathFor();
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: os.hostname() }));
+    const ancient = new Date('2000-01-01T00:00:00.000Z');
+    fs.utimesSync(lockPath, ancient, ancient);
+
+    expect(touchArchiveLock(lockPath)).toBe(true);
+
+    const ageMs = Date.now() - fs.statSync(lockPath).mtime.getTime();
+    expect(ageMs).toBeLessThan(5000);
+  });
+
+  it('touchArchiveLock() is silent when the lock is already gone', () => {
+    expect(touchArchiveLock(path.join(archiveRoot, '.purge.lock'))).toBe(false);
+  });
+
+  it('refreshes the lock once per bucket, so its age tracks progress not total runtime', async () => {
+    // Three eligible buckets in different definitions.
+    writeBucket(`core/A/1.0.0/${OLD}`);
+    writeBucket(`core/B/1.0.0/${OLD}`);
+    writeBucket(`core/C/1.0.0/${OLDER}`);
+
+    const realUtimes = fs.utimesSync.bind(fs);
+    const touched: string[] = [];
+    const utimesSpy = jest.spyOn(fs, 'utimesSync').mockImplementation(((target: any, ...rest: any[]) => {
+      touched.push(String(target));
+      return (realUtimes as any)(target, ...rest);
+    }) as any);
+
+    try {
+      const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+      expect(result.deletedBuckets).toBe(3);
+      const lockTouches = touched.filter((entry) => entry.endsWith('.purge.lock'));
+      // At least one per bucket — the run cannot silently stop heartbeating.
+      expect(lockTouches.length).toBeGreaterThanOrEqual(3);
+      // ...and the lock was released at the end, not left behind.
+      expect(fs.existsSync(lockPathFor())).toBe(false);
+    } finally {
+      utimesSpy.mockRestore();
+    }
+  });
+
+  it('does not touch a lock it never acquired (dry run)', async () => {
+    writeBucket(`core/A/1.0.0/${OLD}`);
+    writeBucket(`core/B/1.0.0/${OLD}`);
+
+    const realUtimes = fs.utimesSync.bind(fs);
+    const touched: string[] = [];
+    const utimesSpy = jest.spyOn(fs, 'utimesSync').mockImplementation(((target: any, ...rest: any[]) => {
+      touched.push(String(target));
+      return (realUtimes as any)(target, ...rest);
+    }) as any);
+
+    try {
+      const result = await service.purgeArchives({ olderThanDays: 180, dryRun: true });
+
+      expect(result.buckets).toHaveLength(2);
+      expect(touched.filter((entry) => entry.endsWith('.purge.lock'))).toEqual([]);
+      expect(fs.existsSync(lockPathFor())).toBe(false);
+    } finally {
+      utimesSpy.mockRestore();
+    }
   });
 });
 

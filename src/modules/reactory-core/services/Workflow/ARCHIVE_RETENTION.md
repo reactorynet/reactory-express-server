@@ -145,6 +145,22 @@ from a crash. Tests cover the empty lock, an unparseable body, a foreign host wi
 a dead-looking pid, a pid-only legacy lock, a same-host dead pid (taken over) and
 a lock aged past the bound (taken over).
 
+**Heartbeat.** The age bound is measured from the lock FILE's mtime, and the run
+refreshes that mtime after every bucket (and every orphaned-log directory). So the
+age means *time since the holder last made progress*, not time since it started:
+a purge that legitimately runs for hours keeps its lock, while a stalled one ages
+out and can be recovered. Without this, a multi-GB first purge could outlive the
+bound and be taken over by another host **mid-delete**.
+
+The lock body is `{pid, host, startedAt, olderThanDays}`. `host` is what makes (2)
+sound; locks written before it existed are aged out instead. A takeover is
+reported as a warning (`Removed a stale purge lock …`) and a refusal names the
+holder (`is held by pid 999999 on replica-b`), so an operator can tell an overlap
+from a crash. Tests cover the empty lock, an unparseable body, a foreign host with
+a dead-looking pid, a pid-only legacy lock, a same-host dead pid (taken over), a
+lock aged past the bound (taken over), and the heartbeat itself (the lock is
+touched once per bucket, and never on a dry run).
+
 ## `dryRun`
 
 `dryRun` defaults to **true** and a dry run writes nothing at all: no lock file,

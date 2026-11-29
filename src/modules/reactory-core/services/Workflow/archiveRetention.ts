@@ -250,9 +250,10 @@ export function isArchiveLockStale(input: IArchiveLockStalenessInput): boolean {
   const staleAfterMs = input.staleAfterMs ?? PURGE_LOCK_STALE_AFTER_MS;
   const isAlive = input.isAlive ?? isProcessAlive;
 
-  // (1) Age bound. Definitive: the engine kills a run at its timeout, so nothing
-  // legitimate is still holding a lock older than the bound. This is also the
-  // only recovery for an empty/foreign lock, which is why it must come first.
+  // (1) Age bound. The caller refreshes the lock file's mtime as it makes
+  // progress (`touchArchiveLock`), so `lockAgeMs` is time since the holder last
+  // DID something, not time since it started. A run that legitimately takes
+  // hours therefore keeps its lock; only a stalled one ages out.
   if (Number.isFinite(input.lockAgeMs) && input.lockAgeMs > staleAfterMs) return true;
 
   // (2) Same host + observed pid. Only a pid we can actually see may prove death.
@@ -272,6 +273,32 @@ export function isArchiveLockStale(input: IArchiveLockStalenessInput): boolean {
   // Everything else — empty file, unparseable body, missing pid, no host recorded,
   // or another host's lock inside the bound — cannot be proven dead here.
   return false;
+}
+
+/**
+ * Refresh a held lock's mtime — the holder's heartbeat.
+ *
+ * `isArchiveLockStale` ages a lock by its FILE timestamp, so without a heartbeat
+ * the age measures "time since acquisition". A purge that legitimately runs past
+ * the bound (a multi-GB first purge, or a direct service call outside the
+ * workflow's timeout) would then look abandoned and could be taken over by
+ * another host **while it is still deleting** — the exact overlap the lock exists
+ * to prevent. Touching the file as each bucket completes makes the age mean
+ * "time since the holder last made progress": a stalled run still ages out, a
+ * progressing one never does.
+ *
+ * Never throws: the lock may already be gone (removed by an operator, or the run
+ * is finishing), and a failed heartbeat must not abort a deletion in flight.
+ *
+ * @returns true when the timestamp was refreshed.
+ */
+export function touchArchiveLock(lockPath: string, now: Date = new Date()): boolean {
+  try {
+    fs.utimesSync(lockPath, now, now);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
