@@ -71,10 +71,23 @@ export function parseWorkflowDefinitionId(definitionId: string): IWorkflowDefini
 }
 
 /**
- * Archive bucket name for a cutoff: the UTC year-month of the cutoff.
+ * Archive bucket name for a cutoff: the UTC year-month of the CUTOFF.
  *
  * Derived from the cutoff rather than the wall clock so a rerun of the same
  * retention window lands in the same bucket (B4).
+ *
+ * NOTE ON WHAT A BUCKET CONTAINS (cross-ticket, review round 1).
+ * The bucket is named after the CUTOFF, not after the createTime of the rows in
+ * it. A 30-day window therefore puts a WHOLE MONTH of runs into `2026-10` on the
+ * first run, and a backfill with a wide window puts everything older than the
+ * cutoff into that single bucket. So a bucket holds data at least as old as its
+ * name, and possibly much older.
+ *
+ * That direction is the safe one for the purge workflow (#166): it only deletes
+ * buckets whose name is older than its purge window, so it will always be
+ * conservative — it can hold a bucket longer than the name suggests, but it will
+ * never delete one too early because of this. Operators should read "2026-10" as
+ * "archived no later than 2026-10", not "only October runs".
  */
 export function bucketNameForCutoff(cutoff: Date): string {
   const year = cutoff.getUTCFullYear();

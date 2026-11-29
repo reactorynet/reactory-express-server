@@ -124,6 +124,18 @@ export const ARCHIVE_DEFAULTS = {
  */
 export const ARCHIVE_WINDOW_ENV_KEY = 'REACTORY_WORKFLOW_ARCHIVE_DAYS';
 
+/*
+ * DUPLICATION TO CONSOLIDATE AT MERGE (review round 1).
+ * The purge workflow (#166) exports its own `resolveArchiveWindowDays` for the
+ * same key. Both read the same variable today, so neither can drift in practice —
+ * but two implementations can diverge on EDGE CASES (what counts as "unset", how
+ * a malformed value is treated). When both branches land, #166 should import this
+ * one so there is a single definition. Related: #166 permits a caller to override
+ * the window DOWNWARDS, which would break the "the two agree" invariant this
+ * resolver is built to protect — that override should be removed or clamped to
+ * the configured value.
+ */
+
 /** Archive window used when neither the caller nor the environment says otherwise. */
 export const DEFAULT_ARCHIVE_WINDOW_DAYS = ARCHIVE_DEFAULTS.olderThanDays;
 

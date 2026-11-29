@@ -360,6 +360,25 @@ export interface IAcquireLockResult {
 export const LOCK_STALE_AFTER_MS = 6 * 60 * 60 * 1000;
 
 /**
+ * Grace window for a lock file that exists but has no readable holder record.
+ *
+ * Covers the instant between creating the file and writing its holder record.
+ * Anything younger than this is presumed to be mid-acquisition, not debris — the
+ * lock guards a Mongo delete, so "probably dead" is not good enough.
+ */
+export const LOCK_WRITE_GRACE_MS = 5_000;
+
+/** Age of the lock file in ms, or Infinity when it cannot be stat-ed. */
+function lockFileAgeMs(lockPath: string, now: number): number {
+  try {
+    return Math.max(0, now - fs.statSync(lockPath).mtimeMs);
+  } catch {
+    // Gone (someone released it) — treat as old so the retry proceeds.
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+/**
  * Acquire an exclusive lock file, creating it with `O_EXCL` (`wx`).
  *
  * Mirrors the purge workflow's `.purge.lock` pattern so the two mechanisms are
@@ -383,11 +402,49 @@ export function acquireFileLock(
 
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
+  const body = `${JSON.stringify(record)}\n`;
+
+  /**
+   * Create the lock WITH its content in one atomic step.
+   *
+   * `openSync('wx')` + `writeSync` leaves a window where the file exists and is
+   * EMPTY. A second process reading it in that gap sees no holder, calls it stale,
+   * unlinks it and takes the lock — leaving two holders, on the lock that guards a
+   * Mongo delete. Writing a temp file and hard-linking it into place removes the
+   * window: `linkSync` either creates the full file or fails with EEXIST.
+   *
+   * Falls back to exclusive-create-and-write only where hard links are
+   * unavailable (some network mounts); `isLockStale` then keeps an empty lock
+   * younger than the write-grace window from being treated as dead.
+   */
   const attempt = (): IAcquireLockResult | null => {
+    const temp = `${lockPath}.${process.pid}.${now()}.tmp`;
+
+    try {
+      fs.writeFileSync(temp, body, { flag: 'wx' });
+      try {
+        fs.linkSync(temp, lockPath);
+        return { acquired: true, path: lockPath };
+      } finally {
+        try {
+          fs.unlinkSync(temp);
+        } catch {
+          // Best effort: the link already succeeded.
+        }
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') return null;
+      // Hard links unsupported / cross-device: fall back to exclusive create.
+      if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EXDEV' && code !== 'ENOSYS') {
+        throw error;
+      }
+    }
+
     try {
       const fd = fs.openSync(lockPath, 'wx');
       try {
-        fs.writeSync(fd, `${JSON.stringify(record)}\n`);
+        fs.writeSync(fd, body);
       } finally {
         fs.closeSync(fd);
       }
@@ -431,10 +488,17 @@ export function isLockStale(
   lockPath: string,
   options: { staleAfterMs: number; now: number },
 ): boolean {
-  if (!holder || typeof holder !== 'object' || !holder.startedAt) return true;
+  // A lock with no readable holder is USUALLY debris from a crash — but it can
+  // also be a live holder mid-write. If the file is younger than the write-grace
+  // window, treat it as HELD rather than deleting a lock someone just took.
+  if (!holder || typeof holder !== 'object' || !holder.startedAt) {
+    return lockFileAgeMs(lockPath, options.now) > LOCK_WRITE_GRACE_MS;
+  }
 
   const startedAt = Date.parse(holder.startedAt);
-  if (!Number.isFinite(startedAt)) return true;
+  if (!Number.isFinite(startedAt)) {
+    return lockFileAgeMs(lockPath, options.now) > LOCK_WRITE_GRACE_MS;
+  }
   if (options.now - startedAt > options.staleAfterMs) return true;
 
   if (holder.host === os.hostname() && typeof holder.pid === 'number') {

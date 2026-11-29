@@ -23,6 +23,7 @@ import {
   isLockStale,
   listSubdirectoryNames,
   LOCK_STALE_AFTER_MS,
+  LOCK_WRITE_GRACE_MS,
   NEGATIVE_CACHE_MAX,
   pathExists,
   readJsonFile,
@@ -275,13 +276,25 @@ describe('archiveIo edge cases', () => {
     releaseFileLock(lockPath);
   });
 
-  it('treats an unreadable lock file as stale debris', () => {
+  // An unreadable lock is either crash debris OR a holder mid-write, and the two
+  // are told apart by AGE. Both halves are asserted: a young one is respected, an
+  // old one is recovered. Refusing to recover would wedge retention; recovering a
+  // young one would break the mutual exclusion that guards a Mongo delete.
+  it('treats a YOUNG unreadable lock as held, and an OLD one as debris', () => {
     const lockPath = path.join(dir, '.archive.lock');
-    fs.writeFileSync(lockPath, 'not json at all');
 
-    const result = acquireFileLock(lockPath);
-    expect(result.acquired).toBe(true);
-    expect(result.recoveredStale).toBe(true);
+    // Young garbage: must NOT be stolen.
+    fs.writeFileSync(lockPath, 'not json at all');
+    const young = fs.statSync(lockPath).mtimeMs + 100;
+    expect(acquireFileLock(lockPath, {}, { now: () => young }).acquired).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+
+    // Age it past the grace window: now it is debris and may be recovered.
+    const old = fs.statSync(lockPath).mtimeMs + LOCK_WRITE_GRACE_MS + 1000;
+    const recovered = acquireFileLock(lockPath, {}, { now: () => old });
+    expect(recovered.acquired).toBe(true);
+    expect(recovered.recoveredStale).toBe(true);
+
     releaseFileLock(lockPath);
   });
 
@@ -375,6 +388,65 @@ describe('archiveIo edge cases', () => {
 
     expect(first).toBe(second);
     expect(first).toBe(path.join(bucketDir, 'logs', 'cached.log.gz'));
+  });
+
+  // ── BL1 follow-up: the create-then-write race ────────────────────────────
+  //
+  // `openSync('wx')` + `writeSync` leaves the lock EMPTY for an instant. A second
+  // process reading it there used to call it stale, unlink it and take the lock —
+  // two holders on the lock that guards a Mongo delete.
+  it('never exposes an empty lock, so a racing reader cannot steal it', () => {
+    const lockPath = path.join(dir, '.archive.lock');
+
+    const first = acquireFileLock(lockPath, { note: 'holder-A' });
+    expect(first.acquired).toBe(true);
+
+    // The file is complete the moment it exists: a reader immediately after the
+    // create sees the holder record, not an empty file.
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    expect(raw.trim().length).toBeGreaterThan(0);
+    expect(JSON.parse(raw)).toMatchObject({ pid: process.pid, note: 'holder-A' });
+
+    // And a racing acquisition still refuses.
+    expect(acquireFileLock(lockPath, { note: 'holder-B' }).acquired).toBe(false);
+
+    releaseFileLock(lockPath);
+  });
+
+  it('does not delete an EMPTY lock that is younger than the write grace', () => {
+    const lockPath = path.join(dir, '.archive.lock');
+    // Simulate a holder caught between create and write.
+    fs.writeFileSync(lockPath, '');
+    const now = fs.statSync(lockPath).mtimeMs + 100; // 100ms old
+
+    // Not stale → the acquisition must refuse rather than unlink it.
+    expect(isLockStale(null, lockPath, { staleAfterMs: LOCK_STALE_AFTER_MS, now })).toBe(false);
+    const result = acquireFileLock(lockPath, {}, { now: () => now });
+    expect(result.acquired).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+
+    releaseFileLock(lockPath);
+  });
+
+  it('DOES recover an empty lock older than the write grace (crash debris)', () => {
+    const lockPath = path.join(dir, '.archive.lock');
+    fs.writeFileSync(lockPath, '');
+    const now = fs.statSync(lockPath).mtimeMs + LOCK_WRITE_GRACE_MS + 1000;
+
+    expect(isLockStale(null, lockPath, { staleAfterMs: LOCK_STALE_AFTER_MS, now })).toBe(true);
+
+    const result = acquireFileLock(lockPath, { note: 'recovered' }, { now: () => now });
+    expect(result.acquired).toBe(true);
+    releaseFileLock(lockPath);
+  });
+
+  it('does not leak a temp file next to the lock', () => {
+    const lockPath = path.join(dir, '.archive.lock');
+    acquireFileLock(lockPath, { note: 'x' });
+    releaseFileLock(lockPath);
+
+    // Only the lock (now released) ever existed; no `.tmp` litter.
+    expect(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
 
   it('uses a run lock path at the archive root', () => {
