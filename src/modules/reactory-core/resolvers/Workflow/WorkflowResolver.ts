@@ -20,7 +20,10 @@ import { IWorkflowInstanceDocument } from '@reactory/server-modules/reactory-cor
 import { IScheduleConfig, IScheduledWorkflow } from '@reactory/server-modules/reactory-core/workflow';
 import { YamlWorkflowExecutor } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/execution/YamlWorkflowExecutor';
 import { WorkflowRunner } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/WorkflowRunner';
-import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/workflow/InstanceResourceManager';
+import {
+  resolveInstanceLogTarget,
+  toCdnRelativePath,
+} from '@reactory/server-modules/reactory-core/workflow/ArchiveManager';
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
 import Helpers from '@reactory/server-core/authentication/strategies/helpers';
 
@@ -335,26 +338,44 @@ class WorkflowResolver {
   ): Promise<string | null> {
     const workflowService = getWorkflowService(context);
     const instance = await workflowService.getWorkflowHistoryById(params.instanceId);
-    if (!instance) return null;
-
-    // workflowDefinitionId format: "namespace.Name@version"
-    const defId: string = (instance as any).workflowDefinitionId || '';
-    const atIdx = defId.lastIndexOf('@');
-    const version = atIdx !== -1 ? defId.substring(atIdx + 1) : '1.0.0';
-    const withoutVersion = atIdx !== -1 ? defId.substring(0, atIdx) : defId;
-    const dotIdx = withoutVersion.indexOf('.');
-    const nameSpace = dotIdx !== -1 ? withoutVersion.substring(0, dotIdx) : withoutVersion;
-    const name = dotIdx !== -1 ? withoutVersion.substring(dotIdx + 1) : withoutVersion;
-
-    const rm = new InstanceResourceManager(nameSpace, name, version, params.instanceId);
-    const logPath = rm.getLogFilePath();
-
-    const fs = await import('node:fs');
-    if (!fs.existsSync(logPath)) return null;
-
     const dataRoot = process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '';
-    const path = await import('node:path');
-    const relPath = path.relative(dataRoot, logPath);
+
+    // workflowDefinitionId format: "namespace.Name@version"; absent once the run
+    // has been archived out of the live collection.
+    const defId: string = (instance as any)?.workflowDefinitionId || '';
+
+    // One decision, three outcomes: live file, archived file, or genuinely no
+    // log. See ArchiveManager/logResolution for why that lives outside this
+    // resolver (it is unit-tested there; this resolver's suite needs modules the
+    // worktree may not have).
+    const target = await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: params.instanceId,
+      definitionId: defId || null,
+    });
+
+    // A null return means "this run has no log anywhere". An ARCHIVED run still
+    // yields a URL, so callers can tell the two apart (B8). The archived file is
+    // gzipped; the CDN handler for /workflows/archive/** decodes it, so the
+    // browser's `fetch(url).then(r => r.text())` still sees plain text.
+    if (target.status === 'missing' || !target.path) return null;
+
+    const logPath = target.path;
+
+    // The CDN serves APP_DATA_ROOT. A log outside it (a custom archiveRoot on
+    // another volume) cannot be reached by express.static at all, so report
+    // "no URL" rather than minting a URL that 404s. `toCdnRelativePath` is the
+    // tested half of this assembly (N3).
+    const relPath = toCdnRelativePath(dataRoot, logPath);
+    if (!relPath) {
+      context.log(
+        'Workflow instance log is outside the served data root; no CDN URL can be built',
+        { instanceId: params.instanceId, logPath, dataRoot },
+        'warn',
+        'WorkflowResolver',
+      );
+      return null;
+    }
 
     // `/cdn/workflows/...` is NOT in the route-access exemption list, so the
     // browser's file fetch has to satisfy two gates on its own:

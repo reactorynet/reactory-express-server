@@ -19,6 +19,8 @@ import {
   IWorkflowQueryOptions,
   IWorkflowRetentionInput,
   IWorkflowRetentionResult,
+  IWorkflowArchiveInput,
+  IWorkflowArchiveResult,
   IInstanceFilterInput,
   IAuditFilterInput,
   IPaginationInput,
@@ -49,6 +51,10 @@ import {
   IWorkflowValidationError,
 } from './types';
 import { IScheduleConfig } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
+import {
+  WorkflowArchiveFailureError,
+  coerceBoolean,
+} from '@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService';
 import { IWorkflowInstance, IWorkflowLifecycleStats, WorkflowStatus, WorkflowPriority } from '@reactory/server-modules/reactory-core/workflow/LifecycleManager/LifecycleManager';
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
@@ -1542,19 +1548,33 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   // ============================================
 
   /**
-   * Sweep terminal workflow instances older than a cutoff.
+   * Retention sweep — now an ALIAS for {@link archiveWorkflowInstances}.
    *
-   * The persistence collection is append-only: every run leaves a document that
-   * embeds its full executionPointers array. Left unbounded, registry and
-   * dashboard reads get slower with every run the platform has ever executed.
-   * This is the time-scoped counterpart that keeps the working set bounded.
+   * RC2: this used to call `sweepExpiredInstances`, which deletes terminal
+   * instances WITHOUT exporting them. It was guarded only against a *scheduled*
+   * archive workflow, and `core.ArchiveWorkflowRuns@1.0.0` is not scheduled by
+   * default — so in a default deployment a WORKFLOW_ADMIN calling this mutation
+   * still destroyed history that had never been archived, silently. That is the
+   * exact loss B5 says must be resolved, so the mutation now takes B5's second
+   * option: "make it call the archive first and delete only what the archive
+   * verified".
+   *
+   * Consequences of the change:
+   *  - `deleted`/`matched` are populated from the archive outcome, so the
+   *    existing callers and message wording keep working;
+   *  - anything ineligible for archival (a RUNNABLE row, a salvage-blocked row)
+   *    is NOT deleted — that is the point;
+   *  - a `dryRun` reports what would be archived and deleted, and writes nothing;
+   *  - `LifecycleManager.sweepExpiredInstances` still exists (and is still
+   *    tested) but is no longer reachable from any mutation or timer. Retiring it
+   *    outright is a follow-up once nothing else references it.
    *
    * Only COMPLETE and TERMINATED instances are eligible - Runnable and Suspended
-   * instances are live work and are refused by the lifecycle manager even if a
-   * caller asks for them.
+   * instances are live work and are refused even if a caller asks for them.
    */
   async sweepWorkflowInstances(input: IWorkflowRetentionInput): Promise<IWorkflowRetentionResult> {
     const startedAt = Date.now();
+    const dryRun = coerceBoolean(input?.dryRun, false);
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
@@ -1569,11 +1589,13 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
           hasMore: false,
           cutoff: new Date().toISOString(),
           statuses: [],
-          dryRun: input?.dryRun === true,
+          dryRun,
           durationMs: Date.now() - startedAt,
         };
       }
 
+      // RC2: there is no delete-without-archive path any more. The sweep is an
+      // alias for the archive, so "delete" only ever follows "verified".
       const statusNames = input?.statuses;
       let statuses: number[] | undefined;
 
@@ -1603,7 +1625,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
             hasMore: false,
             cutoff: new Date().toISOString(),
             statuses: [],
-            dryRun: input?.dryRun === true,
+            dryRun,
             durationMs: Date.now() - startedAt,
           };
         }
@@ -1611,36 +1633,51 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         statuses = normalised.map((name) => (WorkflowESStatus as any)[name] as number);
       }
 
-      const result = await lifecycleManager.sweepExpiredInstances({
-        olderThanDays: input.olderThanDays,
+      const archive = await lifecycleManager.archiveExpiredInstances({
+        olderThanDays: input?.olderThanDays,
         statuses: statuses as any,
         batchSize: input.batchSize,
         maxBatches: input.maxBatches,
-        dryRun: input.dryRun,
+        dryRun,
       });
 
-      // Word the message for the MODE. A dry run always has deleted === 0, so the
-      // old `deleted > 0 ? Deleted : "No ... were found"` ternary told an operator
-      // sizing the sweep that nothing matched when matched could be 67,000 - the
-      // worst possible message just before enabling a deleting job.
-      const isDryRun = input?.dryRun === true;
-      const message = isDryRun
-        ? `Dry run: ${result.matched} terminal instance(s) older than ${result.cutoff.toISOString()} would be deleted`
-        : result.deleted > 0
-          ? `Deleted ${result.deleted} terminal instances older than ${result.cutoff.toISOString()}`
-          : `No terminal instances older than ${result.cutoff.toISOString()} were found`;
+      // `matched` is the retention predicate's count, and it comes from the
+      // archive's STRUCTURED `eligible` field — never from `archived`/`deleted`,
+      // which are 0 by definition on a dry run. Deriving it from those counts
+      // made a 67,246-row backlog report `matched: 0` alongside the archive's own
+      // "67246 ... would be archived": the exact PR #144 bug class this ticket
+      // names, in the one mutation an operator uses to SIZE the delete.
+      //
+      // `IWorkflowRetentionResult.matched` is documented as "instances matched by
+      // the retention predicate", so this is also the published GraphQL contract.
+      const matched = typeof archive.eligible === 'number'
+        ? archive.eligible
+        : archive.archived + archive.deleted;
+
+      // Word the message for the MODE, and never re-word the archive's own.
+      // A failed run (a held lock, a verification failure, no REACTORY_DATA) must
+      // read as what happened, not as "nothing found" — that inversion is how a
+      // stopped archive becomes invisible.
+      const message = !archive.success
+        ? archive.message
+        : dryRun
+          ? archive.message
+          : archive.deleted > 0 || archive.archived > 0
+            ? `Archived and deleted ${archive.deleted} terminal instance(s) older than ${archive.cutoff} ` +
+              `(${archive.archived} archived, ${archive.logsMoved} log file(s))`
+            : `No terminal instances older than ${archive.cutoff} were found`;
 
       return {
-        success: true,
+        success: archive.success,
         message,
-        matched: result.matched,
-        deleted: result.deleted,
-        batches: result.batches,
-        hasMore: result.hasMore,
-        cutoff: result.cutoff.toISOString(),
+        matched,
+        deleted: archive.deleted,
+        batches: archive.batches,
+        hasMore: archive.hasMore,
+        cutoff: archive.cutoff,
         statuses: (statuses && statuses.length > 0 ? statuses : [WorkflowESStatus.COMPLETE, WorkflowESStatus.TERMINATED])
           .map((s: number) => WorkflowESStatus[s]),
-        dryRun: input?.dryRun === true,
+        dryRun,
         durationMs: Date.now() - startedAt,
       };
     } catch (error) {
@@ -1654,9 +1691,90 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         hasMore: false,
         cutoff: new Date().toISOString(),
         statuses: [],
-        dryRun: input?.dryRun === true,
+        dryRun,
         durationMs: Date.now() - startedAt,
       };
+    }
+  }
+
+  /**
+   * Archive terminal workflow instances older than a cutoff, then delete only
+   * what was written and verified on disk.
+   *
+   * This is the entry point behind the `core.ArchiveWorkflowRuns@1.0.0` YAML
+   * workflow (`service_invoke`). It SUPERSEDES the delete-only retention sweep
+   * on the automatic path: `startRetentionSweeper` now calls this instead of
+   * `sweepExpiredInstances`, because a run that is deleted but never exported
+   * cannot be recovered, while an exported-but-not-deleted run can simply be
+   * deleted on the next pass.
+   *
+   * CONTRACT (same shape as `sweepWorkflowInstances`, one mental model):
+   *  - `dryRun` reports the EXACT eligible count and writes/deletes nothing;
+   *  - work is bounded by `batchSize` x `maxBatches` and `hasMore` reports the
+   *    remainder;
+   *  - an empty eligible set is a clean no-op with a truthful message;
+   *  - a batch whose written gzip fails verification leaves MongoDB untouched.
+   */
+  async archiveWorkflowInstances(input: IWorkflowArchiveInput): Promise<IWorkflowArchiveResult> {
+    const startedAt = Date.now();
+    // YAML `service_invoke` interpolates inputs to strings; parse leniently so a
+    // scheduled dry run cannot be reported as a real one (or vice versa).
+    const dryRun = coerceBoolean(input?.dryRun, false);
+
+    const failure = (message: string): IWorkflowArchiveResult => ({
+      success: false,
+      message,
+      archived: 0,
+      deleted: 0,
+      logsMoved: 0,
+      logsMissing: 0,
+      skippedSalvage: 0,
+      alreadyArchived: 0,
+      eligible: 0,
+      batches: 0,
+      hasMore: false,
+      stopReason: 'noEligible',
+      rearchived: 0,
+      cutoff: new Date().toISOString(),
+      archiveRoot: '',
+      bytesWritten: 0,
+      durationMs: Date.now() - startedAt,
+      dryRun,
+      buckets: [],
+    });
+
+    try {
+      const workflowRunner = await this.getWorkflowRunner();
+      const lifecycleManager = workflowRunner?.getLifecycleManager();
+
+      if (!lifecycleManager) {
+        throw new WorkflowArchiveFailureError(
+          failure(
+            'No lifecycle manager available - the workflow persistence provider is not configured.',
+          ),
+        );
+      }
+
+      const result = await lifecycleManager.archiveExpiredInstances(input);
+
+      // RC3: the scheduled workflow must not go green on a failed archive.
+      // `ServiceInvokeStep` only reports failure when the method THROWS, and the
+      // workflow's `checkSuccess` condition merely logs — so returning a
+      // `success:false` result made a verification failure, a missing
+      // REACTORY_DATA or a locked root look like a completed run forever. Nothing
+      // else in this codebase consumes this method as a value (there is no
+      // GraphQL mutation for it), so throwing is safe here and correct there.
+      if (!result.success) {
+        throw new WorkflowArchiveFailureError(result);
+      }
+
+      return result;
+    } catch (error) {
+      if (error instanceof WorkflowArchiveFailureError) throw error;
+      this.context.log('Error archiving workflow instances', { error, input }, 'error');
+      throw new WorkflowArchiveFailureError(
+        failure(`Workflow archive failed: ${error?.message || String(error)}`),
+      );
     }
   }
 

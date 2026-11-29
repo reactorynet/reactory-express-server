@@ -4,6 +4,8 @@ import bodyParser from 'body-parser';
 import os from 'os';
 import path from 'path';
 
+import { serveArchivedWorkflowLog } from './serveArchivedWorkflowLog';
+
 const router: express.IRouter = express.Router({
   caseSensitive: true,
   mergeParams: false,
@@ -28,6 +30,10 @@ router.use('/profiles/:userId/home', (req, res, next) => {
 router.use('/',
   passport.authenticate(['jwt', 'anonymous'], { session: false }),
   bodyParser.urlencoded({ extended: true }),
+  // Archived workflow logs are stored gzipped; decode them so the log viewer's
+  // `fetch(url).then(r => r.text())` receives text rather than mojibake. Scoped
+  // to /workflows/archive/**/*.log.gz, and it calls next() for everything else.
+  serveArchivedWorkflowLog,
   express.static(process.env.APP_DATA_ROOT));
 
 export default router;

@@ -1,0 +1,325 @@
+/**
+ * B8 — where a run's log resolves to, and what the CDN does with it.
+ *
+ * These live here rather than in the resolver's own suite because
+ * `WorkflowResolver` pulls in modules a worktree may not have
+ * (`reactory-telemetry`, generated client configs). The decision and the gzip
+ * decoding are the parts that can silently rot, so they are tested directly —
+ * the resolver is now a thin wrapper around them.
+ */
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as zlib from 'zlib';
+
+import {
+  bucketNameForCutoff,
+  resolveArchivedLogSegmentPath,
+  resolveArchiveRoot,
+  resolveBucketDir,
+  resolveCatalogRoot,
+  resolveLiveLogPath,
+} from '../archivePaths';
+import { clearArchiveLookupCaches } from '../archiveIo';
+import { resolveInstanceLogTarget } from '../logResolution';
+import {
+  isArchivedWorkflowLogPath,
+  resolveArchivedLogFile,
+  serveArchivedWorkflowLog,
+} from '../../../../../express/routes/serveArchivedWorkflowLog';
+
+jest.mock('../../../../../logging', () => ({
+  debug: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+}));
+
+const DEFINITION_ID = 'core.DemoWorkflow@1.0.0';
+const CUTOFF = new Date('2026-10-02T00:00:00.000Z');
+const BUCKET = bucketNameForCutoff(CUTOFF);
+
+const removeTree = (target: string): void => {
+  if (!fs.existsSync(target)) return;
+  for (const name of fs.readdirSync(target)) {
+    const child = path.join(target, name);
+    if (fs.statSync(child).isDirectory()) removeTree(child);
+    else fs.unlinkSync(child);
+  }
+  fs.rmdirSync(target);
+};
+
+describe('resolveInstanceLogTarget (B8)', () => {
+  let dataRoot: string;
+  let archiveRoot: string;
+
+  const writeLiveLog = (id: string) => {
+    const file = resolveLiveLogPath(resolveCatalogRoot(dataRoot), DEFINITION_ID, id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `live log ${id}\n`, 'utf8');
+    return file;
+  };
+
+  const writeArchivedLog = (id: string, bucket = BUCKET) => {
+    const bucketDir = resolveBucketDir(archiveRoot, DEFINITION_ID, bucket);
+    const file = resolveArchivedLogSegmentPath(bucketDir, id, 0);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, zlib.gzipSync(Buffer.from(`archived log ${id}\n`)));
+    // A bucket manifest is what the lookup consults before touching logs/.
+    fs.writeFileSync(
+      path.join(bucketDir, 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        bucket,
+        definitionId: DEFINITION_ID,
+        instances: { [id]: { p: 1, l: 1, s: 1 } },
+      }),
+      'utf8',
+    );
+    return file;
+  };
+
+  beforeEach(() => {
+    clearArchiveLookupCaches();
+    dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-logtarget-'));
+    archiveRoot = resolveArchiveRoot(dataRoot);
+  });
+
+  afterEach(() => {
+    clearArchiveLookupCaches();
+    removeTree(dataRoot);
+  });
+
+  it('prefers the live log while it still exists', async () => {
+    const live = writeLiveLog('run-1');
+
+    const target = await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: 'run-1',
+      definitionId: DEFINITION_ID,
+    });
+
+    expect(target.status).toBe('live');
+    expect(target.path).toBe(live);
+  });
+
+  it('falls back to the ARCHIVE when the run is still in Mongo but its live log is gone', async () => {
+    const archived = writeArchivedLog('run-2');
+
+    const target = await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: 'run-2',
+      definitionId: DEFINITION_ID,
+    });
+
+    expect(target.status).toBe('archived');
+    expect(target.path).toBe(archived);
+  });
+
+  it('finds the archive even when the instance row is gone (no definition id)', async () => {
+    const archived = writeArchivedLog('run-3');
+
+    const target = await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: 'run-3',
+      definitionId: null,
+    });
+
+    expect(target.status).toBe('archived');
+    expect(target.path).toBe(archived);
+  });
+
+  it('reports "missing" only when there is no log anywhere', async () => {
+    const target = await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: 'never-ran',
+      definitionId: DEFINITION_ID,
+    });
+
+    expect(target.status).toBe('missing');
+    expect(target.path).toBeNull();
+  });
+
+  it('does not create a logs/ directory as a side effect of looking', async () => {
+    await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: 'never-ran',
+      definitionId: DEFINITION_ID,
+    });
+
+    const logDir = path.dirname(
+      resolveLiveLogPath(resolveCatalogRoot(dataRoot), DEFINITION_ID, 'never-ran'),
+    );
+    expect(fs.existsSync(logDir)).toBe(false);
+  });
+});
+
+// ── N3: the MOUNT ORDER must put the decoder ahead of express.static ────────
+//
+// serveArchivedWorkflowLog is tested above, but the wiring is what decides
+// whether it runs at all: if express.static is ever moved in front of it, a
+// `.log.gz` is served as application/gzip with Content-Encoding stripped and the
+// log viewer gets mojibake again. The router cannot be booted in this worktree
+// (it pulls in passport strategies), so this asserts the ORDER in the source —
+// a deliberate, narrow guard against exactly that reorder.
+describe('CDNRouter wiring (N3)', () => {
+  const routerSource = fs.readFileSync(
+    path.join(__dirname, '..', '..', '..', '..', '..', 'express', 'routes', 'CDNRouter.ts'),
+    'utf8',
+  );
+
+  it('runs the archived-log decoder before the APP_DATA_ROOT static handler', () => {
+    const decoderAt = routerSource.indexOf('serveArchivedWorkflowLog,');
+    // The CDN chain's static handler is the one that serves workflows/archive/;
+    // the earlier express.static(rootFolder) is the desktop /profiles override and
+    // a different mount, so it is not the comparison that matters.
+    const staticAt = routerSource.indexOf('express.static(process.env.APP_DATA_ROOT)');
+
+    expect(decoderAt).toBeGreaterThan(-1);
+    expect(staticAt).toBeGreaterThan(-1);
+    // The middleware must be mounted BEFORE static, or static wins and serves
+    // application/gzip with Content-Encoding stripped.
+    expect(decoderAt).toBeLessThan(staticAt);
+  });
+
+  it('mounts it on the authenticated CDN chain, after passport', () => {
+    const passportAt = routerSource.indexOf("passport.authenticate(['jwt', 'anonymous']");
+    const decoderAt = routerSource.indexOf('serveArchivedWorkflowLog,');
+
+    expect(passportAt).toBeGreaterThan(-1);
+    // Archived logs are only ever fetched with a credential; do not serve them
+    // from an unauthenticated branch.
+    expect(decoderAt).toBeGreaterThan(passportAt);
+  });
+});
+
+describe('serveArchivedWorkflowLog (F3)', () => {
+  let dataRoot: string;
+
+  /** Minimal express-ish double: records what the handler sent. */
+  const makeResponse = () => {
+    const state: { status: number; body: any; headers: Record<string, string> } = {
+      status: 200,
+      body: null,
+      headers: {},
+    };
+    const res: any = {
+      status(code: number) {
+        state.status = code;
+        return res;
+      },
+      setHeader(name: string, value: string) {
+        state.headers[name.toLowerCase()] = value;
+      },
+      removeHeader(name: string) {
+        delete state.headers[name.toLowerCase()];
+      },
+      send(body: any) {
+        state.body = body;
+        return res;
+      },
+    };
+    return { res, state };
+  };
+
+  const run = (requestPath: string): Promise<{ state: any; nextCalled: boolean }> =>
+    new Promise((resolve) => {
+      const { res, state } = makeResponse();
+      let nextCalled = false;
+      serveArchivedWorkflowLog({ path: requestPath }, res, () => {
+        nextCalled = true;
+      });
+      // The handler finishes on the gunzip callback; poll one tick.
+      setTimeout(() => resolve({ state, nextCalled }), 50);
+    });
+
+  beforeEach(() => {
+    dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-cdn-'));
+    process.env.APP_DATA_ROOT = dataRoot;
+  });
+
+  afterEach(() => {
+    delete process.env.APP_DATA_ROOT;
+    removeTree(dataRoot);
+  });
+
+  it('only claims archived workflow logs', () => {
+    expect(isArchivedWorkflowLogPath('/workflows/archive/core/A/1.0.0/2026-10/a.log.gz')).toBe(true);
+    expect(isArchivedWorkflowLogPath('/workflows/catalog/core/A/1.0.0/logs/a.log')).toBe(false);
+    expect(isArchivedWorkflowLogPath('/workflows/archive/core/A/1.0.0/2026-10/manifest.json')).toBe(false);
+  });
+
+  it('contains a traversal attempt inside the data root', () => {
+    // posix.normalize collapses `..` before resolution, so the worst a crafted
+    // path can do is address a file that is still UNDER the data root.
+    const resolved = resolveArchivedLogFile(dataRoot, '/workflows/archive/../../etc/passwd');
+    expect(resolved).not.toBeNull();
+    expect(resolved as string).toBe(path.join(dataRoot, 'etc', 'passwd'));
+
+    // With no data root configured there is nothing to serve from at all.
+    expect(resolveArchivedLogFile('', '/workflows/archive/a.log.gz')).toBeNull();
+  });
+
+  it('serves an archived log as DECODED text, not gzip bytes', async () => {
+    const relative = '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/run-1.log.gz';
+    const file = path.join(dataRoot, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, zlib.gzipSync(Buffer.from('line one\nline two\n')));
+
+    const { state, nextCalled } = await run(relative);
+
+    expect(nextCalled).toBe(false);
+    expect(state.status).toBe(200);
+    expect(state.headers['content-type']).toContain('text/plain');
+    // The whole point: `fetch(url).then(r => r.text())` gets the log, not mojibake.
+    expect(Buffer.isBuffer(state.body)).toBe(true);
+    expect(state.body.toString('utf8')).toBe('line one\nline two\n');
+    expect(state.headers['content-encoding']).toBeUndefined();
+  });
+
+  it('404s a pruned archived log instead of sending garbage', async () => {
+    const { state } = await run('/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/gone.log.gz');
+    expect(state.status).toBe(404);
+  });
+
+  it('500s an unreadable (corrupt) gzip instead of sending garbage', async () => {
+    const relative = '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/corrupt.log.gz';
+    const file = path.join(dataRoot, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'not gzip');
+
+    const { state } = await run(relative);
+
+    expect(state.status).toBe(500);
+  });
+
+  it('400s when there is no data root to resolve against', async () => {
+    const savedApp = process.env.APP_DATA_ROOT;
+    const savedReactory = process.env.REACTORY_DATA;
+    delete process.env.APP_DATA_ROOT;
+    delete process.env.REACTORY_DATA;
+
+    try {
+      const { state } = await run('/workflows/archive/core/A/1.0.0/2026-10/logs/x.log.gz');
+      expect(state.status).toBe(400);
+    } finally {
+      if (savedApp !== undefined) process.env.APP_DATA_ROOT = savedApp;
+      if (savedReactory !== undefined) process.env.REACTORY_DATA = savedReactory;
+    }
+  });
+
+  it('500s when the archived log exists but cannot be read', async () => {
+    // A DIRECTORY at the .log.gz path: existsSync is true, readFile fails.
+    const relative = '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/dirlike.log.gz';
+    fs.mkdirSync(path.join(dataRoot, relative), { recursive: true });
+
+    const { state } = await run(relative);
+    expect(state.status).toBe(500);
+  });
+
+  it('passes every other CDN path straight through', async () => {
+    const { nextCalled } = await run('/themes/dark.css');
+    expect(nextCalled).toBe(true);
+  });
+});

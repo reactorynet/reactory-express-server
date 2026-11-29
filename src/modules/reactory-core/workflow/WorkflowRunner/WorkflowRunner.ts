@@ -21,6 +21,11 @@ import amq from '../../../../amq';
 import reactoryModules from '../../..';
 import logger from '../../../../logging';
 import { IScheduleConfig, WorkflowScheduler } from '../Scheduler/Scheduler';
+import {
+  ARCHIVE_WINDOW_ENV_KEY,
+  ARCHIVE_WORKFLOW_ID,
+} from '../ArchiveManager/WorkflowArchiveService';
+import { assessRetentionOverlap } from '../ArchiveManager/retentionOverlap';
 import { ErrorHandler, IErrorContext, ErrorCategory, ErrorSeverity, IWorkflowErrorStats } from '../ErrorHandler/ErrorHandler';
 import {
   WorkflowLifecycleManager,
@@ -814,24 +819,53 @@ export class WorkflowRunner {
   }
 
   /**
-   * Periodic retention sweep of terminal workflow instances.
+   * Periodic retention of terminal workflow instances.
    *
-   * DISABLED BY DEFAULT. Enable with WORKFLOW_RETENTION_DAYS=<n>; the sweep then
-   * removes COMPLETE/TERMINATED instances older than n days, in bounded batches.
-   * Once per sweep window (`WORKFLOW_RETENTION_SWEEP_INTERVAL_MS`, default 6h) it
-   * repeats until `hasMore` is false, so a large backlog drains without holding
-   * the database for one long transaction.
+   * DISABLED BY DEFAULT. Enable with WORKFLOW_RETENTION_DAYS=<n>; the job then
+   * ARCHIVES COMPLETE/TERMINATED instances older than n days to
+   * `<REACTORY_DATA>/workflows/archive/...` and deletes only what was verified on
+   * disk, in bounded batches. Once per sweep window
+   * (`WORKFLOW_RETENTION_SWEEP_INTERVAL_MS`, default 6h) it repeats until
+   * `hasMore` is false, so a large backlog drains without holding the database
+   * for one long transaction.
    *
-   * This is what stops read latency from growing with every run the platform has
-   * ever executed - the instance collection is otherwise append-only.
+   * WHY ARCHIVE-FIRST (B5)
+   * ---------------------
+   * `sweepExpiredInstances` deletes terminal instances WITHOUT exporting them.
+   * A YAML archive workflow and that timer would then compete for the same rows,
+   * and whichever ran first would remove runs the archive never saw — silently. A
+   * scan found no way to make "delete-only" safe under that overlap, so the
+   * automatic path was changed rather than documented: the timer now calls
+   * `archiveExpiredInstances`, which is "archive, verify, then delete".
+   * `sweepExpiredInstances` remains available as an explicit operator action
+   * (GraphQL mutation); it is no longer reachable from a timer or from config.
+   *
+   * If `core.ArchiveWorkflowRuns@1.0.0` is ALSO scheduled, the timer refuses to
+   * start: two archive-then-delete jobs on one collection is safe but wasteful,
+   * and the ticket requires they never run on the same data. The startup warning
+   * names the overlap and says which one won.
    */
   private startRetentionSweeper(): void {
-    const days = Number(process.env.WORKFLOW_RETENTION_DAYS);
+    // ── B5 conflict guard ────────────────────────────────────────────────
+    // The YAML workflow and the env-gated timer must never both run on the same
+    // data. `assessRetentionOverlap` is the (unit-tested) decision; this method
+    // only logs it and obeys it.
+    const overlap = assessRetentionOverlap({
+      retentionDays: process.env.WORKFLOW_RETENTION_DAYS,
+      archiveScheduleCount: this.getArchiveWorkflowSchedules().length,
+    });
 
-    if (!Number.isFinite(days) || days <= 0) {
+    if (overlap.conflict) {
+      logger.warn(overlap.message as string);
+      return;
+    }
+
+    if (!overlap.timerShouldRun) {
       logger.debug('Workflow retention sweeper disabled (set WORKFLOW_RETENTION_DAYS to enable)');
       return;
     }
+
+    const days = Number(process.env.WORKFLOW_RETENTION_DAYS);
 
     const configuredInterval = Number(process.env.WORKFLOW_RETENTION_SWEEP_INTERVAL_MS);
     const intervalMs = Number.isFinite(configuredInterval) && configuredInterval >= 60_000
@@ -849,18 +883,44 @@ export class WorkflowRunner {
         // Drain in bounded passes so one window does not scan forever.
         for (let pass = 0; pass < 10; pass += 1) {
           // Smaller batch than the API default: each batch loads whole documents
-          // (~65KB each) just to collect ids, so 500 would mean ~33MB resident per
-          // batch. 100 keeps the sweep's footprint well below a registry read while
-          // still draining a backlog in bounded passes.
-          const result = await this.lifecycleManager.sweepExpiredInstances({
-            olderThanDays: days,
+          // (~65KB each), so 500 would mean ~33MB resident per batch. 100 keeps
+          // the job's footprint well below a registry read while still draining
+          // a backlog in bounded passes. `delayBetweenBatchesMs` leaves the
+          // database a gap between 100-document reads.
+          // RC1: the archive WINDOW has one public source of truth,
+          // REACTORY_WORKFLOW_ARCHIVE_DAYS, because the purge workflow compares
+          // against it. WORKFLOW_RETENTION_DAYS remains the timer's enable switch,
+          // and its value is honoured as the window ONLY when the canonical key is
+          // unset — otherwise this timer could archive on a wider window than the
+          // purge believes, and the purge would then be allowed to delete buckets
+          // this timer is still writing.
+          const canonicalWindow = process.env[ARCHIVE_WINDOW_ENV_KEY];
+          const windowDays = canonicalWindow && canonicalWindow.trim() !== '' ? undefined : days;
+          if (windowDays === undefined && Number(canonicalWindow) !== days) {
+            logger.warn(
+              `Workflow retention: WORKFLOW_RETENTION_DAYS=${days} is being used only as the enable ` +
+                `switch; the archive window is ${canonicalWindow} day(s) from ${ARCHIVE_WINDOW_ENV_KEY} ` +
+                '(the value the purge workflow also reads).',
+            );
+          }
+
+          const result = await this.lifecycleManager.archiveExpiredInstances({
+            olderThanDays: windowDays,
             batchSize: 100,
             maxBatches: 20,
+            delayBetweenBatchesMs: 500,
           });
 
-          if (result.deleted > 0) {
+          if (!result.success) {
+            logger.error(`Workflow retention archive failed: ${result.message}`);
+            break;
+          }
+
+          if (result.deleted > 0 || result.archived > 0) {
             logger.info(
-              `Workflow retention: removed ${result.deleted} terminal instances older than ${result.cutoff.toISOString()}`
+              `Workflow retention: archived ${result.archived} terminal instance(s) older than ` +
+                `${result.cutoff}, removed ${result.deleted} from the live collection ` +
+                `(${result.logsMoved} log file(s), ${result.logsMissing} without logs)`
             );
           }
 
@@ -878,7 +938,9 @@ export class WorkflowRunner {
     if (typeof this.retentionTimer.unref === 'function') this.retentionTimer.unref();
 
     logger.info(
-      `Workflow retention enabled: ${days} day(s), sweeping every ${Math.round(intervalMs / 60000)} minute(s)`
+      `Workflow retention enabled: ${days} day(s) — archiving to ` +
+        `${process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '<REACTORY_DATA>'}/workflows/archive ` +
+        `and deleting only verified instances, every ${Math.round(intervalMs / 60000)} minute(s)`
     );
 
     // First pass shortly after boot, not immediately, so startup is not perturbed.
@@ -886,6 +948,22 @@ export class WorkflowRunner {
     // would otherwise fire a sweep against a stopped lifecycle manager.
     this.retentionKickoff = setTimeout(() => { void runSweep(); }, 60_000);
     if (typeof this.retentionKickoff.unref === 'function') this.retentionKickoff.unref();
+  }
+
+  /**
+   * Schedules registered for the archive YAML workflow, or [] when it is not
+   * scheduled (or the scheduler is unavailable). Never throws: a boot must not
+   * fail because a conflict check could not be evaluated.
+   */
+  private getArchiveWorkflowSchedules(): any[] {
+    try {
+      const scheduler = this.scheduler;
+      if (!scheduler || typeof scheduler.getSchedulesForWorkflow !== 'function') return [];
+      return scheduler.getSchedulesForWorkflow(ARCHIVE_WORKFLOW_ID) || [];
+    } catch (error) {
+      logger.debug('Workflow retention guard: could not inspect archive workflow schedules', error);
+      return [];
+    }
   }
 
   /**
