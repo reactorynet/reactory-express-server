@@ -25,6 +25,13 @@ import {
   type IWorkflowSalvageRecord,
 } from '../termination/TerminationReason';
 import { UnresolvedSalvageError } from '../termination/TerminationRecorder';
+import {
+  WorkflowArchiveService,
+  coerceBoolean,
+  resolveArchiveWindowDays,
+  type IWorkflowArchiveInput,
+  type IWorkflowArchiveResult,
+} from '../ArchiveManager/WorkflowArchiveService';
 
 export enum WorkflowStatus {
   PENDING = 'pending',
@@ -1460,6 +1467,120 @@ export class WorkflowLifecycleManager extends EventEmitter {
 
     return { matched, deleted, skippedSalvage, batches, hasMore, cutoff };
   }
+
+  // ============================================
+  // Retention — archiving of terminal instances
+  // ============================================
+
+  /**
+   * Archive terminal workflow instances older than a cutoff, then delete exactly
+   * what was verified on disk.
+   *
+   * This SUPERSEDES `sweepExpiredInstances` on the automatic path
+   * (`WORKFLOW_RETENTION_DAYS` timer) and backs the
+   * `core.ArchiveWorkflowRuns@1.0.0` YAML workflow. The sweeper deletes without
+   * exporting, so if both ever ran on the same data a run could vanish without
+   * ever having been archived — silently. "Archive then delete" is strictly
+   * safer than "delete", so the retention timer now calls this instead.
+   *
+   * SAFETY
+   *  - Only COMPLETE / TERMINATED are eligible; live work is refused.
+   *  - Work is bounded per call (`batchSize` x `maxBatches`); `hasMore` says
+   *    whether to run again.
+   *  - `dryRun` reports the EXACT eligible count from the provider and writes /
+   *    deletes nothing.
+   *  - Rows that still owe salvage work are skipped: their document is the only
+   *    pointer to an unpublished worktree.
+   *  - The verification gate lives in WorkflowArchiveService: no delete happens
+   *    before the written gzip has been read back and matched to the batch.
+   *
+   * @param input   Archive window and batch bounds.
+   * @param options Filesystem roots. Default to REACTORY_DATA / APP_DATA_ROOT.
+   */
+  public async archiveExpiredInstances(
+    input: IWorkflowArchiveInput,
+    options: { dataRoot?: string; archiveRoot?: string; catalogRoot?: string } = {},
+  ): Promise<IWorkflowArchiveResult> {
+    const startedAt = Date.now();
+    // RC1: ONE resolver. This used to default to a hard-coded 30 here while the
+    // service defaulted separately and the YAML overrode both — three sources of
+    // truth for the number the purge workflow compares against. Delegating means
+    // there is exactly one place that can be wrong, and it is the tested one.
+    const olderThanDays = resolveArchiveWindowDays(input?.olderThanDays);
+    // Mirror the service's coercion: a YAML `service_invoke` interpolates
+    // `${input.dryRun}` to a STRING, and the failure payloads below report
+    // `dryRun` back to the caller — a strict === true would mislabel a failed
+    // dry run as a real one.
+    const dryRun = coerceBoolean(input?.dryRun, false);
+    const dataRoot =
+      options.dataRoot || process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '';
+
+    const empty = (
+      message: string,
+      success: boolean,
+    ): IWorkflowArchiveResult => ({
+      success,
+      message,
+      archived: 0,
+      deleted: 0,
+      logsMoved: 0,
+      logsMissing: 0,
+      skippedSalvage: 0,
+      alreadyArchived: 0,
+      eligible: 0,
+      batches: 0,
+      hasMore: false,
+      stopReason: 'noEligible',
+      rearchived: 0,
+      cutoff: new Date(startedAt - olderThanDays * 86400000).toISOString(),
+      archiveRoot: options.archiveRoot || '',
+      bytesWritten: 0,
+      durationMs: Date.now() - startedAt,
+      dryRun,
+      buckets: [],
+    });
+
+    if (!this.persistence) {
+      return empty(
+        'No persistence provider configured — the workflow archive needs a live instance collection.',
+        false,
+      );
+    }
+
+    if (!dataRoot) {
+      return empty(
+        'REACTORY_DATA (or APP_DATA_ROOT) is not configured — there is nowhere to write the archive.',
+        false,
+      );
+    }
+
+    try {
+      const service = new WorkflowArchiveService({
+        persistence: this.persistence,
+        dataRoot,
+        archiveRoot: options.archiveRoot,
+        catalogRoot: options.catalogRoot,
+        // The salvage guard is why this lives on the lifecycle manager: it owns
+        // the only implementation of the check, and the record it reads is
+        // embedded in the row we already hold.
+        salvageGuard: (instance) => this.getUnresolvedSalvageFor(instance),
+      });
+
+      const result = await service.archiveWorkflowInstances(input);
+
+      if (result.deleted > 0) {
+        // Counters are served from a cached snapshot; a real delete invalidates it.
+        this.invalidateInstanceStatsCache();
+      }
+
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('Workflow archive failed', error);
+      return empty(`Workflow archive failed: ${message}`, false);
+    }
+  }
+
 
   // ============================================
   // In-Memory Workflow Management (Existing)

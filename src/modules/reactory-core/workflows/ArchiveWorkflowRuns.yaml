@@ -1,0 +1,148 @@
+# core.ArchiveWorkflowRuns@1.0.0
+#
+# Retention, safely: move terminal workflow runs older than N days OUT of the
+# live `workflows` collection and onto disk as compressed NDJSON, then delete
+# only what was verified on disk.
+#
+# Archive layout written by this workflow:
+#
+#   <REACTORY_DATA>/workflows/archive/<nameSpace>/<name>/<version>/<YYYY-MM>/
+#       instances.ndjson.gz          one JSON document per line, gzipped
+#       instances.002.ndjson.gz      appended part (never rewrites part 1)
+#       logs/<instanceId>.log.gz     the run's log, gzipped
+#       manifest.json                counts, checksums, cutoff, provider version
+#
+# The bucket name comes from the CUTOFF date, not "now", so re-running the same
+# window reuses the same bucket: an interrupted run resumes instead of
+# duplicating parts, and an id already in the manifest is never re-archived.
+#
+# ORDER OF OPERATIONS (enforced inside WorkflowArchiveService, not here):
+#   stream a batch -> write NDJSON -> re-read and VERIFY it -> copy+gzip logs ->
+#   persist the manifest -> ONLY THEN delete the batch from MongoDB.
+# No step in this workflow deletes anything directly; it cannot reorder that
+# contract.
+#
+# VERIFICATION IS NOT AN INPUT. Every written part is read back and matched to the
+# batch before a single row is deleted; there is deliberately no `verify` flag to
+# turn that off from a schedule. Re-running is cheap (already-archived rows are
+# only deleted), so a failed verification costs a retry, never data.
+#
+# FAILURE IS LOUD (RC3). `archiveWorkflowInstances` THROWS when the run did not
+# succeed (a corrupt part, a missing REACTORY_DATA, another run holding the lock,
+# an unreadable bucket). A throwing service_invoke fails the step, which fails this
+# workflow — so a stopped archive shows up as a red run rather than a green one.
+# The conditions below add the human-readable reason on top.
+#
+# ONE WRITER AT A TIME (BL1). The service takes <archiveRoot>/.archive.lock for the
+# whole run and <bucket>/.archive.lock while it appends to a bucket. A second run
+# refuses with success:false (and therefore fails this workflow) instead of
+# interleaving. The bucket marker is also the signal the purge workflow checks.
+#
+# SCHEDULING / OVERLAP (B5)
+# Do NOT also set WORKFLOW_RETENTION_DAYS. That env var starts a timer that runs
+# the same archive-then-delete job. If both are enabled, WorkflowRunner logs a
+# startup warning naming the overlap and stands the env timer down, so only this
+# workflow runs — but the clean configuration is one or the other, and this
+# workflow is the intended one.
+#
+# THE ARCHIVE WINDOW (RC1) — one source of truth
+# `olderThanDays` is NOT passed here on purpose. The service resolves it from
+# REACTORY_WORKFLOW_ARCHIVE_DAYS (default 30), which is the SAME key the purge
+# workflow reads to decide whether a purge is legal (purgeWindow > archiveWindow).
+# Hard-coding the window in this file would let it drift from what the purge
+# believes, and a purge that thinks the window is 30 while this workflow uses 200
+# will delete the bucket being appended to. To change the window, set the env var.
+#
+# OPERATIONAL NOTES
+# - 30 days is a STARTING POINT, not a measured optimum: the collection is
+#   dominated by recent runs (~2,000/day), so a 30-day window may remove only
+#   ~13% of it. Measure the age distribution before relying on this to speed up
+#   statistics queries.
+# - Streaming tens of thousands of 65 KB documents is a heavy read. Schedule it
+#   off-peak. `delayBetweenBatchesMs` leaves the database a gap between batches.
+# - Purge old buckets: this workflow only grows the archive. Removing them is the
+#   companion purge ticket; without it the host fills up.
+
+nameSpace: core
+name: ArchiveWorkflowRuns
+version: 1.0.0
+description: >-
+  Archive terminal workflow runs older than a cutoff to compressed NDJSON on
+  disk, verify every written part, then delete only what was archived.
+tags: [retention, archive, maintenance, workflows]
+metadata:
+  timeout: 3600000
+
+inputs:
+  batchSize:
+    type: number
+    required: false
+    default: 100
+    description: "Instances per batch (capped at 500). Larger batches mean more resident memory."
+  maxBatches:
+    type: number
+    required: false
+    default: 20
+    description: "Batches per run (capped at 200). The run reports hasMore when work remains."
+  dryRun:
+    type: boolean
+    required: false
+    default: false
+    description: "Report the exact eligible count without writing or deleting anything."
+  delayBetweenBatchesMs:
+    type: number
+    required: false
+    default: 2000
+    description: "Pause between batches, to keep this off a live database's critical path."
+
+steps:
+  # ── 1. Archive (dry run reports the exact eligible count and stops there) ───
+  - id: archive
+    type: service_invoke
+    config:
+      service: "core.ReactoryWorkflowService@1.0.0"
+      method: "archiveWorkflowInstances"
+      params:
+        batchSize: "${input.batchSize}"
+        maxBatches: "${input.maxBatches}"
+        dryRun: "${input.dryRun}"
+        delayBetweenBatchesMs: "${input.delayBetweenBatchesMs}"
+
+  # ── 2. Report the outcome, including the "nothing matched" case ────────────
+  # The service always returns a truthful message; log it rather than rebuilding
+  # one here, so a dry run can never be reported as a real run (and vice versa).
+  - id: reportOutcome
+    type: log
+    dependsOn: archive
+    config:
+      level: info
+      message: "ArchiveWorkflowRuns: ${steps.archive.outputs.result.message}"
+
+  # ── 3. Fail loudly when the service reported a failure ────────────────────
+  - id: checkSuccess
+    type: condition
+    dependsOn: reportOutcome
+    config:
+      condition: "steps.archive.outputs.result.success !== true"
+      thenSteps:
+        - id: reportFailure
+          type: log
+          config:
+            level: error
+            message: "ArchiveWorkflowRuns FAILED: ${steps.archive.outputs.result.message}"
+
+  # ── 4. Say whether a bounded run left work behind ─────────────────────────
+  - id: checkBacklog
+    type: condition
+    dependsOn: checkSuccess
+    config:
+      condition: "steps.archive.outputs.result.hasMore === true"
+      thenSteps:
+        - id: reportBacklog
+          type: log
+          config:
+            level: warn
+            message: >-
+              ArchiveWorkflowRuns: the eligible set is larger than one bounded run.
+              Run this workflow again to continue; the archive is idempotent, so
+              already-archived runs will not be duplicated.

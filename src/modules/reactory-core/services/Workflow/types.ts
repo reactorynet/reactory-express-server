@@ -12,7 +12,6 @@ import {
 import { ISecurityStats } from "@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager";
 import { IWorkflowConfig } from "@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager";
 import { IScheduleConfig, IScheduledWorkflow, ISchedulerStats } from "@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler";
-
 // Re-export types from LifecycleManager for convenience
 export {
   IWorkflowHistoryFilter,
@@ -244,6 +243,21 @@ export interface IWorkflowRetentionResult {
   dryRun: boolean;
   durationMs: number;
 }
+
+/**
+ * An archive request.
+ *
+ * Same bounded-batch / dry-run contract as the retention sweep, so an operator
+ * has one mental model: `olderThanDays` + `batchSize` + `maxBatches` + `dryRun`.
+ * The difference is what happens to a matched row: it is written to disk and
+ * verified BEFORE it is deleted.
+ */
+export type IWorkflowArchiveInput =
+  import('@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService').IWorkflowArchiveInput;
+
+/** Outcome of an archive run (see WorkflowArchiveService). */
+export type IWorkflowArchiveResult =
+  import('@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService').IWorkflowArchiveResult;
 
 export interface RegisteredWorkflow {
   id: string;
@@ -649,6 +663,12 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
 
   /** Time-scoped retention sweep of terminal instances (COMPLETE / TERMINATED only). */
   sweepWorkflowInstances(input: IWorkflowRetentionInput): Promise<IWorkflowRetentionResult>;
+
+  /**
+   * Archive terminal instances older than a cutoff to disk, then delete exactly
+   * what was verified. Supersedes the delete-only sweep on the automatic path.
+   */
+  archiveWorkflowInstances(input: IWorkflowArchiveInput): Promise<IWorkflowArchiveResult>;
   
   // Workflow Schedules
   getWorkflowSchedules(pagination?: IPaginationInput): Promise<IPaginatedSchedules>;

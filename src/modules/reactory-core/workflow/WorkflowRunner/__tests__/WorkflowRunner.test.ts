@@ -2,6 +2,7 @@ import { WorkflowRunner, IWorkflow, IWorkflowState } from '../WorkflowRunner';
 import { clearOutbox, readOutboxRecords } from '../../termination/TerminationOutbox';
 import { WorkflowHost } from '@reactorynet/workflow-es';
 import { MongoDBPersistence } from '@reactorynet/workflow-es-mongodb';
+import logger from '../../../../../logging';
 
 // Mock dependencies
 jest.mock('../../../../../amq', () => ({
@@ -785,6 +786,70 @@ describe('WorkflowRunner', () => {
       // takes ownership from the first rather than adding to it.
       await workflowRunner.initialize();
       expect(process.listenerCount('unhandledRejection')).toBeLessThanOrEqual(before);
+    });
+  });
+
+  // ── B5: the env-gated retention timer must never compete with the scheduled
+  // archive workflow for the same rows. The decision is unit-tested in
+  // ArchiveManager/__tests__/retentionOverlap.test.ts; these tests prove the
+  // runner LOGS it and OBEYS it.
+  describe('retention overlap guard (B5)', () => {
+    const originalDays = process.env.WORKFLOW_RETENTION_DAYS;
+
+    afterEach(() => {
+      if (originalDays === undefined) delete process.env.WORKFLOW_RETENTION_DAYS;
+      else process.env.WORKFLOW_RETENTION_DAYS = originalDays;
+
+      // Clear anything the happy path started: these timers live for hours and
+      // an unref'd interval would otherwise linger across tests.
+      const timer = (workflowRunner as any).retentionTimer;
+      if (timer) clearInterval(timer);
+      const kickoff = (workflowRunner as any).retentionKickoff;
+      if (kickoff) clearTimeout(kickoff);
+      (workflowRunner as any).retentionTimer = undefined;
+      (workflowRunner as any).retentionKickoff = undefined;
+    });
+
+    it('warns about the overlap and does NOT start the timer when both are enabled', () => {
+      process.env.WORKFLOW_RETENTION_DAYS = '30';
+      (workflowRunner as any).scheduler = {
+        getSchedulesForWorkflow: jest.fn(() => [{ config: { workflow: { id: 'core.ArchiveWorkflowRuns@1.0.0' } } }]),
+      };
+
+      (workflowRunner as any).startRetentionSweeper();
+
+      const warn = (logger as any).warn;
+      expect(warn).toHaveBeenCalled();
+      const logged = warn.mock.calls.map((call: any[]) => String(call[0])).join(' | ');
+      expect(logged).toContain('CONFLICT');
+      expect(logged).toContain('core.ArchiveWorkflowRuns@1.0.0');
+      expect(logged).toContain('WORKFLOW_RETENTION_DAYS');
+      // Standing down means no interval: the scheduled workflow is the only path.
+      expect((workflowRunner as any).retentionTimer).toBeFalsy();
+    });
+
+    it('starts the archive-backed timer when only the env var is set', () => {
+      process.env.WORKFLOW_RETENTION_DAYS = '30';
+      (workflowRunner as any).scheduler = { getSchedulesForWorkflow: jest.fn(() => []) };
+
+      (workflowRunner as any).startRetentionSweeper();
+
+      expect((workflowRunner as any).retentionTimer).toBeTruthy();
+      const logged = (logger as any).warn.mock.calls.map((call: any[]) => String(call[0])).join(' | ');
+      expect(logged).not.toContain('CONFLICT');
+    });
+
+    it('stays off when retention is not configured', () => {
+      delete process.env.WORKFLOW_RETENTION_DAYS;
+      (workflowRunner as any).scheduler = {
+        getSchedulesForWorkflow: jest.fn(() => [{ config: {} }]),
+      };
+
+      (workflowRunner as any).startRetentionSweeper();
+
+      expect((workflowRunner as any).retentionTimer).toBeFalsy();
+      const logged = (logger as any).warn.mock.calls.map((call: any[]) => String(call[0])).join(' | ');
+      expect(logged).not.toContain('CONFLICT');
     });
   });
 });
