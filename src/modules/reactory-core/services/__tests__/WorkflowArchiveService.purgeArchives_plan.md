@@ -43,5 +43,14 @@ The two R6 tests simulate the tree changing between scan and delete by mocking
 `fs.lstatSync` for one path only, so they fail by *deleting the bucket* when the
 pre-delete re-check is removed — the behaviour, not the call, is asserted.
 
+## Round 2 review (b27bcd2d) — R7 and R8
+
+| Finding | Test | Mutation that now fails |
+|---|---|---|
+| **R7** the stale-lock takeover took an EMPTY lock (a live run between `open` and `write`) and a live lock from ANOTHER host (a replica sharing `REACTORY_DATA`) | pure: `treats an empty / unparseable lock as NOT stale inside the bound`, `never presumes a FOREIGN host dead by pid inside the bound`, `does not presume death from a pid alone when no host was recorded`, `uses the pid only for a lock written by THIS host`; end-to-end: `REFUSES an empty lock file`, `REFUSES an unparseable lock body`, `REFUSES a live lock from ANOTHER host …`, `REFUSES a pid-only lock …`, `DOES take over a same-host lock whose pid is dead`, `DOES age out a lock older than the workflow timeout`, `does NOT age out a foreign lock inside the bound` | round-2 rule restored → 8 failures; host check ignored → 5 failures |
+| **R8** the registry read refused whenever `getWorkflowRegistry()` returned a promise, which the REAL service always does (it is `async`), so the opt-in sweep could never run in production | the context mock is now `async`, matching the real contract; `reports them on a dry run …`, `deletes them …` and the registered-code-workflow test now exercise the production shape | making the registry always unavailable → 2 failures |
+
+The lock rule is now *proof* of death, not a guess: same-host + dead pid, or past the 1 h bound. Everything else refuses.
+
 Non-goals (recorded so a reviewer does not look for them): restoring a purged
 archive, off-host cold storage, and scheduling the workflow.

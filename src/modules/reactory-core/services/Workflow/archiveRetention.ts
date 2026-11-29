@@ -57,6 +57,15 @@ export const PURGE_LOCK_FILENAME = '.purge.lock';
 /** Lock files an in-progress archive run may hold inside a bucket (Ticket C6). */
 export const BUCKET_LOCK_FILENAMES = ['.lock', '.archive.lock'];
 
+/**
+ * How long a run lock may live before it is definitely abandoned.
+ *
+ * Matches the workflow's own `metadata.timeout` (1 h): a purge that legitimately
+ * runs longer than this has already been killed by the engine, so a lock older
+ * than the bound cannot belong to a live run.
+ */
+export const PURGE_LOCK_STALE_AFTER_MS = 60 * 60 * 1000;
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Error codes carried by `WorkflowArchiveRetentionError`. */
@@ -175,6 +184,111 @@ export function assertPurgeWindow(olderThanDays: number, archiveWindowDays: numb
         `the archive window would delete archives before the live data they represent has been reclaimed. ` +
         `Use a larger olderThanDays (default ${DEFAULT_PURGE_OLDER_THAN_DAYS}) or fix ${ARCHIVE_WINDOW_ENV_KEY}.`,
     );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C6 — the run lock
+//
+// A purge must never overlap another purge over the same tree. An existing
+// `.purge.lock` is therefore REFUSED by default; it is only taken over when this
+// side can PROVE the holder is gone. There are exactly two proofs:
+//
+//   1. the lock is older than PURGE_LOCK_STALE_AFTER_MS (the workflow's own 1 h
+//      timeout — a live run cannot be older than that), or
+//   2. the lock names THIS host and its pid no longer exists.
+//
+// Everything else refuses, including the two cases that used to be taken over by
+// mistake:
+//
+//   - an EMPTY or unparseable lock file. That is the window every live run passes
+//     through between `open('wx')` and `write()`; stealing it lets two purges run
+//     at once. It is recovered by the age bound instead.
+//   - a lock from ANOTHER HOST (a replica sharing REACTORY_DATA). `kill(pid, 0)`
+//     can only see this machine's process table, so a foreign pid proves nothing;
+//     it is recovered by the age bound instead.
+//
+// The `host` field is what makes (2) sound. Locks written before it existed have
+// no host, so a dead-looking pid alone is NOT proof — they are aged out.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Body of a `.purge.lock` file. Every field is optional: the file can be caught mid-write. */
+export interface IArchiveLockHolder {
+  pid?: number | null;
+  /** `os.hostname()` of the writer. Absent in locks written before host was recorded. */
+  host?: string | null;
+  startedAt?: string | null;
+  olderThanDays?: number;
+}
+
+/** Parse a lock body. Returns null when the file is empty or not JSON. */
+export function parseArchiveLockHolder(raw: string | null | undefined): IArchiveLockHolder | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as IArchiveLockHolder;
+  } catch {
+    return null;
+  }
+}
+
+export interface IArchiveLockStalenessInput {
+  holder: IArchiveLockHolder | null;
+  /** Age of the LOCK FILE (its mtime), in ms. Used for the age bound. */
+  lockAgeMs: number;
+  staleAfterMs?: number;
+  /** Host of the process asking, for the same-host pid check. */
+  hostname: string;
+  /** Pid liveness probe. Injected so the same-host path is testable. */
+  isAlive?: (pid: number) => boolean;
+}
+
+/** True only when an existing lock can be PROVEN abandoned. See the block comment above. */
+export function isArchiveLockStale(input: IArchiveLockStalenessInput): boolean {
+  const staleAfterMs = input.staleAfterMs ?? PURGE_LOCK_STALE_AFTER_MS;
+  const isAlive = input.isAlive ?? isProcessAlive;
+
+  // (1) Age bound. Definitive: the engine kills a run at its timeout, so nothing
+  // legitimate is still holding a lock older than the bound. This is also the
+  // only recovery for an empty/foreign lock, which is why it must come first.
+  if (Number.isFinite(input.lockAgeMs) && input.lockAgeMs > staleAfterMs) return true;
+
+  // (2) Same host + observed pid. Only a pid we can actually see may prove death.
+  const holder = input.holder;
+  const pid = holder?.pid;
+  const host = holder?.host;
+  if (
+    host &&
+    host === input.hostname &&
+    typeof pid === 'number' &&
+    Number.isFinite(pid) &&
+    pid > 0
+  ) {
+    return !isAlive(pid);
+  }
+
+  // Everything else — empty file, unparseable body, missing pid, no host recorded,
+  // or another host's lock inside the bound — cannot be proven dead here.
+  return false;
+}
+
+/**
+ * Is a process alive on THIS host?
+ *
+ * Mirrored from #167's `ArchiveManager/archiveIo.isProcessAlive` so the two locks
+ * behave identically; unify the implementations once both land.
+ */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user.
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
   }
 }
 

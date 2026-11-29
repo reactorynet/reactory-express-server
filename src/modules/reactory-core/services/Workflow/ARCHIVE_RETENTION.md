@@ -22,7 +22,11 @@ The archive workflow writes:
     <instance files>
 ```
 
-`<YYYY-MM>` is the UTC month the bucket holds. It is written once, by us.
+`<YYYY-MM>` is the UTC month of the archive workflow's cutoff — the contents are
+**at least** that old, and may be older (the first run sweeps all history into
+one bucket). It is written once, by us. That only makes this purge more
+conservative: a bucket named for a recent month is retained even when part of
+its contents is older.
 
 ## Two clocks (C1)
 
@@ -116,10 +120,30 @@ removed.
 
 ### Locking (C6)
 
-A deleting run takes `archive/.purge.lock` with `O_EXCL`. The lock records its
-pid; if the holder is no longer running, the lock is taken over (and the takeover
-is reported as a warning) instead of blocking every future run until a human
-removes the file. A live holder still refuses the run.
+A deleting run takes `archive/.purge.lock` with `O_EXCL`. An existing lock is
+**refused** unless this side can *prove* the holder is gone, and only two things
+count as proof:
+
+1. the lock file is older than `PURGE_LOCK_STALE_AFTER_MS` (1 h — the workflow's
+   own `metadata.timeout`, so a legitimate run cannot outlive it), or
+2. the lock names **this host** and its pid no longer exists.
+
+Everything else refuses, including the two cases that must never be stolen:
+
+* an **empty or unparseable** lock file — that is the window every live run
+  passes through between `open('wx')` and `write()`, so taking it over lets two
+  purges run over the same tree;
+* a lock from **another host** (a replica sharing `REACTORY_DATA`) —
+  `process.kill(pid, 0)` can only see this machine's process table, so a foreign
+  pid proves nothing.
+
+The lock body is `{pid, host, startedAt, olderThanDays}`. `host` is what makes (2)
+sound; locks written before it existed are aged out instead. A takeover is
+reported as a warning (`Removed a stale purge lock …`) and a refusal names the
+holder (`is held by pid 999999 on replica-b`), so an operator can tell an overlap
+from a crash. Tests cover the empty lock, an unparseable body, a foreign host with
+a dead-looking pid, a pid-only legacy lock, a same-host dead pid (taken over) and
+a lock aged past the bound (taken over).
 
 ## `dryRun`
 
@@ -159,6 +183,12 @@ the following hold:
 1. it is exactly `<catalog>/<ns>/<name>/<ver>/logs` (depth-checked);
 2. `ns.name@ver` is **not registered** in the workflow registry
    (`core.ReactoryWorkflowService@1.0.0.getWorkflowRegistry()`), and
+
+   > The registry read is **awaited**: `getWorkflowRegistry` is
+   > `async … Promise<IWorkflowRegistryResponse>` on the real service. An earlier
+   > revision only accepted a synchronous value, which meant production always
+   > saw "a promise" and refused — the opt-in could never run. The test mock is
+   > `async` for the same reason.
 3. its version directory contains **no** `.yaml` / `.yml` file — both re-checked
    immediately before deletion, so a definition that reappears in between wins;
 4. its **newest** log file is older than the cutoff;
@@ -219,3 +249,17 @@ Audit trail: `<REACTORY_DATA>/workflows/archive/purge.log.ndjson` — one
 `type: "orphaned-logs"` record when that opt-in is used, and one `type: "run"`
 summary per deleting run (which now also carries
 `bucketsPartiallyDeleted`/`bytesPartiallyDeleted` and any `warnings`).
+
+## Follow-ups once #167 (the archiver) lands
+
+* **One window resolver, not two.** #167 and this PR each export their own
+  `resolveArchiveWindowDays`/archive-window logic. After both merge, one should
+  import the other (this module's version, which clamps with `max`).
+* **One lock implementation, not two.** #167's
+  `ArchiveManager/archiveIo.isLockStale` and this module's
+  `isArchiveLockStale` implement the same host-aware rule. They agree today by
+  construction; collapse them onto one exported helper.
+* **Bucket naming.** #167 names a bucket after its cutoff; this doc now says so.
+  If that ever changes to "the newest instance in the bucket", the age rule here
+  (`monthEndUtc < cutoff`) needs the same change, and the conservative direction
+  is to keep using the bucket name only when it is provably ≥ the contents' age.

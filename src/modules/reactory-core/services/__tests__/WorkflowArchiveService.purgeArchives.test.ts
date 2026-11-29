@@ -13,7 +13,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import WorkflowArchiveService from '../Workflow/WorkflowArchiveService';
-import * as retention from '../Workflow/archiveRetention';
+import {
+  isArchiveLockStale,
+  parseArchiveLockHolder,
+  PURGE_LOCK_STALE_AFTER_MS,
+} from '../Workflow/archiveRetention';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { YamlStepRegistry } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/steps/registry/YamlStepRegistry';
 
@@ -73,7 +77,11 @@ const context = {
   getService: (id: string) => {
     if (id !== 'core.ReactoryWorkflowService@1.0.0') return null;
     return {
-      getWorkflowRegistry: () => {
+      // ASYNC, matching the real contract:
+      // `ReactoryWorkflowService.getWorkflowRegistry(): Promise<IWorkflowRegistryResponse>`.
+      // A synchronous mock here is what hid R8 — the production path saw a promise
+      // and refused, so the sweep could never run.
+      getWorkflowRegistry: async () => {
         if (!registryAvailable) throw new Error('registry unavailable');
         return {
           workflows: registeredWorkflowIds.map((workflowId) => ({ id: workflowId })),
@@ -394,10 +402,10 @@ describe('deleting run', () => {
 
   it('refuses to start while another purge holds .purge.lock', async () => {
     const bucket = writeBucket(`core/Def/1.0.0/${OLD}`);
-    fs.writeFileSync(path.join(archiveRoot, '.purge.lock'), '{"pid":1}');
+    fs.writeFileSync(path.join(archiveRoot, '.purge.lock'), JSON.stringify({ pid: process.pid, host: os.hostname() }));
 
     await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
-      /another purge run holds/,
+      /is held by pid/,
     );
 
     expect(fs.existsSync(path.join(bucket, 'instances.json'))).toBe(true);
@@ -750,6 +758,165 @@ describe('R6 — the pre-delete re-check is pinned', () => {
     } finally {
       lstatSpy.mockRestore();
     }
+  });
+});
+
+// ── R7: the run lock only moves on PROOF of death ──────────────────────────
+
+describe('R7 — isArchiveLockStale is a proof, not a guess', () => {
+  const NOW = Date.parse('2026-11-29T12:00:00.000Z');
+  const fresh = { lockAgeMs: 1000 };
+  const dead = () => false;
+  const alive = () => true;
+
+  it('treats an empty / unparseable lock as NOT stale inside the bound', () => {
+    expect(parseArchiveLockHolder('')).toBeNull();
+    expect(parseArchiveLockHolder('nonsense')).toBeNull();
+    expect(parseArchiveLockHolder('[]')).toBeNull();
+    expect(
+      isArchiveLockStale({ holder: null, ...fresh, hostname: 'h1', isAlive: dead }),
+    ).toBe(false);
+  });
+
+  it('treats any lock older than the bound as stale, whoever holds it', () => {
+    expect(
+      isArchiveLockStale({
+        holder: { pid: 999999, host: 'other' },
+        lockAgeMs: PURGE_LOCK_STALE_AFTER_MS + 1,
+        hostname: 'h1',
+        isAlive: alive,
+      }),
+    ).toBe(true);
+  });
+
+  it('never presumes a FOREIGN host dead by pid inside the bound', () => {
+    expect(
+      isArchiveLockStale({
+        holder: { pid: 4242, host: 'other' },
+        ...fresh,
+        hostname: 'h1',
+        isAlive: dead,
+      }),
+    ).toBe(false);
+  });
+
+  it('does not presume death from a pid alone when no host was recorded', () => {
+    expect(
+      isArchiveLockStale({ holder: { pid: 4242 }, ...fresh, hostname: 'h1', isAlive: dead }),
+    ).toBe(false);
+  });
+
+  it('uses the pid only for a lock written by THIS host', () => {
+    expect(
+      isArchiveLockStale({ holder: { pid: 4242, host: 'h1' }, ...fresh, hostname: 'h1', isAlive: dead }),
+    ).toBe(true);
+    expect(
+      isArchiveLockStale({ holder: { pid: 4242, host: 'h1' }, ...fresh, hostname: 'h1', isAlive: alive }),
+    ).toBe(false);
+  });
+
+  it('parses a well-formed holder, including the startedAt it records', () => {
+    expect(parseArchiveLockHolder('{"pid":7,"host":"h1","startedAt":"2026-11-29T12:00:00.000Z"}')).toEqual({
+      pid: 7,
+      host: 'h1',
+      startedAt: '2026-11-29T12:00:00.000Z',
+    });
+  });
+});
+
+describe('R7 — the run lock is only taken over on proof of death', () => {
+  const lockPathFor = (): string => path.join(archiveRoot, '.purge.lock');
+
+  /** Make the lock file look old enough to be aged out. */
+  const ageLock = (ms: number): void => {
+    const when = new Date(Date.now() - ms);
+    fs.utimesSync(lockPathFor(), when, when);
+  };
+
+  it('REFUSES an empty lock file (a live run between open and write)', async () => {
+    const bucket = writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(lockPathFor(), '');
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /is held by an unreadable or empty lock file/,
+    );
+
+    expect(fs.existsSync(path.join(bucket, 'instances.json'))).toBe(true);
+    expect(fs.existsSync(lockPathFor())).toBe(true);
+  });
+
+  it('REFUSES an unparseable lock body', async () => {
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(lockPathFor(), 'not json at all');
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /unreadable or empty lock file/,
+    );
+  });
+
+  it('REFUSES a live lock from ANOTHER host, even when its pid is dead here', async () => {
+    const bucket = writeBucket(`core/Def/1.0.0/${OLD}`);
+    // 999999 does not exist on this machine; on a shared volume it belongs to a
+    // replica whose process table we cannot see. kill(pid, 0) proves nothing.
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({ pid: 999999, host: 'replica-other-host', startedAt: new Date().toISOString() }),
+    );
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /pid 999999 on replica-other-host/,
+    );
+
+    expect(fs.existsSync(path.join(bucket, 'instances.json'))).toBe(true);
+  });
+
+  it('REFUSES a pid-only lock (no host recorded) whose pid is not alive here', async () => {
+    const bucket = writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(lockPathFor(), JSON.stringify({ pid: 999999 }));
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /host not recorded/,
+    );
+
+    expect(fs.existsSync(path.join(bucket, 'instances.json'))).toBe(true);
+  });
+
+  it('DOES take over a same-host lock whose pid is dead', async () => {
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({ pid: 999999, host: os.hostname(), startedAt: new Date().toISOString() }),
+    );
+
+    const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+    expect(result.deletedBuckets).toBe(1);
+    expect(result.warnings.join(' ')).toMatch(/Removed a stale purge lock/);
+    expect(fs.existsSync(lockPathFor())).toBe(false);
+  });
+
+  it('DOES age out a lock older than the workflow timeout, even from another host', async () => {
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(
+      lockPathFor(),
+      JSON.stringify({ pid: 999999, host: 'replica-other-host', startedAt: new Date().toISOString() }),
+    );
+    ageLock(61 * 60 * 1000); // just past the 1 h bound
+
+    const result = await service.purgeArchives({ olderThanDays: 180, dryRun: false });
+
+    expect(result.deletedBuckets).toBe(1);
+    expect(result.warnings.join(' ')).toMatch(/Removed a stale purge lock/);
+  });
+
+  it('does NOT age out a foreign lock that is still inside the bound', async () => {
+    writeBucket(`core/Def/1.0.0/${OLD}`);
+    fs.writeFileSync(lockPathFor(), JSON.stringify({ pid: 999999, host: 'replica-other-host' }));
+    ageLock(59 * 60 * 1000); // inside the 1 h bound
+
+    await expect(service.purgeArchives({ olderThanDays: 180, dryRun: false })).rejects.toThrow(
+      /is held by pid 999999 on replica-other-host/,
+    );
   });
 });
 

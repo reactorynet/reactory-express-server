@@ -31,6 +31,7 @@
 
 import Reactory from '@reactorynet/reactory-core';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { service } from '@reactory/server-core/application/decorators';
 import { roles } from '@reactory/server-core/authentication/decorators';
@@ -38,6 +39,7 @@ import {
   BUCKET_LOCK_FILENAMES,
   DEFAULT_PURGE_OLDER_THAN_DAYS,
   PURGE_LOCK_FILENAME,
+  PURGE_LOCK_STALE_AFTER_MS,
   PURGE_LOG_FILENAME,
   WorkflowArchiveRetentionError,
   appendPurgeLog,
@@ -49,7 +51,9 @@ import {
   deleteTreeContents,
   emptyDeleteResult,
   formatBytes,
+  isArchiveLockStale,
   measureTree,
+  parseArchiveLockHolder,
   readBucketManifest,
   resolveArchiveRootPath,
   resolveArchiveWindowDays,
@@ -374,7 +378,7 @@ class WorkflowArchiveService {
       };
 
       if (purgeOrphanedLiveLogs) {
-        const registry = this.readWorkflowRegistry();
+        const registry = await this.readWorkflowRegistry();
         orphaned.registry = registry.summary;
 
         if (!registry.available) {
@@ -854,7 +858,12 @@ class WorkflowArchiveService {
       try {
         fs.writeSync(
           fd,
-          `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), olderThanDays })}\n`,
+          `${JSON.stringify({
+            pid: process.pid,
+            host: os.hostname(),
+            startedAt: new Date().toISOString(),
+            olderThanDays,
+          })}\n`,
         );
       } finally {
         fs.closeSync(fd);
@@ -868,19 +877,33 @@ class WorkflowArchiveService {
       if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
     }
 
-    const holderPid = this.readLockPid(lockPath);
-    if (holderPid !== null && this.isProcessAlive(holderPid)) {
+    // Something already holds the lock. Take it over ONLY on proof of death; see
+    // `isArchiveLockStale`. An empty file (a live run between open and write) or a
+    // foreign host's pid must refuse, not be stolen.
+    const holder = parseArchiveLockHolder(this.readLockBody(lockPath));
+    const lockAgeMs = this.lockAgeMs(lockPath);
+    const stale = isArchiveLockStale({ holder, lockAgeMs, hostname: os.hostname() });
+
+    if (!stale) {
+      const who = holder?.host && holder?.pid
+        ? `pid ${holder.pid} on ${holder.host}`
+        : holder?.pid
+          ? `pid ${holder.pid} (host not recorded)`
+          : 'an unreadable or empty lock file';
       throw new WorkflowArchiveRetentionError(
         'PURGE_LOCKED',
-        `Refusing to purge: another purge run holds ${lockPath} (pid ${holderPid}). If no purge is running, ` +
-          'inspect that file and remove it before retrying.',
+        `Refusing to purge: ${lockPath} is held by ${who}. A purge must not overlap another purge over the ` +
+          `same tree. It is only taken over automatically when it is older than ` +
+          `${Math.round(PURGE_LOCK_STALE_AFTER_MS / 60000)} minute(s) or names this host with a dead pid. ` +
+          'Inspect that file before removing it by hand.',
       );
     }
 
     warnings.push(
-      `Removed a stale purge lock at ${lockPath} (holder pid ${holderPid ?? 'unknown'} is not running).`,
+      `Removed a stale purge lock at ${lockPath} (age ${Math.round(lockAgeMs / 1000)}s; ` +
+        `${holder?.pid ? `holder pid ${holder.pid}${holder.host ? ` on ${holder.host}` : ''}` : 'no readable holder'}).`,
     );
-    this.log('warn', `Taking over a stale purge lock at ${lockPath}`, { holderPid });
+    this.log('warn', `Taking over a stale purge lock at ${lockPath}`, { holder, lockAgeMs });
     try {
       fs.unlinkSync(lockPath);
     } catch {
@@ -899,25 +922,26 @@ class WorkflowArchiveService {
     }
   }
 
-  /** Pid recorded in a lock file, or null when it is absent/unreadable/not a pid. */
-  private readLockPid(lockPath: string): number | null {
+  /** Raw lock body. Unreadable is reported as null, never thrown. */
+  private readLockBody(lockPath: string): string | null {
     try {
-      const raw = fs.readFileSync(lockPath, 'utf8');
-      const pid = Number(JSON.parse(raw)?.pid);
-      return Number.isFinite(pid) && pid > 0 ? pid : null;
+      return fs.readFileSync(lockPath, 'utf8');
     } catch {
       return null;
     }
   }
 
-  private isProcessAlive(pid: number): boolean {
-    if (pid === process.pid) return true;
+  /**
+   * Age of the lock FILE, in ms. The file is written once, atomically enough, so
+   * its mtime is the acquisition time — and unlike `startedAt` it cannot be
+   * forged or left blank by a crash mid-write.
+   */
+  private lockAgeMs(lockPath: string): number {
     try {
-      process.kill(pid, 0);
-      return true;
-    } catch (error) {
-      // EPERM means the process exists but belongs to someone else.
-      return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+      return Math.max(0, Date.now() - fs.statSync(lockPath).mtime.getTime());
+    } catch {
+      // Vanished between EEXIST and stat: treat as brand new so the retry decides.
+      return 0;
     }
   }
 
@@ -926,14 +950,22 @@ class WorkflowArchiveService {
    *
    * Sourced from `core.ReactoryWorkflowService@1.0.0.getWorkflowRegistry()`,
    * which reads the runner's in-memory registration — code workflows included.
-   * When the registry cannot be read the sweep is refused (nothing deleted) and
-   * the reason is surfaced: "orphaned" cannot be decided without it.
+   *
+   * ASYNC, because the real method is: `ReactoryWorkflowService.getWorkflowRegistry`
+   * returns `Promise<IWorkflowRegistryResponse>`. An earlier version refused when
+   * it saw a promise, which meant the production path ALWAYS reported the registry
+   * as unavailable and the C4 sweep could never run — the tests only passed because
+   * the mock returned synchronously. `purgeArchives` is already async, so await it.
+   *
+   * When the registry still cannot be read (service absent, empty, or it throws) the
+   * sweep is refused — nothing deleted — and the reason is surfaced: "orphaned"
+   * cannot be decided without it.
    */
-  private readWorkflowRegistry(): {
+  private async readWorkflowRegistry(): Promise<{
     available: boolean;
     isRegistered: (workflowId: string) => boolean;
     summary: { available: boolean; registeredCount: number; error?: string };
-  } {
+  }> {
     try {
       const service = (this.context as any)?.getService?.('core.ReactoryWorkflowService@1.0.0');
       if (!service || typeof service.getWorkflowRegistry !== 'function') {
@@ -948,18 +980,7 @@ class WorkflowArchiveService {
         };
       }
 
-      const registry = service.getWorkflowRegistry();
-      if (registry && typeof registry.then === 'function') {
-        return {
-          available: false,
-          isRegistered: () => true,
-          summary: {
-            available: false,
-            registeredCount: 0,
-            error: 'getWorkflowRegistry returned a promise; a synchronous registry read is required',
-          },
-        };
-      }
+      const registry = await service.getWorkflowRegistry();
 
       const workflows: any[] = Array.isArray(registry?.workflows) ? registry.workflows : [];
       if (workflows.length === 0) {
