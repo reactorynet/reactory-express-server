@@ -108,6 +108,15 @@ export interface IPurgeArchivesParams {
    * make the purge more careful".
    */
   archiveWindowDays?: number | string;
+  /**
+   * Entries removed between two lock heartbeats DURING a deletion. Default 500
+   * (`deleteTreeContents`).
+   *
+   * Exposed because the in-deletion heartbeat is the one that keeps a lock alive
+   * through a single large bucket, and a test cannot demonstrate it without
+   * either writing 500 files or lowering this. Production never sets it.
+   */
+  heartbeatEvery?: number | string;
 }
 
 export interface IPurgeBucketRecord {
@@ -262,6 +271,15 @@ class WorkflowArchiveService {
       'purgeOrphanedLiveLogs',
       false,
     );
+    // #169 R1 — cadence of the heartbeat INSIDE a bucket/orphan deletion. Absent
+    // means "keep deleteTreeContents' own default"; it exists so a test can prove
+    // the in-deletion refresh is wired, which is the case that protects a single
+    // large bucket (buckets are named after the cutoff month, so a first run or a
+    // backfill puts all older history in one bucket).
+    const heartbeatEveryRaw = optionalParam(input.heartbeatEvery);
+    const heartbeatEvery = heartbeatEveryRaw
+      ? asPositiveIntegerParam(heartbeatEveryRaw, 'heartbeatEvery')
+      : undefined;
 
     // C1 — refuse BEFORE resolving paths or touching the tree.
     assertPurgeWindow(olderThanDays, archiveWindowDays);
@@ -366,6 +384,7 @@ class WorkflowArchiveService {
           purgeLogPath,
           olderThanDays,
           onHeartbeat: heartbeat,
+          heartbeatEvery,
         });
 
         if (!outcome) continue; // not older than the cutoff — never touched
@@ -456,6 +475,9 @@ class WorkflowArchiveService {
 
                 const removed = deleteTreeContents(orphan.logsPath, undefined, {
                   onHeartbeat: heartbeat,
+                  // #169 R1 — same in-deletion refresh as a bucket: an orphaned log
+                  // directory can hold thousands of files.
+                  heartbeatEvery,
                 });
                 if (removed.failures.length === 0) {
                   try {
@@ -598,8 +620,20 @@ class WorkflowArchiveService {
     olderThanDays: number;
     /** Keeps the run lock fresh while a large bucket is being deleted. */
     onHeartbeat?: () => void;
+    /** Entries between heartbeats inside the deletion. Default 500. */
+    heartbeatEvery?: number;
   }): { record: IPurgeBucketRecord } | null {
-    const { candidate, cutoff, now, dryRun, archiveRoot, purgeLogPath, olderThanDays, onHeartbeat } = args;
+    const {
+      candidate,
+      cutoff,
+      now,
+      dryRun,
+      archiveRoot,
+      purgeLogPath,
+      olderThanDays,
+      onHeartbeat,
+      heartbeatEvery,
+    } = args;
 
     let age: IBucketAge;
     try {
@@ -702,7 +736,11 @@ class WorkflowArchiveService {
         olderThanDays,
       });
 
-      deleteTreeContents(guard.bucketPath, progress, { onHeartbeat });
+      // #169 R1. `onHeartbeat` refreshes the run lock, and `heartbeatEvery` keeps
+      // it firing DURING this walk rather than only between buckets. A single
+      // bucket is unbounded in size, so without this the lock could be taken over
+      // mid-delete.
+      deleteTreeContents(guard.bucketPath, progress, { onHeartbeat, heartbeatEvery });
 
       if (progress.failures.length === 0) {
         try {

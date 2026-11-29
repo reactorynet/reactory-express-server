@@ -718,10 +718,19 @@ describe('ReactoryWorkflowService', () => {
     });
 
     it('still runs the scheduled core.ArchiveWorkflowRuns@1.0.0 retention under its scheduled context', async () => {
-      // A schedule with no `runAs` has no identity, and `createWorkflowContext`
-      // falls back to the runner's SYSTEM context — whose user carries SYSTEM.
       // This drives the REAL `archive` step from the REAL YAML definition, so it
       // fails if the guard's role list ever stops admitting the scheduled path.
+      //
+      // WHAT THIS DOES NOT PROVE (review S2 on #170): a schedule with no `runAs`
+      // does NOT simply inherit "the runner's context". The scheduler stamps
+      // `userEmail = SYSTEM_USER_EMAIL` and `createWorkflowContext` builds a NEW
+      // context (`forUser(email)`, `forPartner(key)`); `hasRole('SYSTEM')` is then
+      // evaluated against THAT context's partner. `InitializeSystemUser` grants
+      // SYSTEM on the REACTORY_CLIENT_KEY client only, so in production the guard
+      // passes only if the scheduled run resolves to that partner. `hasRole` here
+      // is a mock and cannot show it: confirm on a deployed host that the first
+      // scheduled run reports `success: true` for the `archive` step rather than
+      // a permissions refusal.
       const systemContext: any = {
         ...mockContext,
         user: { _id: 'system-user', email: 'system@reactory.net' },

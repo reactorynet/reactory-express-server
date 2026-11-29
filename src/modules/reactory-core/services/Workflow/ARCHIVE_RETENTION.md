@@ -113,6 +113,14 @@ ARCHIVER more conservative (an explicit `olderThanDays` below the configured
 window archives less, never more) — and still treats an unresolved
 `${input.…}` template as "not supplied".
 
+Direction matters, and the two callers are not symmetric: for the PURGE, raising
+is the safe direction (it deletes less). For the ARCHIVER, raising is the
+direction that can collide with the purge, because a wider window writes into an
+older bucket. Lowering only ever writes newer buckets, which the purge never
+touches. The per-bucket `.archive.lock` is what actually prevents the overlap, so
+no change is needed here — this is recorded so a future change to the clamp is
+judged against both callers, not just the purge.
+
 ## Age comes from the bucket NAME (C2)
 
 `mtime` changes on copy, rsync, restore-from-backup and on any tool that touches

@@ -25,7 +25,8 @@ import {
   ARCHIVE_WINDOW_ENV_KEY,
   ARCHIVE_WORKFLOW_ID,
 } from '../ArchiveManager/WorkflowArchiveService';
-import { assessRetentionOverlap } from '../ArchiveManager/retentionOverlap';
+import { assessRetentionOverlap, describeRetentionTimerWindow } from '../ArchiveManager/retentionOverlap';
+import { resolveArchiveWindowDays } from '../../services/Workflow/archiveRetention';
 import { ErrorHandler, IErrorContext, ErrorCategory, ErrorSeverity, IWorkflowErrorStats } from '../ErrorHandler/ErrorHandler';
 import {
   WorkflowLifecycleManager,
@@ -887,25 +888,35 @@ export class WorkflowRunner {
           // the job's footprint well below a registry read while still draining
           // a backlog in bounded passes. `delayBetweenBatchesMs` leaves the
           // database a gap between 100-document reads.
-          // RC1: the archive WINDOW has one public source of truth,
-          // REACTORY_WORKFLOW_ARCHIVE_DAYS, because the purge workflow compares
-          // against it. WORKFLOW_RETENTION_DAYS remains the timer's enable switch,
-          // and its value is honoured as the window ONLY when the canonical key is
-          // unset — otherwise this timer could archive on a wider window than the
-          // purge believes, and the purge would then be allowed to delete buckets
-          // this timer is still writing.
-          const canonicalWindow = process.env[ARCHIVE_WINDOW_ENV_KEY];
-          const windowDays = canonicalWindow && canonicalWindow.trim() !== '' ? undefined : days;
-          if (windowDays === undefined && Number(canonicalWindow) !== days) {
-            logger.warn(
-              `Workflow retention: WORKFLOW_RETENTION_DAYS=${days} is being used only as the enable ` +
-                `switch; the archive window is ${canonicalWindow} day(s) from ${ARCHIVE_WINDOW_ENV_KEY} ` +
-                '(the value the purge workflow also reads).',
+          // RC1 + #169 R2: the archive WINDOW has ONE source of truth,
+          // REACTORY_WORKFLOW_ARCHIVE_DAYS (or its built-in default), because the
+          // purge workflow compares against it.
+          //
+          // WORKFLOW_RETENTION_DAYS is the timer's ENABLE SWITCH and nothing else.
+          // It USED to be honoured as the window whenever the canonical key was
+          // unset, but the shared raise-only resolver (#169 item 3) clamps any
+          // value BELOW the configured window UP to it — so passing `days` here
+          // silently moved a deployment at WORKFLOW_RETENTION_DAYS=7 onto a 30-day
+          // window, the opposite of what item 2 is trying to achieve.
+          //
+          // The value is therefore not passed at all. The decision — including the
+          // warning when this changes what the timer will archive — is
+          // describeRetentionTimerWindow, which is unit-tested.
+          const timerWindow = describeRetentionTimerWindow({
+            retentionDays: days,
+            canonicalWindow: process.env[ARCHIVE_WINDOW_ENV_KEY],
+            effectiveWindowDays: resolveArchiveWindowDays(undefined),
+          });
+          if (timerWindow.warning) {
+            logger.warn(timerWindow.warning);
+          } else {
+            logger.debug(
+              `Workflow retention: archiving on the ${timerWindow.effectiveWindowDays}-day window.`,
             );
           }
 
           const result = await this.lifecycleManager.archiveExpiredInstances({
-            olderThanDays: windowDays,
+            olderThanDays: timerWindow.olderThanDays,
             batchSize: 100,
             maxBatches: 20,
             delayBetweenBatchesMs: 500,

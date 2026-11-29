@@ -1031,6 +1031,78 @@ describe('#169 — a long purge keeps its lock (heartbeat)', () => {
     expect(fs.existsSync(path.join(archiveRoot, 'core/Def/1.0.0', OLD, 'instances.json'))).toBe(true);
     expect(fs.existsSync(lockPathFor())).toBe(true);
   });
+
+  // ── #169 R1 — the heartbeat that protects a SINGLE large bucket ─────────
+  // The reviewer's surviving mutant was "stop passing { onHeartbeat } into a
+  // bucket's deleteTreeContents". It survived because the between-buckets
+  // refresh alone satisfied `touched.length >= 2` with two buckets. Buckets are
+  // named after the CUTOFF month (item 5), so a first run or a backfill puts all
+  // older history into ONE bucket: only the in-deletion refresh keeps that
+  // lock alive. These tests fail if that wiring is removed.
+  it('beats DURING a single bucket deletion, not only between buckets (#169 R1)', async () => {
+    const files: Record<string, string> = { 'instances.json': '{}' };
+    for (let i = 0; i < 8; i += 1) files[`run-${i}.json`] = '{}';
+    writeBucket(`core/One/1.0.0/${OLD}`, files);
+
+    const touched: string[] = [];
+    const spy = jest.spyOn(retention, 'refreshArchiveLock').mockImplementation(((target: string) => {
+      touched.push(String(target));
+      return true;
+    }) as any);
+
+    let result: any;
+    try {
+      result = await service.purgeArchives({
+        olderThanDays: 180,
+        dryRun: false,
+        heartbeatEvery: 2,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(result.deletedBuckets).toBe(1);
+    // Exactly TWO refreshes are possible without the in-deletion heartbeat: the
+    // pre-bucket beat and the between-buckets beat for the one bucket. Deleting
+    // 9 entries at a cadence of 2 must produce strictly more.
+    expect(touched.length).toBeGreaterThan(2);
+    expect(touched.every((target) => path.basename(target) === '.purge.lock')).toBe(true);
+  });
+
+  it('beats DURING an orphaned-log deletion (#169 R1)', async () => {
+    registeredWorkflowIds = ['core.CleanCacheWorkflow@1.0.0'];
+    const logsDir = path.join(catalogRoot, 'core/DeadWorkflow/1.0.0/logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const ancient = new Date('2000-01-01T00:00:00.000Z');
+    for (let i = 0; i < 8; i += 1) {
+      const file = path.join(logsDir, `run-${i}.json`);
+      fs.writeFileSync(file, '{}');
+      fs.utimesSync(file, ancient, ancient);
+    }
+
+    const touched: string[] = [];
+    const spy = jest.spyOn(retention, 'refreshArchiveLock').mockImplementation(((target: string) => {
+      touched.push(String(target));
+      return true;
+    }) as any);
+
+    let result: any;
+    try {
+      result = await service.purgeArchives({
+        olderThanDays: 180,
+        dryRun: false,
+        purgeOrphanedLiveLogs: true,
+        heartbeatEvery: 2,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(result.orphanedLiveLogs.deletedDirs).toBe(1);
+    // The per-orphan refresh alone is ONE beat; deleting 8 entries at a cadence
+    // of 2 must add more, which only the in-deletion heartbeat can supply.
+    expect(touched.length).toBeGreaterThan(1);
+  });
 });
 
 // ── C5: the registered definition ──────────────────────────────────────────

@@ -1603,6 +1603,14 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
    * Routing it through the guarded method would change who may use the
    * Operations dashboard (the form admits WORKFLOW_OPERATOR and USER), which is
    * a product decision, so it is recorded here rather than changed silently.
+   *
+   * The exposure is NARROWER than "an unprivileged caller can archive anything"
+   * (review S3 on #170). Because the window resolves through the shared
+   * raise-only clamp, such a caller cannot pick a window narrower than
+   * `REACTORY_WORKFLOW_ARCHIVE_DAYS`; only COMPLETE and TERMINATED rows are ever
+   * eligible; and a row is deleted only after its archive has been written and
+   * verified. What remains is extra LOAD and TIMING on a collection that is
+   * already the slowest thing in the platform — not unauthorised data loss.
    */
   async sweepWorkflowInstances(input: IWorkflowRetentionInput): Promise<IWorkflowRetentionResult> {
     const startedAt = Date.now();

@@ -336,8 +336,17 @@ export function isProcessAlive(pid: number): boolean {
  * truncated/empty window, and an empty lock is deliberately not stealable, so a
  * concurrent reader would be forced to refuse for the duration of the write.
  *
- * Returns false when the file could not be touched (typically it is gone because
- * a takeover already happened). The caller reports that; it never throws mid-run.
+ * Returns false when the file could not be touched — it was removed (the normal
+ * release path) or the filesystem refused the update. It never throws mid-run.
+ *
+ * It does NOT detect a takeover (review S1 on #170). A takeover unlinks the lock
+ * and recreates a file at the SAME path (`openSync(lockPath, 'wx')`), so a stale
+ * holder's heartbeat would keep refreshing the NEW holder's lock and return
+ * `true` — the "Could not refresh the purge lock" warning therefore cannot be
+ * relied on to fire after a takeover. Detecting that needs a per-run token in the
+ * lock body, compared before each heartbeat and before release. Not required for
+ * #169 item 4 because a takeover now needs an hour without a heartbeat, but the
+ * docstring must not claim a detection that does not happen.
  */
 export function refreshArchiveLock(lockPath: string, now: Date = new Date()): boolean {
   try {
