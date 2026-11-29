@@ -17,7 +17,15 @@
  * A 404/500 is returned for a missing or unreadable file, never mojibake.
  *
  * Scope: ONLY `/workflows/archive/**\/*.log.gz`. Nothing else under the CDN
- * changes, and the path is resolved under APP_DATA_ROOT with an escape check.
+ * changes.
+ *
+ * PATH SAFETY
+ * -----------
+ * The requested path is attacker-influenced (it is a URL), so it is never handed
+ * to the filesystem as-is. Each segment must match an allowlist that cannot
+ * express traversal, and the assembled path is then checked to still be under
+ * the data root. Two barriers, because either alone is a single point of failure.
+ * A rejected path is a 400 and never touches the disk.
  */
 
 import * as fs from 'fs';
@@ -30,6 +38,16 @@ import logger from '@reactory/server-core/logging';
 const ARCHIVED_LOG_PATH = /^\/workflows\/archive\/.+\.log\.gz$/;
 
 /**
+ * One URL path segment we are willing to resolve.
+ *
+ * Must start with an alphanumeric, underscore or hyphen — so it can never be `.`
+ * or `..` — and may then contain dots (version strings, bucket months and log
+ * filenames all need them). The negative lookahead makes the traversal case
+ * unrepresentable by the pattern itself rather than a separate check.
+ */
+const SAFE_PATH_SEGMENT = /^(?!\.+$)[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
+
+/**
  * True when `requestPath` is an archived workflow log this handler serves.
  * Exported so the route can be reasoned about (and tested) without Express.
  */
@@ -38,15 +56,28 @@ export function isArchivedWorkflowLogPath(requestPath: string): boolean {
 }
 
 /**
- * Resolve `requestPath` to an absolute file inside `dataRoot`, or null when the
- * path would escape it.
+ * Resolve `requestPath` to an absolute file inside `dataRoot`.
+ *
+ * Returns null for anything we will not serve: a missing data root, an empty
+ * path, a segment outside the allowlist, or a result that escapes the root. The
+ * caller turns null into a 400 and never touches the filesystem.
  */
 export function resolveArchivedLogFile(dataRoot: string, requestPath: string): string | null {
-  if (!dataRoot) return null;
+  if (!dataRoot || !requestPath) return null;
+
+  const segments = String(requestPath).split('/').filter((segment) => segment.length > 0);
+  if (segments.length === 0) return null;
+
+  // Every segment must be an allowlisted name. This is what makes `..`
+  // (and absolute paths, and backslash tricks) impossible to express.
+  for (const segment of segments) {
+    if (!SAFE_PATH_SEGMENT.test(segment)) return null;
+  }
 
   const root = path.resolve(dataRoot);
-  const target = path.resolve(root, `.${path.posix.normalize(requestPath)}`);
+  const target = path.join(root, ...segments);
 
+  // Belt and braces: even with validated segments, never serve outside the root.
   if (target !== root && !target.startsWith(`${root}${path.sep}`)) return null;
   return target;
 }
@@ -55,8 +86,9 @@ export function resolveArchivedLogFile(dataRoot: string, requestPath: string): s
  * Express middleware. Decodes an archived log and sends it as `text/plain`;
  * calls `next()` for anything else.
  *
- * Deliberately synchronous file reads: a workflow log is small (10 MB rotation
- * ceiling in `InstanceResourceManager`), and this only ever runs on the CDN path.
+ * The read is a single `readFile` with no preceding `existsSync`: a check-then-use
+ * pair on the same path is a race (the file can be pruned between the two), and
+ * the read itself already tells us whether the file is there.
  */
 export function serveArchivedWorkflowLog(
   req: { path: string },
@@ -77,15 +109,14 @@ export function serveArchivedWorkflowLog(
     return;
   }
 
-  if (!fs.existsSync(file)) {
-    // Archived runs are resolved through the bucket manifest, so a missing file
-    // here means the payload was pruned after the URL was minted.
-    res.status(404).send('Archived log not found');
-    return;
-  }
-
   fs.readFile(file, (readError: NodeJS.ErrnoException | null, compressed: Buffer) => {
     if (readError) {
+      if (readError.code === 'ENOENT') {
+        // Archived runs are resolved through the bucket manifest, so a missing
+        // file here means the payload was pruned after the URL was minted.
+        res.status(404).send('Archived log not found');
+        return;
+      }
       logger.error('Failed to read an archived workflow log', { path: file, error: readError });
       res.status(500).send('Failed to read archived log');
       return;

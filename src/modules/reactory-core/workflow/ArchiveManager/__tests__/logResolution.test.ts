@@ -192,6 +192,23 @@ describe('CDNRouter wiring (N3)', () => {
     // from an unauthenticated branch.
     expect(decoderAt).toBeGreaterThan(passportAt);
   });
+
+  // CodeQL requires that a handler doing filesystem work is rate limited. The
+  // limiter also has to be scoped, or it would throttle every other CDN asset.
+  it('rate-limits the archived-log handler, scoped to archive paths only', () => {
+    expect(routerSource).toContain("from 'express-rate-limit'");
+    expect(routerSource).toContain('archivedLogLimiter');
+
+    const limiterAt = routerSource.indexOf('archivedLogLimiter,');
+    const decoderAt = routerSource.indexOf('serveArchivedWorkflowLog,');
+
+    expect(limiterAt).toBeGreaterThan(-1);
+    // The limiter must be registered BEFORE the handler it protects.
+    expect(limiterAt).toBeLessThan(decoderAt);
+
+    // Scoped: non-archive CDN traffic must not be throttled by a log limit.
+    expect(routerSource).toMatch(/skip:\s*\(req[^)]*\)\s*=>\s*!isArchivedWorkflowLogPath/);
+  });
 });
 
 describe('serveArchivedWorkflowLog (F3)', () => {
@@ -250,15 +267,36 @@ describe('serveArchivedWorkflowLog (F3)', () => {
     expect(isArchivedWorkflowLogPath('/workflows/archive/core/A/1.0.0/2026-10/manifest.json')).toBe(false);
   });
 
-  it('contains a traversal attempt inside the data root', () => {
-    // posix.normalize collapses `..` before resolution, so the worst a crafted
-    // path can do is address a file that is still UNDER the data root.
-    const resolved = resolveArchivedLogFile(dataRoot, '/workflows/archive/../../etc/passwd');
-    expect(resolved).not.toBeNull();
-    expect(resolved as string).toBe(path.join(dataRoot, 'etc', 'passwd'));
+  // Path safety: the request path is attacker-influenced, so traversal must be
+  // REJECTED (400), not normalised into a file that merely happens to be inside
+  // the root. Each segment has to pass an allowlist that cannot express `..`.
+  it('REJECTS a traversal attempt outright', () => {
+    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/../../etc/passwd')).toBeNull();
+    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/a/../../../etc/passwd')).toBeNull();
+    // Dot-only and dot-leading segments are not names we serve.
+    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/./a.log.gz')).toBeNull();
+    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/.hidden/a.log.gz')).toBeNull();
+    // Encoded/absolute tricks survive as literal segments and must fail the allowlist.
+    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/%2e%2e/a.log.gz')).toBeNull();
+    expect(resolveArchivedLogFile(dataRoot, '/workflows/archive/a b/a.log.gz')).toBeNull();
+  });
 
-    // With no data root configured there is nothing to serve from at all.
+  it('serves a legitimate archived log path and nothing degenerate', () => {
+    const resolved = resolveArchivedLogFile(
+      dataRoot,
+      '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/run-1.log.gz',
+    );
+    expect(resolved).toBe(
+      path.join(
+        dataRoot,
+        'workflows', 'archive', 'core', 'DemoWorkflow', '1.0.0', '2026-10', 'logs', 'run-1.log.gz',
+      ),
+    );
+
+    // No data root, empty path, or a path of only slashes → nothing to serve.
     expect(resolveArchivedLogFile('', '/workflows/archive/a.log.gz')).toBeNull();
+    expect(resolveArchivedLogFile(dataRoot, '')).toBeNull();
+    expect(resolveArchivedLogFile(dataRoot, '///')).toBeNull();
   });
 
   it('serves an archived log as DECODED text, not gzip bytes', async () => {

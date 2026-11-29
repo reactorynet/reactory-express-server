@@ -618,24 +618,39 @@ function archiveBucketDirs(archiveRoot: string): string[] {
 /** Read (and cache) one bucket manifest. Returns null when absent/unreadable. */
 function readBucketManifest(bucketDir: string): any | null {
   const file = path.join(bucketDir, 'manifest.json');
-  let stat: fs.Stats;
+
+  // ONE descriptor for the whole read: open, fstat, read, close.
+  //
+  // `statSync(file)` followed by `readFileSync(file)` is a check-then-use pair —
+  // the file can be replaced between the two calls, so the mtime/size we cache
+  // may describe different bytes than the ones we parsed. Opening once and
+  // stat-ing THAT descriptor removes the window entirely.
+  let fd: number;
   try {
-    stat = fs.statSync(file);
+    fd = fs.openSync(file, 'r');
   } catch {
     return null;
   }
 
-  const cached = manifestCache.get(file);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.manifest;
-  }
-
   try {
-    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const stat = fs.fstatSync(fd);
+
+    const cached = manifestCache.get(file);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.manifest;
+    }
+
+    const manifest = JSON.parse(fs.readFileSync(fd, 'utf8'));
     manifestCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, manifest });
     return manifest;
   } catch {
     return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Already closed; nothing to do.
+    }
   }
 }
 
