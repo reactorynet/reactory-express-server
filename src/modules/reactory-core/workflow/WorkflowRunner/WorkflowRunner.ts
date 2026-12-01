@@ -253,6 +253,16 @@ const getDefaultWorkflows = (): IWorkflow[] => {
 let instance: WorkflowRunner | null = null;
 
 /**
+ * The process-wide runner, or null until `WorkflowRunner.getInstance` creates
+ * it. A live binding: `express/server.ts` and `routes/workflow/Workflow.ts`
+ * import it by name. The export had been removed while those imports stayed,
+ * so under Node they read `undefined` (every workflow REST route threw) and
+ * under Bun the server failed to start ("Export named 'workflowRunner' not
+ * found").
+ */
+export let workflowRunner: WorkflowRunner | null = null;
+
+/**
  * The runner that currently owns the process-level fatal handlers.
  *
  * Exactly one runner may own them: `initialize()` can legitimately be called by
@@ -356,6 +366,7 @@ export class WorkflowRunner {
   public static getInstance(props: IWorkflowRunnerProps, context: Reactory.Server.IReactoryContext): WorkflowRunner {
     if (!instance) {
       instance = new WorkflowRunner(props, context);            
+      workflowRunner = instance;
     } 
     return instance;
   }
@@ -364,6 +375,7 @@ export class WorkflowRunner {
     if (instance) {
       void instance.stop();
       instance = null;
+      workflowRunner = null;
     }
   }
 

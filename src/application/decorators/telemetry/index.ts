@@ -1,5 +1,5 @@
-export { metric, MetricDecoratorOptions } from './metric';
-export { counter, CounterOptions } from './counter';
-export { histogram, HistogramOptions } from './histogram';
-export { gauge, GaugeOptions } from './gauge';
-export { traced, TracingOptions } from './traced';
+export { metric, type MetricDecoratorOptions } from './metric';
+export { counter, type CounterOptions } from './counter';
+export { histogram, type HistogramOptions } from './histogram';
+export { gauge, type GaugeOptions } from './gauge';
+export { traced, type TracingOptions } from './traced';
