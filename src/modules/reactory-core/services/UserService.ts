@@ -23,7 +23,7 @@ import {
 } from '@reactory/server-core/data'
 import Constants from '@reactory/server-core/constants';
 import { validateUserLocale } from '@reactory/server-modules/reactory-core/utils/userLanguage';
-import { assertCanAdministerPartner, canAdministerPartner } from '@reactory/server-modules/reactory-core/utils/partnerAuthority';
+import { assertCanAdministerPartner, assertCanGrantRoles, canAdministerPartner, isSystemAdministrator, PLATFORM_ROLES } from '@reactory/server-modules/reactory-core/utils/partnerAuthority';
 import { seedOrganizationDemographics } from '@reactory/server-modules/reactory-core/services/demographics/seedOrganizationDemographics';
 import fs from 'fs';
 import path from 'path';
@@ -777,6 +777,75 @@ class UserService implements Reactory.Service.IReactoryUserService {
         success: true,
         message: "Membership removed",
       };
+    } catch (err) {
+      if (err instanceof InsufficientPermissions) throw err;
+      return {
+        success: false,
+        message: err.message,
+      };
+    }
+  }
+
+  /**
+   * Replaces the roles on one of a user's memberships.
+   *
+   * Authority is checked against the membership's own partner, as for
+   * removeUserMembership. Only a system administrator may add or remove a
+   * platform role (SYSADMIN, SYSTEM): a partner admin could otherwise mint or
+   * strip platform authority through a membership.
+   */
+  async setMembershipRoles(
+    userId: string | ObjectId,
+    membershipId: string | ObjectId,
+    roles: string[]
+  ): Promise<Reactory.Models.CoreSimpleResponse> {
+    try {
+      if (!userId || !membershipId) {
+        throw new ApiError("Invalid user or membership id");
+      }
+      const nextRoles = Array.from(new Set(
+        (Array.isArray(roles) ? roles : [])
+          .filter((role): role is string => typeof role === 'string')
+          .map((role) => role.trim())
+          .filter((role) => role.length > 0)
+      ));
+      if (nextRoles.length === 0) {
+        throw new ApiError("A membership needs at least one role. Remove the membership instead.");
+      }
+
+      const user: Reactory.Models.IUserDocument = await User.findById(userId);
+      if (!user) {
+        throw new ApiError("User not found");
+      }
+      const membership: any = Array.isArray(user.memberships)
+        ? (user.memberships as any[]).find((m: any) => String(m?._id ?? '') === String(membershipId))
+        : null;
+      if (!membership) {
+        throw new ApiError("Membership not found");
+      }
+
+      assertCanAdministerPartner(this.context, membership.clientId);
+      const currentRoles: string[] = Array.isArray(membership.roles) ? membership.roles : [];
+      assertCanGrantRoles(this.context, nextRoles.filter((role) => !currentRoles.includes(role)));
+      const revokedPlatformRoles = currentRoles.filter(
+        (role) => PLATFORM_ROLES.includes(role) && !nextRoles.includes(role)
+      );
+      if (revokedPlatformRoles.length > 0 && !isSystemAdministrator(this.context?.user)) {
+        throw new InsufficientPermissions(
+          `Only a system administrator may remove [${revokedPlatformRoles.join(', ')}]`,
+          { roles: revokedPlatformRoles },
+        );
+      }
+
+      membership.roles = nextRoles;
+      user.markModified?.("memberships");
+      await user.save();
+
+      return {
+        success: true,
+        message: "Roles updated",
+        payload: { id: String(membership._id), roles: nextRoles },
+      } as Reactory.Models.CoreSimpleResponse;
     } catch (err) {
       if (err instanceof InsufficientPermissions) throw err;
       return {

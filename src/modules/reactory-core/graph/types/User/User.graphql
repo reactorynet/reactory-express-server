@@ -996,7 +996,7 @@ extend type Mutation {
     user_id: String!, 
     id: String!, 
     roles: [String]!
-  ): CoreSimpleResponse @auth(roles: ["ADMIN"])
+  ): CoreSimpleResponse @auth(scope: AUTHENTICATED)
   
   """
   Creates a new membership record for a user.
