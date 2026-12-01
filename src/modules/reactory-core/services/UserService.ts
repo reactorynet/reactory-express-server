@@ -2,6 +2,7 @@ import Reactory from "@reactorynet/reactory-core";
 import { anonymousAccountSeeds, warnGeneratedAnonymousPassword } from '@reactory/server-core/authentication/password/anonymousAccounts';
 import { ObjectId } from "mongodb";
 import ApiError, {
+  InsufficientPermissions,
   RecordNotFoundError,
   UserExistsError,
   UserValidationError,
@@ -22,6 +23,7 @@ import {
 } from '@reactory/server-core/data'
 import Constants from '@reactory/server-core/constants';
 import { validateUserLocale } from '@reactory/server-modules/reactory-core/utils/userLanguage';
+import { assertCanAdministerPartner, canAdministerPartner } from '@reactory/server-modules/reactory-core/utils/partnerAuthority';
 import { seedOrganizationDemographics } from '@reactory/server-modules/reactory-core/services/demographics/seedOrganizationDemographics';
 import fs from 'fs';
 import path from 'path';
@@ -91,7 +93,6 @@ class UserService implements Reactory.Service.IReactoryUserService {
    * @param businessUnit - business unit to assign to the user
    * @returns
    */
-  @roles(["SYSTEM", "ADMIN", "ORG-ADMIN::${arguments[2].id}"])
   async createUserForOrganization (
     user: Reactory.Models.IUserCreateParams,
     password: string,
@@ -102,6 +103,7 @@ class UserService implements Reactory.Service.IReactoryUserService {
     businessUnit: Reactory.Models.IBusinessUnitDocument
   ): Promise<CreateUserResult> {
     const { context } = this;
+    this.assertCanCreateUserFor(partner);
     const result: CreateUserResult = { 
       errors: [], 
       organization: organization       
@@ -744,7 +746,6 @@ class UserService implements Reactory.Service.IReactoryUserService {
     return Promise.resolve(true);
   }
 
-  @roles(["ADMIN"])
   async removeUserMembership(
     userId: string | ObjectId,
     membershipId: string | ObjectId
@@ -759,6 +760,16 @@ class UserService implements Reactory.Service.IReactoryUserService {
         throw new ApiError("User not found");
       }
 
+      // Only an administrator of the membership's own partner (or a system
+      // administrator) may remove it, however this method is reached.
+      const membership: any = Array.isArray(user.memberships)
+        ? (user.memberships as any[]).find((m: any) => String(m?._id ?? '') === String(membershipId))
+        : null;
+      if (!membership) {
+        throw new ApiError("Membership not found");
+      }
+      assertCanAdministerPartner(this.context, membership.clientId);
+
       user.memberships.remove(membershipId);
       await user.save();
 
@@ -767,11 +778,34 @@ class UserService implements Reactory.Service.IReactoryUserService {
         message: "Membership removed",
       };
     } catch (err) {
+      if (err instanceof InsufficientPermissions) throw err;
       return {
         success: false,
         message: err.message,
       };
     }
+  }
+
+  /**
+   * Who may create a user (or add a membership to an existing one) in
+   * `partner`. This replaces `@roles(["SYSTEM", "ADMIN", ...])`, which checked
+   * the partner the request arrived on, so it rejected an administrator of the
+   * target partner, and its `ORG-ADMIN::${...}` entries never evaluated to
+   * "true". Allowed: the system user, a system administrator or an
+   * administrator of `partner`, and (as before) an ADMIN of the request's
+   * partner when that is the target partner.
+   */
+  private assertCanCreateUserFor(partner: Reactory.Models.IReactoryClientDocument): void {
+    const { context } = this;
+    const targetId = String(partner?._id ?? context?.partner?._id ?? '');
+    const isRequestPartner = targetId.length > 0 && targetId === String(context?.partner?._id ?? '');
+    if (context?.hasRole?.('SYSTEM') === true) return;
+    if (canAdministerPartner(context?.user, targetId)) return;
+    if (isRequestPartner && context?.hasRole?.('ADMIN') === true) return;
+    throw new InsufficientPermissions(
+      `User [${context?.user?._id?.toString() ?? 'anonymous'}] may not create users for partner [${targetId}]`,
+      { partnerId: targetId },
+    );
   }
 
   getExecutionContext(): Reactory.Server.IReactoryContext {
