@@ -1,1 +1,1 @@
-export { cached, CachedOptions } from './cached';
+export { cached, type CachedOptions } from './cached';

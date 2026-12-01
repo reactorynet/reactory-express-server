@@ -4,6 +4,11 @@ import { resolver, property, query, mutation } from '@reactory/server-core/model
 import {
   CONTENT_SERVICE_ID,
   DEFAULT_CONTENT_FORMAT,
+} from '@reactory/server-modules/reactory-core/types/Content';
+// Interfaces only: imported as types so decorator metadata does not emit
+// runtime references to them (Bun fails to link a value import of an
+// interface: "No matching export ... for import ReactoryContent").
+import type {
   IReactoryContentService,
   ReactoryContent,
   ReactoryContentInput,

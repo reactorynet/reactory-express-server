@@ -1,4 +1,4 @@
-import { ObjectID, ObjectId } from 'mongodb';
+import { ObjectId } from 'mongodb';
 import { readFileSync, existsSync } from 'fs';
 import { indexOf, remove, isNil } from 'lodash';
 import logger from '@reactory/server-core/logging';
@@ -101,10 +101,10 @@ const TemplateResolvers = {
                 return {
                     view: view,
                     id: null,
-                    businessUnit: ObjectID.isValid(params.businessUnitId) ? new ObjectID(params.businessUnitId) : null,
-                    organization: ObjectID.isValid(params.organizationId) ? new ObjectID(params.organizationId) : null,
-                    userId: ObjectID.isValid(params.userId) ? new ObjectID(params.userId) : null,
-                    client: ObjectID.isValid(params.clientId) ? new ObjectID(params.clientId) : context.partner._id,
+                    businessUnit: ObjectId.isValid(params.businessUnitId) ? new ObjectId(params.businessUnitId) : null,
+                    organization: ObjectId.isValid(params.organizationId) ? new ObjectId(params.organizationId) : null,
+                    userId: ObjectId.isValid(params.userId) ? new ObjectId(params.userId) : null,
+                    client: ObjectId.isValid(params.clientId) ? new ObjectId(params.clientId) : context.partner._id,
                     visiblity: 'user',
                     subject: 'Your subject line',
                     body: '<p>Enter your email body</p>',
@@ -130,13 +130,13 @@ const TemplateResolvers = {
             let $emailTemplate: Reactory.IEmailTemplate = {
                 id: params.emailTemplate.id,
                 body: params.emailTemplate.body,
-                client: ObjectID.isValid(params.emailTemplate.clientId) ? new ObjectID(params.emailTemplate.clientId) : context.partner._id,
+                client: ObjectId.isValid(params.emailTemplate.clientId) ? new ObjectId(params.emailTemplate.clientId) : context.partner._id,
                 subject: params.emailTemplate.subject,
                 name: params.emailTemplate.name,
                 description: params.emailTemplate.description,
-                businessUnit: ObjectID.isValid(params.emailTemplate.businessUnitId) ? new ObjectID(params.emailTemplate.businessUnitId) : null,
-                organization: ObjectID.isValid(params.emailTemplate.organizationId) ? new ObjectID(params.emailTemplate.organizationId) : null,
-                userId: ObjectID.isValid(params.emailTemplate.userId) ? new ObjectID(params.emailTemplate.userId) : null,
+                businessUnit: ObjectId.isValid(params.emailTemplate.businessUnitId) ? new ObjectId(params.emailTemplate.businessUnitId) : null,
+                organization: ObjectId.isValid(params.emailTemplate.organizationId) ? new ObjectId(params.emailTemplate.organizationId) : null,
+                userId: ObjectId.isValid(params.emailTemplate.userId) ? new ObjectId(params.emailTemplate.userId) : null,
                 visiblity: params.emailTemplate.visibility,
                 view: params.emailTemplate.view
             };

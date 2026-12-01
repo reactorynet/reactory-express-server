@@ -275,6 +275,11 @@ check_bun_command(){
 
 ensure_bun(){
   local target_version="${1:-}"
+  # BUN_AUTO_INSTALL=false: never install or upgrade Bun (npm -g or the
+  # bun.sh script, which also edits shell rc files). Hosts that ship their own
+  # Bun, such as the desktop app, set it so a missing Bun is an error instead
+  # of a change to the user's machine.
+  local auto_install="${BUN_AUTO_INSTALL:-true}"
 
   # Prefer a bun that is already resolvable on PATH. Force-prepending
   # $HOME/.bun/bin *before* the check below can shadow a deliberately
@@ -286,7 +291,9 @@ ensure_bun(){
     current_version="$(bun --version 2>/dev/null || echo "")"
     if [[ -n "$target_version" && "$current_version" != "$target_version"* ]]; then
       echo "ℹ️  Bun is installed (${current_version}), but version ${target_version} was requested."
-      if has_command npm; then
+      if [[ "$auto_install" == "false" ]]; then
+        echo "ℹ️  BUN_AUTO_INSTALL=false: keeping the installed version."
+      elif has_command npm; then
         echo "🔄 Installing bun@${target_version} via npm..."
         npm install -g "bun@${target_version}" 2>/dev/null || true
       fi
@@ -303,6 +310,11 @@ ensure_bun(){
       echo "🟩 Bun is ready ($(bun --version 2>/dev/null || echo 'unknown'))"
       return 0
     fi
+  fi
+
+  if [[ "$auto_install" == "false" ]]; then
+    echo -e "${RED}Error: Bun is not on PATH and BUN_AUTO_INSTALL=false, so it will not be installed.${NC}" >&2
+    return 1
   fi
 
   echo "⚠️  Bun not found in PATH. Checking alternative installation methods..."

@@ -22,7 +22,10 @@
         const MongoStore = require('connect-mongo')(session);
         logger.debug('Using mongo store for session');
         return new MongoStore({
-          mongooseConnection,
+          // `connection` from models/mongoose is the mongoose instance that
+          // mongoose.connect() resolves to; connect-mongo needs a Connection
+          // (it calls .once('open')), which is the instance's `.connection`.
+          mongooseConnection: mongooseConnection.connection,
           collection: 'reactory_sessions',
           ttl: 60 * 5,
           autoRemove: 'native',

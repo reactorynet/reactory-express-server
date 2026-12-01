@@ -14,11 +14,11 @@ import { IWorkflowConfig } from "@reactory/server-modules/reactory-core/workflow
 import { IScheduleConfig, IScheduledWorkflow, ISchedulerStats } from "@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler";
 // Re-export types from LifecycleManager for convenience
 export {
-  IWorkflowHistoryFilter,
-  IWorkflowHistoryPagination,
-  IPaginatedWorkflowHistory,
-  IWorkflowHistoryItem,
-  IWorkflowExecutionStats,
+  type IWorkflowHistoryFilter,
+  type IWorkflowHistoryPagination,
+  type IPaginatedWorkflowHistory,
+  type IWorkflowHistoryItem,
+  type IWorkflowExecutionStats,
   WorkflowESStatus,
 };
 
