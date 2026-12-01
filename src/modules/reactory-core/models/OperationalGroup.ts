@@ -1,5 +1,4 @@
 import mongoose, { MongooseDocument } from 'mongoose';
-import { ObjectId } from 'mongodb';
 import { Reactory } from '@reactory/server-core/types/reactory'
 
 const OperationalGroupSchema = new mongoose.Schema({
