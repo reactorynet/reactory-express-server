@@ -852,4 +852,157 @@ describe('WorkflowRunner', () => {
       expect(logged).not.toContain('CONFLICT');
     });
   });
+
+  // ── #169 R2 nit — the CALL SITE, not just the decision ────────────────────
+  // The round-2 review accepted the helper (describeRetentionTimerWindow) as
+  // tested but noted the call site in WorkflowRunner was not: reverting it to
+  // `olderThanDays: days`, or dropping the logger.warn, still passed. These
+  // tests run ONE sweep with a stubbed lifecycle manager and pin both halves of
+  // the call site, plus the B5 invariant that the timer archives rather than
+  // delete-only sweeps.
+  describe('retention timer — window call site (#169 R2)', () => {
+    const originalDays = process.env.WORKFLOW_RETENTION_DAYS;
+    const originalWindow = process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+
+    /**
+     * Run exactly one sweep and wait for it.
+     *
+     * `startRetentionSweeper` schedules the first pass as a 60s setTimeout whose
+     * callback discards the promise (`void runSweep()`), so there is nothing to
+     * await. Capturing that callback is deterministic and needs no fake timers:
+     * invoke it, then flush microtasks until the stubbed service call settles.
+     */
+    const runOneSweep = async (runner: WorkflowRunner): Promise<void> => {
+      const kickoffs: Array<() => void> = [];
+      const setTimeoutSpy = jest
+        .spyOn(global, 'setTimeout')
+        .mockImplementation(((fn: any, ms?: number): any => {
+          if (ms === 60_000) kickoffs.push(fn as () => void);
+          // The fake Timeout needs an explicit return type: with an `any`
+          // contextual type TS7011 fires on the inner arrow.
+          return { unref: (): void => undefined } as any;
+        }) as any);
+
+      try {
+        (runner as any).startRetentionSweeper();
+      } finally {
+        setTimeoutSpy.mockRestore();
+      }
+
+      expect(kickoffs).toHaveLength(1);
+      kickoffs[0]();
+
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+
+    const stubLifecycle = (runner: WorkflowRunner) => {
+      const archiveExpiredInstances = jest.fn(async (_input?: any) => ({
+        success: true,
+        message: 'ok',
+        archived: 0,
+        deleted: 0,
+        hasMore: false,
+        cutoff: new Date().toISOString(),
+      }));
+      const sweepExpiredInstances = jest.fn();
+      (runner as any).lifecycleManager = { archiveExpiredInstances, sweepExpiredInstances };
+      (runner as any).scheduler = { getSchedulesForWorkflow: jest.fn(() => []) };
+      return { archiveExpiredInstances, sweepExpiredInstances };
+    };
+
+    afterEach(() => {
+      if (originalDays === undefined) delete process.env.WORKFLOW_RETENTION_DAYS;
+      else process.env.WORKFLOW_RETENTION_DAYS = originalDays;
+
+      if (originalWindow === undefined) delete process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+      else process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS = originalWindow;
+
+      const timer = (workflowRunner as any).retentionTimer;
+      if (timer) clearInterval(timer);
+      (workflowRunner as any).retentionTimer = undefined;
+      (workflowRunner as any).retentionKickoff = undefined;
+      (workflowRunner as any).retentionRunning = false;
+      (logger as any).warn.mockClear();
+      (logger as any).debug.mockClear();
+    });
+
+    it('passes NO window to the archiver, whatever WORKFLOW_RETENTION_DAYS says', async () => {
+      // The regression: `olderThanDays: days` was clamped UP to the configured
+      // window, moving a 7-day deployment onto 30 days.
+      process.env.WORKFLOW_RETENTION_DAYS = '7';
+      delete process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+
+      const { archiveExpiredInstances } = stubLifecycle(workflowRunner);
+      await runOneSweep(workflowRunner);
+
+      expect(archiveExpiredInstances).toHaveBeenCalledTimes(1);
+      const args = archiveExpiredInstances.mock.calls[0][0] as any;
+      expect(args.olderThanDays).toBeUndefined();
+      expect(args.batchSize).toBe(100);
+      expect(args.maxBatches).toBe(20);
+    });
+
+    it('never falls back to the delete-only sweeper (B5)', async () => {
+      process.env.WORKFLOW_RETENTION_DAYS = '7';
+      delete process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+
+      const { sweepExpiredInstances } = stubLifecycle(workflowRunner);
+      await runOneSweep(workflowRunner);
+
+      // The timer must archive-then-delete. `sweepExpiredInstances` deletes
+      // WITHOUT exporting, so calling it here would silently destroy history.
+      expect(sweepExpiredInstances).not.toHaveBeenCalled();
+    });
+
+    it('logs the warning when the legacy value no longer decides the window', async () => {
+      process.env.WORKFLOW_RETENTION_DAYS = '7';
+      delete process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+
+      stubLifecycle(workflowRunner);
+      await runOneSweep(workflowRunner);
+
+      // Dropping the logger.warn in the call site must fail here: without it the
+      // 7 -> 30 move happens silently, which is the defect R2 fixed.
+      const logged = (logger as any).warn.mock.calls
+        .map((call: any[]) => String(call[0]))
+        .join(' | ');
+      expect(logged).toContain('WORKFLOW_RETENTION_DAYS=7');
+      expect(logged).toContain('30 day(s)');
+      expect(logged).toContain('REACTORY_WORKFLOW_ARCHIVE_DAYS');
+    });
+
+    it('uses the canonical window when it IS set, and still passes no override', async () => {
+      process.env.WORKFLOW_RETENTION_DAYS = '7';
+      process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS = '90';
+
+      const { archiveExpiredInstances } = stubLifecycle(workflowRunner);
+      await runOneSweep(workflowRunner);
+
+      expect((archiveExpiredInstances.mock.calls[0][0] as any).olderThanDays).toBeUndefined();
+      const logged = (logger as any).warn.mock.calls
+        .map((call: any[]) => String(call[0]))
+        .join(' | ');
+      expect(logged).toContain('90 day(s)');
+    });
+
+    it('stays quiet when the legacy value already matches the window', async () => {
+      process.env.WORKFLOW_RETENTION_DAYS = '30';
+      delete process.env.REACTORY_WORKFLOW_ARCHIVE_DAYS;
+
+      stubLifecycle(workflowRunner);
+      await runOneSweep(workflowRunner);
+
+      const logged = (logger as any).warn.mock.calls
+        .map((call: any[]) => String(call[0]))
+        .join(' | ');
+      expect(logged).not.toContain('WORKFLOW_RETENTION_DAYS=');
+      // ...and the effective window is still reported for an operator.
+      const debugged = (logger as any).debug.mock.calls
+        .map((call: any[]) => String(call[0]))
+        .join(' | ');
+      expect(debugged).toContain('30-day window');
+    });
+  });
 });
