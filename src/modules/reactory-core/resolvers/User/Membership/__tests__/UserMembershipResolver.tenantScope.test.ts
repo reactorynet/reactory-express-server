@@ -211,3 +211,50 @@ describe('ReactoryCoreCreateUserForApplication', () => {
     expect(userService.createUserForOrganization).toHaveBeenCalled();
   });
 });
+
+/**
+ * The outer guard must not check the request's partner. These callers hold no
+ * ADMIN there (`hasRole` is false), yet are authorized for the target partner.
+ */
+describe('authority comes from the target partner, not the request partner', () => {
+  const withoutRequestPartnerAdmin = (user: any, target?: any) => {
+    const built = makeContext(user, PARTNER_A, target);
+    built.context.hasRole = jest.fn(() => false);
+    return built;
+  };
+
+  it('lets an administrator of partner B grant a membership in B from a partner A request', async () => {
+    const { context, target } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_B, roles: ['ADMIN'] }]));
+
+    await membershipResolver().createUserMembership(null, { user_id: TARGET_ID, clientId: PARTNER_B, roles: ['USER'] }, context);
+
+    expect(target.save).toHaveBeenCalled();
+    expect(context.hasRole).not.toHaveBeenCalled();
+  });
+
+  it('lets an administrator of partner B remove a B membership from a partner A request', async () => {
+    const target = makeTarget([{ clientId: PARTNER_B, roles: ['USER'] }]);
+    const { context, userService } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_B, roles: ['ADMIN'] }]), target);
+
+    const result = await membershipResolver().removeUserMembership(null, { user_id: TARGET_ID, id: String(target.memberships[0]._id) }, context);
+
+    expect(result.success).toBe(true);
+    expect(userService.removeUserMembership).toHaveBeenCalled();
+  });
+
+  it('lets a system administrator without a request-partner ADMIN membership create users for partner B', async () => {
+    const { context, userService } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_A, roles: ['USER'] }], ['SYSADMIN']));
+
+    await userResolver().ReactoryCoreCreateUserForApplication(null, { input: { email: 'someone@example.com' }, clientId: PARTNER_B, roles: ['USER'] }, context);
+
+    expect(userService.createUserForOrganization).toHaveBeenCalled();
+  });
+
+  it('still refuses a signed-in caller who administers neither partner', async () => {
+    const { context, target } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_A, roles: ['USER'] }]));
+
+    await expect(membershipResolver().createUserMembership(null, { user_id: TARGET_ID, clientId: PARTNER_B, roles: ['USER'] }, context))
+      .rejects.toThrow(/not an administrator of partner/);
+    expect(target.save).not.toHaveBeenCalled();
+  });
+});

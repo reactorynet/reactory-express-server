@@ -405,7 +405,9 @@ class UserResolver {
     return context.getService<Reactory.Service.IReactoryUserService>('core.UserService@1.0.0').deleteUser(id);
   }
 
-  @roles(['ADMIN'])
+  // Authority is checked against `clientId`, not the request's partner, so there
+  // is no `@roles(['ADMIN'])` here: it would reject an administrator of the
+  // target partner. The schema field is `@auth(scope: AUTHENTICATED)`.
   @mutation('ReactoryCoreCreateUserForApplication')
   async ReactoryCoreCreateUserForApplication(
     obj: any,
