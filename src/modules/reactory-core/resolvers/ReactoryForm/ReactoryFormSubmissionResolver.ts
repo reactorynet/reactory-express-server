@@ -5,10 +5,10 @@ import UserModel from '../../models/User';
 import { resolveUserReference } from '@reactory/server-modules/reactory-core/utils/userReferences';
 import type { ReactoryFormSubmissionService } from '../../services/FormSubmission';
 import {
-  ReactoryFormSubmissionConfig,
+  type ReactoryFormSubmissionConfig,
   ReactoryFormSubmissionFilter,
   ReactoryFormSubmissionPaging,
-  ReactoryFormSubmissionResult,
+  type ReactoryFormSubmissionResult,
   ReactoryFormSubmissionSort,
 } from '../../types/FormSubmission';
 

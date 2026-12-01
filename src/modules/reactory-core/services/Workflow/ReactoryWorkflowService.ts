@@ -20,7 +20,7 @@ import {
   IWorkflowQueryOptions,
   IWorkflowRetentionInput,
   IWorkflowRetentionResult,
-  IWorkflowArchiveInput,
+  type IWorkflowArchiveInput,
   IWorkflowArchiveResult,
   IInstanceFilterInput,
   IAuditFilterInput,
