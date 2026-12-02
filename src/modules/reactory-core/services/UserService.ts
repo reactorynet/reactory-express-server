@@ -1065,11 +1065,14 @@ class UserService implements Reactory.Service.IReactoryUserService {
         .sort({ lastName: 1, firstName: 1 })
         .exec() as unknown as Reactory.Models.IUserDocument[];
 
-      // Filter memberships to only include those for the requested client
+      // Filter memberships to only include those for the requested client.
+      // A membership without a clientId (legacy or partially written data)
+      // belongs to no client; skip it rather than failing the whole list.
+      const requestedClientId = clientObjectId.toString();
       users.forEach(user => {
         if (user.memberships) {
-          user.memberships = user.memberships.filter(membership => 
-            membership.clientId.toString() === clientObjectId.toString()
+          user.memberships = user.memberships.filter(membership =>
+            membership?.clientId?.toString() === requestedClientId
           );
         }
       });
