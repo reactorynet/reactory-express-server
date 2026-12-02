@@ -54,6 +54,7 @@ const makeContext = (user: any, partnerId = PARTNER_A, target: any = makeTarget(
   const userService = {
     findUserById: jest.fn(async () => target),
     removeUserMembership: jest.fn(async () => ({ success: true, message: 'Membership removed' })),
+    setMembershipRoles: jest.fn(async (_userId: string, id: string, roles: string[]) => ({ success: true, message: 'Roles updated', payload: { id, roles } })),
     createUserForOrganization: jest.fn(async () => ({ user: { _id: target._id } })),
   };
   const systemService = { getReactoryClient: jest.fn(async (id: string) => ({ _id: id })) };
@@ -256,5 +257,21 @@ describe('authority comes from the target partner, not the request partner', () 
     await expect(membershipResolver().createUserMembership(null, { user_id: TARGET_ID, clientId: PARTNER_B, roles: ['USER'] }, context))
       .rejects.toThrow(/not an administrator of partner/);
     expect(target.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('ReactoryCoreSetRolesForMembership', () => {
+  it('delegates to UserService.setMembershipRoles, which enforces partner authority', async () => {
+    const { context, userService } = makeContext(caller([{ clientId: PARTNER_A, roles: ['ADMIN'] }]));
+    const membershipId = new ObjectId().toHexString();
+
+    const result = await membershipResolver().setRolesForMembership(
+      null,
+      { user_id: TARGET_ID, id: membershipId, roles: ['USER', 'DEVELOPER'] },
+      context,
+    );
+
+    expect(userService.setMembershipRoles).toHaveBeenCalledWith(TARGET_ID, membershipId, ['USER', 'DEVELOPER']);
+    expect(result).toMatchObject({ success: true, payload: { roles: ['USER', 'DEVELOPER'] } });
   });
 });

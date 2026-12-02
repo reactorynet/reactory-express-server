@@ -91,6 +91,21 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
       }
     },
 
+    // Manage: opens the user's profile in admin mode (details and membership roles)
+    {
+      title: 'Manage',
+      field: 'id',
+      width: 80,
+      component: 'core.ApplicationUserManage@1.0.0',
+      propsMap: {
+        'rowData.id': 'userId',
+        'rowData.firstName': 'firstName',
+        'rowData.lastName': 'lastName',
+        'rowData.email': 'email',
+        'formContext.props.applicationId': 'applicationId'
+      }
+    },
+
     // Roles
     {
       title: 'Roles',

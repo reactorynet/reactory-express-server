@@ -89,6 +89,21 @@ class UserMembershipResolver {
     return userService.removeUserMembership(user_id, id);
   }
 
+  // Authority (over the membership's partner, and over platform roles) is
+  // checked by UserService.setMembershipRoles, so a direct service call is
+  // guarded the same way. The schema field is `@auth(scope: AUTHENTICATED)`.
+  @mutation("ReactoryCoreSetRolesForMembership")
+  async setRolesForMembership(
+    obj: any,
+    params: { user_id: string; id: string; roles: string[] },
+    context: Reactory.Server.IReactoryContext
+  ): Promise<Reactory.Models.CoreSimpleResponse> {
+    const userService = context.getService("core.UserService@1.0.0") as Reactory.Service.IReactoryUserService & {
+      setMembershipRoles(userId: string, membershipId: string, roles: string[]): Promise<Reactory.Models.CoreSimpleResponse>;
+    };
+    return userService.setMembershipRoles(params.user_id, params.id, params.roles);
+  }
+
   // Authority is checked against the target `clientId` below, not the request's
   // partner (see removeUserMembership).
   @mutation("ReactoryCoreCreateUserMembership")
