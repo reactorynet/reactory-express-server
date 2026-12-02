@@ -8,6 +8,7 @@ import ApiError, {
   UserValidationError,
 } from "@reactory/server-core/exceptions";
 import User from '@reactory/server-modules/reactory-core/models/User'
+import Organigram from '@reactory/server-modules/reactory-core/models/Organigram';
 import ReactoryClient from '@reactory/server-modules/reactory-core/models/ReactoryClient';
 import Organization from '@reactory/server-modules/reactory-core/models/Organization';
 import Region from '@reactory/server-modules/reactory-core/models/Region';
@@ -242,13 +243,41 @@ class UserService implements Reactory.Service.IReactoryUserService {
     throw new Error("Method not implemented.");
   }
 
-  @roles(["ORG-ADMIN::${arguments[2].id}", "USER::${arguments[0].id}"])
+  /**
+   * Whether the caller may read a user's peers (organigram) in an organization:
+   * the user themselves, a system administrator, or an administrator of a
+   * partner through which the user is a member of that organization.
+   */
+  private async canViewUserPeers(
+    id: string | ObjectId,
+    organizationId: string | ObjectId,
+  ): Promise<boolean> {
+    const caller = this.context.user;
+    if (!caller) return false;
+    if (String(caller._id) === String(id)) return true;
+    if (isSystemAdministrator(caller)) return true;
+    const target = await User.findById(id).exec();
+    const partners = (target?.memberships || [])
+      .filter((m) => m && m.organizationId && String(m.organizationId) === String(organizationId))
+      .map((m) => m.clientId)
+      .filter(Boolean);
+    return partners.some((partnerId) => canAdministerPartner(caller, partnerId));
+  }
+
+  // Authority is checked in the body: the former @roles templates
+  // ("ORG-ADMIN::${arguments[2].id}", "USER::${arguments[0].id}") never
+  // rendered to "true", so every caller, the user included, was refused.
   async getUserPeers(
     id: string | ObjectId,
     organization_id: string | ObjectId
   ): Promise<Reactory.Models.IOrganigramDocument> {
     if (id === null) return null;
     if (organization_id === null) return null;
+    if (!(await this.canViewUserPeers(id, organization_id))) {
+      throw new InsufficientPermissions(
+        `User [${this.context.user?._id?.toString() ?? 'anonymous'}] may not view the peers of user [${String(id)}]`,
+      );
+    }
 
     const key = `${id}::${organization_id}`;
 

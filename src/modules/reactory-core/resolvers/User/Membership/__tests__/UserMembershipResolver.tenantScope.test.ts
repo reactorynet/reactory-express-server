@@ -1,4 +1,5 @@
 import { ObjectId } from 'mongodb';
+import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import UserMembershipResolver from '../UserMembershipResolver';
 import UserResolver from '../../UserResolver';
 import {
@@ -288,5 +289,31 @@ describe('UserMembership.client', () => {
     await expect(membershipResolver().client({ clientId: PARTNER_A, roles: ['USER'] } as any, {}, context))
       .resolves.toEqual({ _id: PARTNER_A });
     expect(systemService.getReactoryClient).toHaveBeenCalledWith(PARTNER_A);
+  });
+});
+
+describe('User.peers', () => {
+  const withPeersService = (getUserPeers: jest.Mock) => ({
+    getService: () => ({ getUserPeers }),
+  });
+  const user = {
+    _id: new ObjectId(TARGET_ID),
+    memberships: [{ clientId: PARTNER_A, organizationId: new ObjectId(), roles: ['USER'] }],
+  };
+
+  it('returns null instead of failing the user when the caller may not see peers', async () => {
+    const getUserPeers = jest.fn(async () => {
+      throw new InsufficientPermissions('may not view the peers');
+    });
+    const refused = withPeersService(getUserPeers);
+    await expect(userResolver().peers(user, {}, refused)).resolves.toBeNull();
+  });
+
+  it('returns the peers when allowed, and rethrows other errors', async () => {
+    const organigram = { peers: [] as unknown[] };
+    const allowed = withPeersService(jest.fn(async () => organigram));
+    await expect(userResolver().peers(user, {}, allowed)).resolves.toBe(organigram);
+    const failing = jest.fn(async () => { throw new Error('database down'); });
+    await expect(userResolver().peers(user, {}, withPeersService(failing))).rejects.toThrow('database down');
   });
 });
