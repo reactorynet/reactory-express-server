@@ -23,6 +23,13 @@ export class ReactoryClientResolver {
     return null;
   }
 
+  /** The schema calls it clientKey; the model stores it as `key`. */
+  @property("ReactoryClient", "clientKey")
+  // eslint-disable-next-line class-methods-use-this
+  clientKey(obj: { key?: string; clientKey?: string } | null) {
+    return obj?.key ?? obj?.clientKey ?? null;
+  }
+
   @property("ReactoryClient", "users")
   async users(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
     const userService = context.getService<Reactory.Service.IReactoryUserService>("core.UserService@1.0.0");
