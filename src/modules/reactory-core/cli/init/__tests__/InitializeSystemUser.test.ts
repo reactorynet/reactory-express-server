@@ -15,6 +15,13 @@ jest.mock('@reactory/server-core/data', () => ({
   ],
 }));
 
+// The definition types `component` as a component (not callable); the CLI
+// itself is a plain async function of (args, context).
+// The base no-unused-vars rule reports parameter names in function types.
+// eslint-disable-next-line no-unused-vars
+type CliFn = (...cli: [string[], unknown]) => Promise<void>;
+const runCli = InitializeSystemUserDefinition.component as unknown as CliFn;
+
 describe('InitializeSystemUser CLI Command', () => {
   const originalEnv = process.env;
   let mockContext: any;
@@ -55,7 +62,7 @@ describe('InitializeSystemUser CLI Command', () => {
   it('should exit with error if email or password env vars are missing', async () => {
     delete process.env.REACTORY_APPLICATION_EMAIL;
 
-    await expect(InitializeSystemUserDefinition.component([], mockContext)).rejects.toThrow(
+    await expect(runCli([], mockContext)).rejects.toThrow(
       'process.exit called'
     );
     expect(mockContext.error).toHaveBeenCalledWith(
@@ -87,7 +94,7 @@ describe('InitializeSystemUser CLI Command', () => {
     };
     (ReactoryUser as unknown as jest.Mock).mockImplementation(() => MockUserInstance);
 
-    await InitializeSystemUserDefinition.component([], mockContext);
+    await runCli([], mockContext);
 
     expect(mockSetPassword).toHaveBeenCalledWith('SystemPassword123!');
     expect(mockAddRole).toHaveBeenCalledWith('client-id-123', 'SYSTEM');
@@ -115,7 +122,7 @@ describe('InitializeSystemUser CLI Command', () => {
       addRole: mockAddRole,
       save: mockSave,
       hasRole: jest.fn().mockReturnValue(false),
-      memberships: [],
+      memberships: [] as unknown[],
     };
 
     (ReactoryClient.findOne as jest.Mock).mockReturnValue({
@@ -126,7 +133,7 @@ describe('InitializeSystemUser CLI Command', () => {
     });
 
     await expect(
-      InitializeSystemUserDefinition.component([], mockContext)
+      runCli([], mockContext)
     ).rejects.toThrow('process.exit called');
 
     expect(mockValidatePassword).toHaveBeenCalledWith('SystemPassword123!');
@@ -143,8 +150,9 @@ describe('InitializeSystemUser CLI Command', () => {
       setPassword: jest.fn(),
       addRole: jest.fn().mockResolvedValue([]),
       save: jest.fn().mockResolvedValue(true),
-      hasRole: jest.fn((clientId: string, role: string) =>
-        hasSystem && clientId === 'client-id-123' && role === 'SYSTEM'),
+      hasRole: jest.fn((clientId: string, role: string) => {
+        return hasSystem && clientId === 'client-id-123' && role === 'SYSTEM';
+      }),
       memberships: [{ clientId: 'client-id-123', roles: ['ADMIN', 'DEVELOPER', 'USER'] }],
     });
 
@@ -153,7 +161,7 @@ describe('InitializeSystemUser CLI Command', () => {
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(mockClient) });
       (ReactoryUser.findOne as jest.Mock)
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(user) });
-      await expect(InitializeSystemUserDefinition.component([], mockContext))
+      await expect(runCli([], mockContext))
         .rejects.toThrow('process.exit called');
       expect(mockExit).toHaveBeenCalledWith(0);
     };
