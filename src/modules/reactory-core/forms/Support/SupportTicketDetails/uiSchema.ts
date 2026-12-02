@@ -34,7 +34,8 @@ const BaseUISchema: Reactory.Schema.IFormUISchema = {
   ticket: {
     'ui:title': null,
     'ui:widget': 'core.SupportTicketDetailPanel@1.0.0',
-    // The panel's contract is `ticket`; the form holds it under `formData`.
+    // ObjectField maps to `ticket`; direct FQN-widget mounting passes
+    // `formData` instead. The panel supports both paths.
     'ui:props-map': {
       formData: 'ticket',
     },
