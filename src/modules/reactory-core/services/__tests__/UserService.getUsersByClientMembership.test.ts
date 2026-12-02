@@ -52,19 +52,18 @@ const UserModel: any = require('@reactory/server-modules/reactory-core/models/Us
 const CLIENT = new ObjectId();
 const OTHER = new ObjectId();
 
-const buildService = (): UserService =>
-  new UserService({} as any, {
-    user: { _id: new ObjectId() },
-    partner: { _id: CLIENT, name: 'reactory' },
-    state: {},
-    log: jest.fn(),
-    debug: jest.fn(),
-    info: jest.fn(),
-    warn: jest.fn(),
-    error: jest.fn(),
-    getService: jest.fn(),
-    hasRole: jest.fn(() => false),
-  } as any);
+const buildService = (): UserService => new UserService({} as any, {
+  user: { _id: new ObjectId() },
+  partner: { _id: CLIENT, name: 'reactory' },
+  state: {},
+  log: jest.fn(),
+  debug: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+  getService: jest.fn(),
+  hasRole: jest.fn(() => false),
+} as any);
 
 const answerFind = (users: any[]) => {
   UserModel.countDocuments.mockResolvedValue(users.length);
