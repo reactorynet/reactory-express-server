@@ -98,6 +98,8 @@ describe('InitializeSystemUser CLI Command', () => {
 
     expect(mockSetPassword).toHaveBeenCalledWith('SystemPassword123!');
     expect(mockAddRole).toHaveBeenCalledWith('client-id-123', 'SYSTEM');
+    // No membership without a client: SYSTEM comes only from addRole on the reactory client.
+    expect(ReactoryUser).toHaveBeenCalledWith(expect.objectContaining({ memberships: [] }));
     expect(mockSave).toHaveBeenCalled();
     expect(mockContext.log).toHaveBeenCalledWith(
       'System user initialized successfully',

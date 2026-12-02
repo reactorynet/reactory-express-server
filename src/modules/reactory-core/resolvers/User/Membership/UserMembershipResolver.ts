@@ -24,7 +24,10 @@ class UserMembershipResolver {
   async client(obj: Reactory.Models.TMembership, 
     params: any,
     context: Reactory.Server.IReactoryContext): Promise<Reactory.Models.TReactoryClient> {
-    if(obj.clientId === null || obj.clientId === undefined) throw new ApiError('Membership object cannot have null error')
+    // A membership with no client (e.g. written by an older system-user
+    // initializer) belongs to no application. The field is nullable, so return
+    // null like organization and businessUnit rather than failing the whole user.
+    if (obj.clientId === null || obj.clientId === undefined) return null;
     const systemService: Reactory.Service.IReactorySystemService = context.getService("core.SystemService@1.0.0");
     return systemService.getReactoryClient(obj.clientId);
   }

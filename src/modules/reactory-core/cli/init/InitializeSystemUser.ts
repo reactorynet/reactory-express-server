@@ -76,9 +76,9 @@ const InitializeSystemUser: InitializeSystemUserCliApp = async (vargs: string[],
     password: "",
     firstName: 'Reactory',
     lastName: 'System',
-    memberships: [{
-      roles: ['SYSTEM'],
-    }],
+    // addRole below creates the SYSTEM membership on the reactory client; a
+    // membership seeded here had no clientId and belonged to no application.
+    memberships: [],
     username: 'reactory',
     salt: strongRandom(16),
     createdAt: new Date(),

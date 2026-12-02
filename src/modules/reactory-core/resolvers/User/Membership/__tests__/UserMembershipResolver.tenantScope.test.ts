@@ -275,3 +275,18 @@ describe('ReactoryCoreSetRolesForMembership', () => {
     expect(result).toMatchObject({ success: true, payload: { roles: ['USER', 'DEVELOPER'] } });
   });
 });
+
+describe('UserMembership.client', () => {
+  it('returns null for a membership without a client instead of failing the user', async () => {
+    const { context } = makeContext(caller([{ clientId: PARTNER_A, roles: ['ADMIN'] }]));
+    await expect(membershipResolver().client({ roles: ['SYSTEM'] } as any, {}, context)).resolves.toBeNull();
+  });
+
+  it('looks up the client of a membership that has one', async () => {
+    const { context, systemService } = makeContext(caller([{ clientId: PARTNER_A, roles: ['ADMIN'] }]));
+
+    await expect(membershipResolver().client({ clientId: PARTNER_A, roles: ['USER'] } as any, {}, context))
+      .resolves.toEqual({ _id: PARTNER_A });
+    expect(systemService.getReactoryClient).toHaveBeenCalledWith(PARTNER_A);
+  });
+});
