@@ -114,6 +114,7 @@ describe('InitializeSystemUser CLI Command', () => {
       setPassword: mockSetPassword,
       addRole: mockAddRole,
       save: mockSave,
+      hasRole: jest.fn().mockReturnValue(false),
       memberships: [],
     };
 
@@ -132,5 +133,43 @@ describe('InitializeSystemUser CLI Command', () => {
     expect(mockSetPassword).toHaveBeenCalledWith('SystemPassword123!');
     expect(mockAddRole).toHaveBeenCalledWith('client-id-123', 'SYSTEM');
     expect(mockExit).toHaveBeenCalledWith(0);
+  });
+
+  describe('an existing system user with memberships', () => {
+    const mockClient = { _id: { toString: () => 'client-id-123' }, key: 'reactory' };
+
+    const existingUserWith = (hasSystem: boolean) => ({
+      validatePassword: jest.fn().mockResolvedValue(true),
+      setPassword: jest.fn(),
+      addRole: jest.fn().mockResolvedValue([]),
+      save: jest.fn().mockResolvedValue(true),
+      hasRole: jest.fn((clientId: string, role: string) =>
+        hasSystem && clientId === 'client-id-123' && role === 'SYSTEM'),
+      memberships: [{ clientId: 'client-id-123', roles: ['ADMIN', 'DEVELOPER', 'USER'] }],
+    });
+
+    const run = async (user: ReturnType<typeof existingUserWith>) => {
+      (ReactoryClient.findOne as jest.Mock)
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue(mockClient) });
+      (ReactoryUser.findOne as jest.Mock)
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue(user) });
+      await expect(InitializeSystemUserDefinition.component([], mockContext))
+        .rejects.toThrow('process.exit called');
+      expect(mockExit).toHaveBeenCalledWith(0);
+    };
+
+    it('adds SYSTEM on the reactory client when it is missing', async () => {
+      const user = existingUserWith(false);
+      await run(user);
+      expect(user.hasRole).toHaveBeenCalledWith('client-id-123', 'SYSTEM');
+      expect(user.addRole).toHaveBeenCalledWith('client-id-123', 'SYSTEM');
+    });
+
+    it('leaves the roles alone when SYSTEM is already there', async () => {
+      const user = existingUserWith(true);
+      await run(user);
+      expect(user.addRole).not.toHaveBeenCalled();
+      expect(user.save).toHaveBeenCalled();
+    });
   });
 });

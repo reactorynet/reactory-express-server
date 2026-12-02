@@ -57,9 +57,13 @@ const InitializeSystemUser: InitializeSystemUserCliApp = async (vargs: string[],
       log('System user password is already correct', {}, 'info');
     }
     
+    // Ensure SYSTEM on the reactory client even when the user already has
+    // memberships (e.g. after the client record was recreated), as
+    // UserService.initializeSystemUser does at startup.
     user.memberships = user.memberships || [];
-    if (user.memberships.length === 0) {
+    if (!user.hasRole(reactoryClient._id.toString(), 'SYSTEM')) {
       await user.addRole(reactoryClient._id.toString(), 'SYSTEM');
+      log('Added the SYSTEM role on the reactory client', {}, 'info');
     } else {
       await user.save();
     }
