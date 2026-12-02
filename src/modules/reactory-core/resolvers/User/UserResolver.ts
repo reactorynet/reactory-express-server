@@ -116,7 +116,14 @@ class UserResolver {
   @property('User', 'peers')
   async peers(usr: Reactory.Models.IUserDocument, args: any, context: Reactory.Server.IReactoryContext) {
     if (usr && usr?.memberships?.length > 0 && usr.memberships[0]?.organizationId) {
-      return context.getService<Reactory.Service.IReactoryUserService>('core.UserService@1.0.0').getUserPeers(usr._id, usr.memberships[0]?.organizationId);
+      try {
+        return await context.getService<Reactory.Service.IReactoryUserService>('core.UserService@1.0.0').getUserPeers(usr._id, usr.memberships[0]?.organizationId);
+      } catch (error) {
+        // peers is nullable; a caller who may not see them still gets the rest
+        // of the user (e.g. an admin opening someone's profile).
+        if (error instanceof InsufficientPermissions) return null;
+        throw error;
+      }
     }
     return null;
   }
