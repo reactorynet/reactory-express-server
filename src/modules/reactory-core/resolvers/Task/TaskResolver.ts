@@ -5,6 +5,7 @@ import { resolver, property, query, mutation } from '@reactory/server-core/model
 import TaskModel, { ITaskDocument } from '../../models/Task';
 import { IReactoryWorkflowService } from '../../services/Workflow/types';
 import { TASK_COMPLETED_EVENT } from '../../workflow/YamlFlow/steps/core/UserActivityStep';
+import { assertWorkflowTaskAccess } from './taskAccess';
 
 const getWorkflowService = (context: Reactory.Server.IReactoryContext): IReactoryWorkflowService => {
   return context.getService('core.ReactoryWorkflowService@1.0.0') as IReactoryWorkflowService;
@@ -101,7 +102,11 @@ class TaskResolver {
     context: Reactory.Server.IReactoryContext
   ) {
     if (!params.id) return null;
-    return TaskModel.findById(params.id).exec();
+    const task = await TaskModel.findById(params.id).exec();
+    if (!task) return null;
+    // Only the task's own user, or a workflow admin of the instance's client.
+    await assertWorkflowTaskAccess(task, context, 'read');
+    return task;
   }
 
   // MUTATIONS
@@ -196,6 +201,18 @@ class TaskResolver {
         message: `Task not found with ID: ${params.taskId}`,
         task: null,
       };
+    }
+
+    // Only the task's own user, or a workflow admin of the instance's client, may
+    // complete it. Checked before anything is written or published.
+    const grant = await assertWorkflowTaskAccess(task, context, 'complete');
+    if (grant === 'client_admin') {
+      context.log(
+        `Task ${task._id.toString()} completed by a workflow admin on behalf of its assignee`,
+        { taskId: task._id.toString(), instanceId: task.instanceId, assignee: task.user ? String(task.user) : undefined },
+        'info',
+        'TaskResolver',
+      );
     }
 
     // Mark task as completed. `completedBy` is taken from the AUTHENTICATED context,
