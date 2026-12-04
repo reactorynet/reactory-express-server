@@ -243,7 +243,7 @@
     "uuid": "10.0.0",
     "winston": "3.13.0",
     "winston-daily-rotate-file": "5.0.0",
-    "ws": "8.18.0",
+    "ws": "8.23.0",
     "zip-folder": "^1.0.0",
     "zod": "3.24.2"
   },
