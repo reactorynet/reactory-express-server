@@ -48,7 +48,8 @@ import {
   engineWorkflowId,
   applyYamlInputDefaults,
 } from '../YamlFlow/YamlFlowBuilder';
-import { configureYamlFlowRuntime } from '../YamlFlow/execution/YamlFlowRuntime';
+import { configureYamlFlowRuntime, type WorkflowIdentity } from '../YamlFlow/execution/YamlFlowRuntime';
+import { resolveIdentityOverride, userIdOf } from '../YamlFlow/execution/WorkflowIdentity';
 import { finalizeInstanceIfTerminal } from '../YamlFlow/execution/YamlStepBody';
 import {
   WorkflowInstanceLifecycleRecorder,
@@ -1178,7 +1179,7 @@ export class WorkflowRunner {
    * Start a specific workflow with enhanced error handling.
    * Routes YAML workflows to YamlWorkflowExecutor and CODE workflows to the workflow-es host.
    */
-  public async startWorkflow(id: string, version: string, data: any, context?: Reactory.Server.IReactoryContext, identity?: { userEmail?: string; partnerKey?: string }): Promise<any> {
+  public async startWorkflow(id: string, version: string, data: any, context?: Reactory.Server.IReactoryContext, identity?: WorkflowIdentity): Promise<any> {
     // Check if this is a YAML workflow
     const workflow = this.state.workflows.find(w => {
       const workflowId = `${w.nameSpace}.${w.name}@${w.version}`;
@@ -1291,20 +1292,27 @@ export class WorkflowRunner {
     definition: YamlWorkflowDefinition,
     input: any,
     ctx: Reactory.Server.IReactoryContext,
-    identityOverride?: { userEmail?: string; partnerKey?: string },
+    identityOverride?: WorkflowIdentity,
   ): Record<string, any> {
+    // The user comes either wholly from the override or wholly from the start
+    // context, so an override's email is never paired with the caller's id.
+    const overrideNamesUser = !!(identityOverride?.userId || identityOverride?.userEmail);
+    const startUser: any = ctx?.user;
     return {
       inputs: applyYamlInputDefaults(definition.inputs as any, input),
       variables: {},
       stepResults: {},
       env: {},
       outputs: {},
-      // `identityOverride` (e.g. a schedule's `runAs` user) wins over the start
-      // context. Every step rebuilds its Reactory context from this identity via
-      // createWorkflowContext(), so services, role checks and AI agent tools all
-      // execute as that user. Falls back to the start-context user when absent.
+      // `identityOverride` (e.g. a schedule's `runAs` user, resolved to an id by
+      // startYamlWorkflow) wins over the start context. Every step rebuilds its
+      // Reactory context from this identity via createWorkflowContext(), so
+      // services, role checks and AI agent tools all execute as that user, and a
+      // step whose user is missing or deleted fails. `userId` is authoritative;
+      // `userEmail` is kept for display and for older readers.
       __identity: {
-        userEmail: identityOverride?.userEmail || (ctx?.user as any)?.email,
+        userId: overrideNamesUser ? identityOverride?.userId : userIdOf(startUser),
+        userEmail: overrideNamesUser ? identityOverride?.userEmail : startUser?.email,
         partnerKey: identityOverride?.partnerKey || (ctx?.partner as any)?.key,
       },
       __workflow: {
@@ -1329,11 +1337,15 @@ export class WorkflowRunner {
     workflow: IWorkflow,
     data: any,
     context?: Reactory.Server.IReactoryContext,
-    identityOverride?: { userEmail?: string; partnerKey?: string },
+    identityOverride?: WorkflowIdentity,
   ): Promise<string> {
     if (!this.state.host) {
       throw new Error('Workflow host not initialized');
     }
+    // Resolve an override's email to a user once, here, so every step loads the
+    // user by id. A user that does not exist or is deleted refuses the start
+    // (WorkflowIdentityError) and no instance is created.
+    const resolvedOverride = await resolveIdentityOverride(identityOverride);
     const definition = this.resolveYamlDefinition(workflow);
     this.registerYamlWorkflowOnHost(workflow, this.state.host);
 
@@ -1350,7 +1362,7 @@ export class WorkflowRunner {
       data && typeof data === 'object' && !Array.isArray(data) && data.input !== undefined
         ? data.input
         : data;
-    const tdata = this.buildYamlWorkflowData(definition, payload, ctx, identityOverride);
+    const tdata = this.buildYamlWorkflowData(definition, payload, ctx, resolvedOverride);
 
     const instanceId = await this.state.host.startWorkflow(engineId, version, tdata, tenantId);
     logger.info(`YAML workflow ${engineId} started via engine (instance: ${instanceId})`);
