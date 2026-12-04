@@ -13,8 +13,13 @@
  *   `props.platformDefault`, else the `REACTORY_WORKFLOW_PLATFORM_ACCESS`
  *   environment variable, else `legacy-open`. Values: `legacy-open`,
  *   `restricted`. An unrecognised value means `restricted`.
- * - D5, how the locks combine: `props.lockRule`, else
- *   `allLocksOnOneMembership`.
+ * - D5, how the locks combine: `props.lockRule`, else `allLocksAtOneScope`.
+ *
+ * The policy has no database access. Where a lock needs the organisation of a
+ * business unit the caller does not belong to (a role or organisation lock
+ * combined with a business unit lock), `can`, `assert`, `explain` and
+ * `filter` look it up first and cache it on the service instance. `decide`
+ * does not: it uses what is cached, and an unknown organisation fails closed.
  *
  * Typical use:
  *
@@ -25,8 +30,14 @@
 import Reactory from '@reactorynet/reactory-core';
 import { service } from '@reactory/server-core/application/decorators/service';
 import { InsufficientPermissions } from '@reactory/server-core/exceptions';
-import { evaluateAccess, resolvePlatformDefault, type IResolvedPlatformDefault } from './policy';
-import { resolveWorkflowPrincipal, type WorkflowTeamLookup } from './principal';
+import { businessUnitsNeedingOrganization, evaluateAccess, resolvePlatformDefault, type IResolvedPlatformDefault } from './policy';
+import {
+  findBusinessUnitOrganizations,
+  resolveWorkflowPrincipal,
+  type WorkflowBusinessUnitLookup,
+  type WorkflowBusinessUnitOrganizationLookup,
+  type WorkflowTeamLookup,
+} from './principal';
 import type {
   IWorkflowAccessDecision,
   IWorkflowAccessPolicyOptions,
@@ -42,10 +53,14 @@ export const WORKFLOW_ACCESS_SERVICE_ID = 'core.WorkflowAccessService@1.0.0';
 export interface IWorkflowAccessServiceProps extends Partial<Reactory.Service.IReactoryServiceProps> {
   /** Decision D8. Overrides the environment variable. */
   platformDefault?: WorkflowPlatformDefault | string;
-  /** Decision D5. Overrides `allLocksOnOneMembership`. */
+  /** Decision D5. Overrides `allLocksAtOneScope`. */
   lockRule?: WorkflowLockRule;
   /** Replaces the `Team.members` query. */
   findTeamIds?: WorkflowTeamLookup;
+  /** Replaces the `BusinessUnit.members` query. */
+  findBusinessUnits?: WorkflowBusinessUnitLookup;
+  /** Replaces the query for the organisation of named business units. */
+  findBusinessUnitOrganizations?: WorkflowBusinessUnitOrganizationLookup;
 }
 
 @service({
@@ -73,6 +88,9 @@ export class WorkflowAccessService {
   /** The principal for the current context, resolved once. */
   private principalPromise: Promise<IWorkflowPrincipal> | null = null;
 
+  /** Organisation of business units named by resources (null: not found). */
+  private readonly businessUnitOrganizations: Record<string, string | null> = {};
+
   constructor(props: IWorkflowAccessServiceProps, context: Reactory.Server.IReactoryContext) {
     this.props = props || {};
     this.context = context;
@@ -99,13 +117,17 @@ export class WorkflowAccessService {
     return {
       platformDefault: this.platformDefaultSetting.value,
       lockRule: this.props.lockRule,
+      businessUnitOrganizations: this.businessUnitOrganizations,
     };
   }
 
   /** The principal of the current execution context, resolved once per context. */
   getPrincipal(): Promise<IWorkflowPrincipal> {
     if (!this.principalPromise) {
-      this.principalPromise = resolveWorkflowPrincipal(this.context, { findTeamIds: this.props.findTeamIds })
+      this.principalPromise = resolveWorkflowPrincipal(this.context, {
+        findTeamIds: this.props.findTeamIds,
+        findBusinessUnits: this.props.findBusinessUnits,
+      })
         .catch((error) => {
           this.principalPromise = null;
           throw error;
@@ -114,7 +136,41 @@ export class WorkflowAccessService {
     return this.principalPromise;
   }
 
-  /** The decision for a principal that is already resolved. Synchronous and pure. */
+  /**
+   * Looks up the organisation of the business units these resources name that
+   * the lock rule needs and the principal does not know, in one query. A
+   * failed lookup caches nothing, so those units stay unknown (fail closed).
+   */
+  private async prepare(resources: WorkflowAccessResource[], principal: IWorkflowPrincipal): Promise<void> {
+    const missing = new Set<string>();
+    resources.forEach((resource) => {
+      if (resource?.kind !== 'workflow') return;
+      businessUnitsNeedingOrganization(principal, resource.access).forEach((businessUnitId) => {
+        if (!(businessUnitId in this.businessUnitOrganizations)) missing.add(businessUnitId);
+      });
+    });
+    if (missing.size === 0) return;
+
+    const ids = Array.from(missing);
+    const lookup = this.props.findBusinessUnitOrganizations ?? findBusinessUnitOrganizations;
+    try {
+      const found = await lookup(ids);
+      ids.forEach((businessUnitId) => {
+        const organizationId = found?.[businessUnitId];
+        this.businessUnitOrganizations[businessUnitId] = organizationId ? String(organizationId) : null;
+      });
+    } catch (error) {
+      this.log('warn', 'Business unit lookup failed; locks that need a unit\'s organisation fail closed for this request', {
+        businessUnitIds: ids,
+        error: (error as Error)?.message,
+      });
+    }
+  }
+
+  /**
+   * The decision for a principal that is already resolved. Synchronous and
+   * pure: it uses only business unit organisations already looked up.
+   */
   decide(
     permission: WorkflowPermission,
     resource: WorkflowAccessResource,
@@ -129,7 +185,9 @@ export class WorkflowAccessService {
     resource: WorkflowAccessResource,
     principal?: IWorkflowPrincipal,
   ): Promise<IWorkflowAccessDecision> {
-    return this.decide(permission, resource, principal ?? await this.getPrincipal());
+    const resolved = principal ?? await this.getPrincipal();
+    await this.prepare([resource], resolved);
+    return this.decide(permission, resource, resolved);
   }
 
   /** Whether the principal (default: the current context's) may do `permission` to `resource`. */
@@ -151,6 +209,7 @@ export class WorkflowAccessService {
     principal?: IWorkflowPrincipal,
   ): Promise<IWorkflowAccessDecision> {
     const resolved = principal ?? await this.getPrincipal();
+    await this.prepare([resource], resolved);
     const decision = this.decide(permission, resource, resolved);
     if (decision.allowed) return decision;
 
@@ -173,7 +232,8 @@ export class WorkflowAccessService {
 
   /**
    * Keeps the items the principal may do `permission` to. Without `toResource`
-   * the items must themselves be resources. The principal is resolved once.
+   * the items must themselves be resources. The principal is resolved once,
+   * and business unit organisations are looked up in one query for all items.
    */
   async filter<T>(
     permission: WorkflowPermission,
@@ -184,7 +244,9 @@ export class WorkflowAccessService {
     if (!Array.isArray(items) || items.length === 0) return [];
     const resolved = principal ?? await this.getPrincipal();
     const describe = toResource ?? ((item: T) => item as unknown as WorkflowAccessResource);
-    return items.filter((item) => this.decide(permission, describe(item), resolved).allowed);
+    const resources = items.map((item) => describe(item));
+    await this.prepare(resources, resolved);
+    return items.filter((_item, index) => this.decide(permission, resources[index], resolved).allowed);
   }
 
   // ── Service lifecycle ─────────────────────────────────────────────────────

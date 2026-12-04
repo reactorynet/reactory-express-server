@@ -15,20 +15,49 @@
  * of one client an ADMIN of every client. Only the platform roles (`SYSADMIN`,
  * `SYSTEM`) are read from the user document.
  *
- * Team membership is read from `Team.members`, not `User.teamMemberships`,
- * which can be stale.
+ * Where the user belongs is read from more than memberships:
+ *
+ * - Teams from `Team.members`, not `User.teamMemberships`, which can be stale.
+ * - Business units from enabled memberships and from `BusinessUnit.members`:
+ *   the admin action that adds a user to a unit writes only that list. That
+ *   list has no client, so a unit found there counts in every client the user
+ *   acts in; the workflow's `clients` boundary is what limits it.
+ *
+ * A failed team or business unit lookup grants nothing from that source.
  */
 import { ObjectId } from 'mongodb';
 import Team from '@reactory/server-modules/reactory-core/models/Team';
+import BusinessUnit from '@reactory/server-modules/reactory-core/models/BusinessUnit';
 import { PLATFORM_ROLES } from '@reactory/server-modules/reactory-core/utils/platformRoles';
-import type { IWorkflowPrincipal, IWorkflowPrincipalMembership } from './types';
+import type {
+  IWorkflowPrincipal,
+  IWorkflowPrincipalBusinessUnit,
+  IWorkflowPrincipalMembership,
+} from './types';
 
 /** Looks up the ids of the teams a user belongs to. */
 export type WorkflowTeamLookup = (userId: string) => Promise<string[]>;
 
+/** Looks up the business units whose `members` list the user. */
+export type WorkflowBusinessUnitLookup = (userId: string) => Promise<IWorkflowPrincipalBusinessUnit[]>;
+
+/** Looks up the organisation of each business unit id (null: not found). */
+export type WorkflowBusinessUnitOrganizationLookup = (
+  businessUnitIds: string[],
+) => Promise<Record<string, string | null>>;
+
 export interface IResolveWorkflowPrincipalOptions {
   /** Replaces the `Team.members` query, for tests and for callers that already have the ids. */
   findTeamIds?: WorkflowTeamLookup;
+  /** Replaces the `BusinessUnit.members` query. */
+  findBusinessUnits?: WorkflowBusinessUnitLookup;
+}
+
+export interface IWorkflowPrincipalExtras {
+  /** Team ids, from `Team.members`. */
+  teamIds?: string[];
+  /** Business units whose `members` list the user, with their organisation. */
+  businessUnits?: IWorkflowPrincipalBusinessUnit[];
 }
 
 /** Normalises an id that may be a string, an ObjectId or a populated document. */
@@ -70,6 +99,39 @@ export const enabledMembershipsInClient = (
     }));
 };
 
+/**
+ * The business units the user belongs to, one entry per unit.
+ *
+ * Units from `BusinessUnit.members` carry the unit document's organisation,
+ * which wins over the organisation written on a membership; a membership
+ * fills it in when the document's is unknown.
+ */
+export const mergeBusinessUnits = (
+  memberships: IWorkflowPrincipalMembership[],
+  listed: IWorkflowPrincipalBusinessUnit[] = [],
+): IWorkflowPrincipalBusinessUnit[] => {
+  const units = new Map<string, IWorkflowPrincipalBusinessUnit>();
+
+  listed.forEach((unit) => {
+    const businessUnitId = idOf(unit?.businessUnitId);
+    if (!businessUnitId) return;
+    const organizationId = idOf(unit.organizationId);
+    const known = units.get(businessUnitId);
+    units.set(businessUnitId, { businessUnitId, organizationId: known?.organizationId ?? organizationId });
+  });
+
+  memberships.forEach((membership) => {
+    if (!membership.businessUnitId) return;
+    const known = units.get(membership.businessUnitId);
+    units.set(membership.businessUnitId, {
+      businessUnitId: membership.businessUnitId,
+      organizationId: known?.organizationId ?? membership.organizationId,
+    });
+  });
+
+  return Array.from(units.values());
+};
+
 /** Whether some membership at exactly this scope holds `role`. */
 export const holdsRoleAt = (
   memberships: IWorkflowPrincipalMembership[],
@@ -83,11 +145,11 @@ export const holdsRoleAt = (
 
 /**
  * Whether `role` is held at this scope or at a wider scope of the same client,
- * following `User.hasRole`:
+ * as `User.hasRole(clientId, role, organizationId, businessUnitId)` answers it:
  *
- * - at (organisation, business unit) itself;
- * - at (organisation, none) when both are given;
- * - at (none, none), the client level, when either is given.
+ * - at the business unit itself (matched by unit id, which is unique);
+ * - at the organisation, with no business unit;
+ * - at the client level, with neither.
  *
  * Callers pass memberships that are already limited to one client and to
  * enabled ones (see `enabledMembershipsInClient`).
@@ -98,10 +160,10 @@ export const holdsRole = (
   organizationId: string | null = null,
   businessUnitId: string | null = null,
 ): boolean => {
-  if (holdsRoleAt(memberships, role, organizationId, businessUnitId)) return true;
-  if (organizationId && businessUnitId && holdsRoleAt(memberships, role, organizationId, null)) return true;
-  if ((organizationId || businessUnitId) && holdsRoleAt(memberships, role, null, null)) return true;
-  return false;
+  if (businessUnitId && memberships.some((membership) =>
+    membership.businessUnitId === businessUnitId && membership.roles.includes(role))) return true;
+  if (organizationId && holdsRoleAt(memberships, role, organizationId, null)) return true;
+  return holdsRoleAt(memberships, role, null, null);
 };
 
 /** Whether `role` is held at the client level (no organisation, no business unit). */
@@ -121,7 +183,7 @@ export const platformRolesOf = (user: { roles?: unknown } | null | undefined): s
 export const buildWorkflowPrincipal = (
   user: { _id?: unknown; id?: unknown; memberships?: unknown; roles?: unknown } | null | undefined,
   partner: { _id?: unknown; key?: unknown } | null | undefined,
-  teamIds: string[] = [],
+  extras: IWorkflowPrincipalExtras = {},
 ): IWorkflowPrincipal => {
   const userId = user ? idOf(user._id ?? user.id) : null;
   const clientId = partner ? idOf(partner._id) : null;
@@ -135,20 +197,27 @@ export const buildWorkflowPrincipal = (
       clientId,
       clientKey,
       memberships: [],
+      businessUnits: [],
       teamIds: [],
       platformRoles: [],
     };
   }
 
+  const memberships = enabledMembershipsInClient(user, clientId);
+  const teamIds = (extras.teamIds || []).map((teamId) => idOf(teamId)).filter((teamId): teamId is string => !!teamId);
+
   return {
     userId,
     clientId,
     clientKey,
-    memberships: enabledMembershipsInClient(user, clientId),
-    teamIds: Array.from(new Set(teamIds.map((teamId) => idOf(teamId)).filter((teamId): teamId is string => !!teamId))),
+    memberships,
+    businessUnits: mergeBusinessUnits(memberships, extras.businessUnits || []),
+    teamIds: Array.from(new Set(teamIds)),
     platformRoles: platformRolesOf(user),
   };
 };
+
+// ── database lookups ────────────────────────────────────────────────────────
 
 /** Default team lookup: non-deleted teams whose `members` contain the user. */
 export const findTeamIdsForUser: WorkflowTeamLookup = async (userId: string): Promise<string[]> => {
@@ -160,11 +229,60 @@ export const findTeamIdsForUser: WorkflowTeamLookup = async (userId: string): Pr
   return (teams || []).map((team) => idOf(team._id)).filter((teamId): teamId is string => !!teamId);
 };
 
+/** Default business unit lookup: non-deleted units whose `members` contain the user. */
+export const findBusinessUnitsForUser: WorkflowBusinessUnitLookup = async (
+  userId: string,
+): Promise<IWorkflowPrincipalBusinessUnit[]> => {
+  if (!ObjectId.isValid(userId)) return [];
+  const units: Array<{ _id: unknown; organization?: unknown }> = await BusinessUnit.find({
+    members: new ObjectId(userId),
+    deleted: { $ne: true },
+  }).select('_id organization').lean().then();
+  return (units || [])
+    .map((unit) => ({ businessUnitId: idOf(unit._id), organizationId: idOf(unit.organization) }))
+    .filter((unit): unit is IWorkflowPrincipalBusinessUnit => !!unit.businessUnitId);
+};
+
+/**
+ * Default lookup of the organisation of business units, for units named by a
+ * resource that the principal does not belong to. Deleted or missing units
+ * map to null.
+ */
+export const findBusinessUnitOrganizations: WorkflowBusinessUnitOrganizationLookup = async (
+  businessUnitIds: string[],
+): Promise<Record<string, string | null>> => {
+  const result: Record<string, string | null> = {};
+  const valid = businessUnitIds.filter((businessUnitId) => {
+    result[businessUnitId] = null;
+    return ObjectId.isValid(businessUnitId);
+  });
+  if (valid.length === 0) return result;
+
+  const units: Array<{ _id: unknown; organization?: unknown }> = await BusinessUnit.find({
+    _id: { $in: valid.map((businessUnitId) => new ObjectId(businessUnitId)) },
+    deleted: { $ne: true },
+  }).select('_id organization').lean().then();
+  (units || []).forEach((unit) => {
+    const businessUnitId = idOf(unit._id);
+    if (businessUnitId) result[businessUnitId] = idOf(unit.organization);
+  });
+  return result;
+};
+
+const warnOnContext = (context: Reactory.Server.IReactoryContext, message: string, error: unknown): void => {
+  try {
+    context?.warn?.(message, { error: (error as Error)?.message });
+  } catch {
+    /* logging must never break an access check */
+  }
+};
+
 /**
  * Resolves the principal for the user and client of a Reactory context.
  *
- * When the team lookup fails the principal has no teams, so team grants fail
- * closed; the failure is logged on the context.
+ * When a team or business unit lookup fails, that source contributes nothing
+ * (membership-derived business units still count) and the failure is logged
+ * on the context.
  */
 export const resolveWorkflowPrincipal = async (
   context: Reactory.Server.IReactoryContext,
@@ -175,20 +293,21 @@ export const resolveWorkflowPrincipal = async (
   const principal = buildWorkflowPrincipal(user, partner);
   if (!principal.userId) return principal;
 
+  const userId = principal.userId;
   const findTeamIds = options.findTeamIds ?? findTeamIdsForUser;
-  let teamIds: string[] = [];
-  try {
-    teamIds = await findTeamIds(principal.userId);
-  } catch (error) {
-    try {
-      context?.warn?.(
-        `[WorkflowAccess] Team lookup failed for user ${principal.userId}; team grants are ignored for this request`,
-        { error: (error as Error)?.message },
-      );
-    } catch {
-      /* logging must never break an access check */
-    }
-  }
+  const findBusinessUnits = options.findBusinessUnits ?? findBusinessUnitsForUser;
 
-  return buildWorkflowPrincipal(user, partner, teamIds);
+  // Promise.resolve().then(...) also turns a synchronous throw into a rejection.
+  const [teamIds, businessUnits] = await Promise.all([
+    Promise.resolve().then(() => findTeamIds(userId)).catch((error: unknown) => {
+      warnOnContext(context, `[WorkflowAccess] Team lookup failed for user ${userId}; team grants are ignored for this request`, error);
+      return [] as string[];
+    }),
+    Promise.resolve().then(() => findBusinessUnits(userId)).catch((error: unknown) => {
+      warnOnContext(context, `[WorkflowAccess] Business unit lookup failed for user ${userId}; only memberships place the user in business units for this request`, error);
+      return [] as IWorkflowPrincipalBusinessUnit[];
+    }),
+  ]);
+
+  return buildWorkflowPrincipal(user, partner, { teamIds, businessUnits });
 };

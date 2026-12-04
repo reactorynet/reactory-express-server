@@ -33,6 +33,7 @@ import type {
   IWorkflowAccessPolicyOptions,
   IWorkflowAccessResource,
   IWorkflowInstanceAccessResource,
+  IWorkflowLockContext,
   IWorkflowPrincipal,
   IWorkflowScheduleAccessResource,
   WorkflowAccessResource,
@@ -123,35 +124,98 @@ export const matchesPeople = (principal: IWorkflowPrincipal, access: IWorkflowAc
   return principal.teamIds.some((teamId) => teams.includes(teamId));
 };
 
+/** The organisation of a business unit the principal belongs to, if known. */
+export const organizationOfPrincipalBusinessUnit = (
+  principal: IWorkflowPrincipal,
+  businessUnitId: string,
+): string | null =>
+  principal.businessUnits.find((unit) => unit.businessUnitId === businessUnitId)?.organizationId ?? null;
+
+/** A scope the locks name: a business unit, an organisation, or the client (both null). */
+interface ILockScope {
+  organizationId: string | null;
+  businessUnitId: string | null;
+}
+
+/** Whether the principal belongs to the scope (used when no role is locked). */
+const isMemberOf = (principal: IWorkflowPrincipal, scope: ILockScope): boolean => {
+  if (scope.businessUnitId) {
+    return principal.businessUnits.some((unit) => unit.businessUnitId === scope.businessUnitId);
+  }
+  if (scope.organizationId) {
+    return principal.memberships.some((membership) => membership.organizationId === scope.organizationId)
+      || principal.businessUnits.some((unit) => unit.organizationId === scope.organizationId);
+  }
+  return false;
+};
+
 /**
- * Decision D5 (recommended rule): every lock that is set must be satisfied by
- * the same enabled membership of the current client.
+ * Decision D5 (recommended rule): the locks name one scope, and every lock
+ * that is set must hold there.
  *
- * - `organizations`: the membership's organisation is listed.
- * - `businessUnits`: the membership's business unit is listed.
- * - `roles`: a listed role is held at the membership's scope or wider, as in
- *   `User.hasRole`.
+ * The scopes the locks name:
+ * - business units set: each listed unit, with its organisation; when
+ *   organisations are set too, only units that belong to a listed
+ *   organisation (a unit whose organisation is unknown does not qualify);
+ * - else organisations set: each listed organisation;
+ * - else (roles only): the client.
+ *
+ * With `roles` set, a listed role must be held at one of those scopes or
+ * wider, which is `User.hasRole(clientId, role, organizationId,
+ * businessUnitId)` on enabled memberships: roles only means client level; with
+ * organisations, a listed organisation or the client (no membership in the
+ * organisation needed); with business units, a listed unit, that unit's
+ * organisation, or the client.
+ *
+ * Without `roles`, the principal must belong to one of those scopes: be in a
+ * listed business unit (from a membership or `BusinessUnit.members`), or in a
+ * listed organisation (a membership there, at any level, or a business unit of
+ * it).
  *
  * Keep this the only place that knows how locks combine, so the rule can be
  * swapped (`IWorkflowAccessPolicyOptions.lockRule`).
  */
-export const allLocksOnOneMembership: WorkflowLockRule = (principal, access) => {
+export const allLocksAtOneScope: WorkflowLockRule = (principal, access, context) => {
   const organizations = listOf(access.organizations);
   const businessUnits = listOf(access.businessUnits);
   const roles = listOf(access.roles);
   if (organizations.length === 0 && businessUnits.length === 0 && roles.length === 0) return false;
 
-  return principal.memberships.some((membership) => {
-    if (organizations.length > 0
-      && (!membership.organizationId || !organizations.includes(membership.organizationId))) return false;
-    if (businessUnits.length > 0
-      && (!membership.businessUnitId || !businessUnits.includes(membership.businessUnitId))) return false;
-    if (roles.length > 0
-      && !roles.some((role) => holdsRole(
-        principal.memberships, role, membership.organizationId, membership.businessUnitId,
-      ))) return false;
-    return true;
-  });
+  const organizationOf = context?.organizationOfBusinessUnit
+    ?? ((businessUnitId: string) => organizationOfPrincipalBusinessUnit(principal, businessUnitId));
+
+  let scopes: ILockScope[];
+  if (businessUnits.length > 0) {
+    scopes = businessUnits
+      .map((businessUnitId) => ({ businessUnitId, organizationId: organizationOf(businessUnitId) }))
+      .filter((scope) => organizations.length === 0
+        || (scope.organizationId !== null && organizations.includes(scope.organizationId)));
+  } else if (organizations.length > 0) {
+    scopes = organizations.map((organizationId) => ({ organizationId, businessUnitId: null }));
+  } else {
+    scopes = [{ organizationId: null, businessUnitId: null }];
+  }
+
+  if (roles.length > 0) {
+    return scopes.some((scope) => roles.some((role) =>
+      holdsRole(principal.memberships, role, scope.organizationId, scope.businessUnitId)));
+  }
+  return scopes.some((scope) => isMemberOf(principal, scope));
+};
+
+/**
+ * Business unit ids whose organisation the lock rule needs and the principal
+ * does not know: units named by a block that also locks roles or
+ * organisations. The service resolves these before evaluating.
+ */
+export const businessUnitsNeedingOrganization = (
+  principal: IWorkflowPrincipal,
+  access: IWorkflowAccess | null | undefined,
+): string[] => {
+  if (!access) return [];
+  const businessUnits = listOf(access.businessUnits);
+  if (businessUnits.length === 0 || (!isSet(access.roles) && !isSet(access.organizations))) return [];
+  return businessUnits.filter((businessUnitId) => !organizationOfPrincipalBusinessUnit(principal, businessUnitId));
 };
 
 /**
@@ -259,9 +323,14 @@ export const evaluateWorkflowAccess = (
   }
   const locked = hasAnyLock(access);
   if (locked) {
-    const lockRule = options.lockRule ?? allLocksOnOneMembership;
-    if (lockRule(principal, access)) {
-      return allow('shared-locks', 'A membership of the caller satisfies the workflow locks', 7);
+    const lockRule = options.lockRule ?? allLocksAtOneScope;
+    const resolved = options.businessUnitOrganizations ?? {};
+    const lockContext: IWorkflowLockContext = {
+      organizationOfBusinessUnit: (businessUnitId: string) =>
+        organizationOfPrincipalBusinessUnit(principal, businessUnitId) ?? resolved[businessUnitId] ?? null,
+    };
+    if (lockRule(principal, access, lockContext)) {
+      return allow('shared-locks', 'The caller satisfies the workflow locks', 7);
     }
   }
 
@@ -281,7 +350,7 @@ export const evaluateWorkflowAccess = (
   }
 
   return deny('no-grant', locked
-    ? 'No membership of the caller satisfies the workflow locks'
+    ? 'The caller does not satisfy the workflow locks'
     : 'The workflow is not shared with the caller');
 };
 

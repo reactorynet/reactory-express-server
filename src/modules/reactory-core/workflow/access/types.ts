@@ -72,10 +72,25 @@ export interface IWorkflowPrincipalMembership {
 }
 
 /**
+ * A business unit the principal belongs to, with the unit's organisation.
+ *
+ * A user belongs to a unit when an enabled membership of the current client
+ * names it, or when a non-deleted `BusinessUnit` lists the user in `members`
+ * (the admin action that adds a user to a unit writes only that list).
+ */
+export interface IWorkflowPrincipalBusinessUnit {
+  businessUnitId: string;
+  /** Null when not known. */
+  organizationId: string | null;
+}
+
+/**
  * Who is asking, resolved once per request from a Reactory context.
  *
  * `memberships` holds only the enabled memberships of the current client: a
  * disabled membership, or one in another client, confers nothing here.
+ * Roles come only from `memberships`; `businessUnits` says where the user
+ * belongs, not what they may do.
  */
 export interface IWorkflowPrincipal {
   /** Null for an anonymous caller. */
@@ -85,6 +100,11 @@ export interface IWorkflowPrincipal {
   /** The ReactoryClient `key` of the current request. */
   clientKey: string | null;
   memberships: IWorkflowPrincipalMembership[];
+  /**
+   * Business units the user belongs to: from enabled memberships of the
+   * current client, and from `BusinessUnit.members` (which has no client).
+   */
+  businessUnits: IWorkflowPrincipalBusinessUnit[];
   /** Ids of non-deleted teams whose `members` contain the user. */
   teamIds: string[];
   /** Platform roles (`SYSADMIN`, `SYSTEM`) held on the user document. */
@@ -175,15 +195,34 @@ export interface IWorkflowAccessDecision {
   reason: string;
 }
 
+/** What a lock rule may ask the evaluator, which has no database access. */
+export interface IWorkflowLockContext {
+  /**
+   * The organisation of a business unit: from the principal's own units, else
+   * from what the service resolved for the resource. Null when not known.
+   */
+  organizationOfBusinessUnit: (businessUnitId: string) => string | null;
+}
+
 /**
  * Decision D5: how the scope locks combine. Receives an access block with at
  * least one lock set and answers whether the principal satisfies it.
  */
-export type WorkflowLockRule = (principal: IWorkflowPrincipal, access: IWorkflowAccess) => boolean;
+export type WorkflowLockRule = (
+  principal: IWorkflowPrincipal,
+  access: IWorkflowAccess,
+  context?: IWorkflowLockContext,
+) => boolean;
 
 export interface IWorkflowAccessPolicyOptions {
   /** Decision D8. Default `legacy-open`. */
   platformDefault?: WorkflowPlatformDefault;
-  /** Decision D5. Default `allLocksOnOneMembership`. */
+  /** Decision D5. Default `allLocksAtOneScope`. */
   lockRule?: WorkflowLockRule;
+  /**
+   * Organisation of each business unit named by the resource that the
+   * principal does not belong to, keyed by unit id (null: not found).
+   * Resolved by the service; the policy never loads it.
+   */
+  businessUnitOrganizations?: Readonly<Record<string, string | null>>;
 }

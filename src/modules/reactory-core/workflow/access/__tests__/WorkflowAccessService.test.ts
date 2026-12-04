@@ -8,15 +8,21 @@ jest.mock('@reactory/server-modules/reactory-core/models/Team', () => ({
   __esModule: true,
   default: { find: jest.fn() },
 }));
+jest.mock('@reactory/server-modules/reactory-core/models/BusinessUnit', () => ({
+  __esModule: true,
+  default: { find: jest.fn() },
+}));
 
 import Team from '@reactory/server-modules/reactory-core/models/Team';
+import BusinessUnit from '@reactory/server-modules/reactory-core/models/BusinessUnit';
 import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import {
   WorkflowAccessService,
   WORKFLOW_ACCESS_SERVICE_ID,
 } from '../WorkflowAccessService';
 import {
-  allLocksOnOneMembership,
+  allLocksAtOneScope,
+  businessUnitsNeedingOrganization,
   evaluateAccess,
   hasAnyLock,
   resolvePlatformDefault,
@@ -25,14 +31,18 @@ import {
 import {
   buildWorkflowPrincipal,
   enabledMembershipsInClient,
+  findBusinessUnitOrganizations,
+  findBusinessUnitsForUser,
   findTeamIdsForUser,
   holdsRole,
+  mergeBusinessUnits,
   resolveWorkflowPrincipal,
 } from '../principal';
 import type {
   IWorkflowAccess,
   IWorkflowAccessDecision,
   IWorkflowPrincipal,
+  IWorkflowPrincipalBusinessUnit,
   WorkflowAccessResource,
   WorkflowAccessRule,
   WorkflowLockRule,
@@ -50,6 +60,7 @@ const ORG_1 = '0e0000000000000000000001';
 const ORG_2 = '0e0000000000000000000002';
 const BU_1 = 'b0000000000000000000000a'; // in ORG_1
 const BU_2 = 'b0000000000000000000000b'; // in ORG_1
+const BU_3 = 'b0000000000000000000000c'; // in ORG_2
 const TEAM_1 = '7e0000000000000000000001';
 const TEAM_2 = '7e0000000000000000000002';
 
@@ -89,8 +100,14 @@ interface IPrincipalFixture {
   memberships?: IMembershipFixture[];
   documentRoles?: string[];
   teams?: string[];
+  /** Business units whose `members` list the user (no membership needed). */
+  listedIn?: IWorkflowPrincipalBusinessUnit[];
   client?: Partner | null;
 }
+
+/** A business unit that lists the user in `BusinessUnit.members`. */
+const listed = (businessUnitId: string, organizationId: string | null): IWorkflowPrincipalBusinessUnit =>
+  ({ businessUnitId, organizationId });
 
 /** Builds a principal through `buildWorkflowPrincipal`, so the principal rules are exercised too. */
 const principalFor = ({
@@ -98,11 +115,12 @@ const principalFor = ({
   memberships = [],
   documentRoles = [],
   teams = [],
+  listedIn = [],
   client = CLIENT_A,
 }: IPrincipalFixture = {}): IWorkflowPrincipal => buildWorkflowPrincipal(
   id ? { _id: id, memberships, roles: documentRoles } : null,
   client,
-  teams,
+  { teamIds: teams, businessUnits: listedIn },
 );
 
 const USER_IN_A = (id: string = ALICE) => principalFor({ id, memberships: [member(CLIENT_A, ['USER'])] });
@@ -131,10 +149,15 @@ interface IDecisionRow {
   rule: WorkflowAccessRule;
   step?: number;
   platformDefault?: WorkflowPlatformDefault;
+  /** Organisations of named units the principal is not in, as the service resolves them. */
+  businessUnitOrganizations?: Record<string, string | null>;
 }
 
 const decide = (row: IDecisionRow): IWorkflowAccessDecision =>
-  evaluateAccess(row.principal, row.permission, row.resource, { platformDefault: row.platformDefault });
+  evaluateAccess(row.principal, row.permission, row.resource, {
+    platformDefault: row.platformDefault,
+    businessUnitOrganizations: row.businessUnitOrganizations,
+  });
 
 const expectDecision = (row: IDecisionRow) => {
   const decision = decide(row);
@@ -584,11 +607,12 @@ describe('section 3.2 examples', () => {
           allowed: false, rule: 'no-grant' as WorkflowAccessRule,
         },
         {
-          name: 'org admins: a business-unit ADMIN inside ORG_1 satisfies the locks (per-membership reading)',
+          // Reversed by the role-scope correction: the role must be held at ORG_1 or wider.
+          name: 'org admins: a business-unit ADMIN inside ORG_1 is denied (the role is held below the organisation)',
           principal: principalFor({ memberships: [member(CLIENT_A, ['ADMIN'], ORG_1, BU_1)] }),
           permission: 'view' as WorkflowPermission,
           resource: adminsOfOrg1,
-          allowed: true, rule: 'shared-locks' as WorkflowAccessRule, step: 7,
+          allowed: false, rule: 'no-grant' as WorkflowAccessRule,
         },
       ];
     })(),
@@ -629,7 +653,7 @@ describe('memberships, client boundary and teams', () => {
       allowed: false, rule: 'private', step: 5,
     },
     {
-      name: 'a disabled wider-scope role does not cover a narrower membership',
+      name: 'a disabled client-level role does not cover the locked organisation',
       principal: principalFor({
         memberships: [member(CLIENT_A, ['WORKFLOW_OPERATOR'], null, null, false), member(CLIENT_A, ['USER'], ORG_1)],
       }),
@@ -640,7 +664,7 @@ describe('memberships, client boundary and teams', () => {
 
     // Wider scope covers narrower.
     {
-      name: 'a client-level role covers an organisation membership',
+      name: 'a client-level role covers the locked organisation',
       principal: principalFor({
         memberships: [member(CLIENT_A, ['WORKFLOW_OPERATOR']), member(CLIENT_A, ['USER'], ORG_1)],
       }),
@@ -649,7 +673,7 @@ describe('memberships, client boundary and teams', () => {
       allowed: true, rule: 'shared-locks', step: 7,
     },
     {
-      name: 'an organisation-level role covers a business-unit membership of that organisation',
+      name: 'an organisation-level role covers a locked business unit of that organisation',
       principal: principalFor({
         memberships: [member(CLIENT_A, ['WORKFLOW_OPERATOR'], ORG_1), member(CLIENT_A, ['USER'], ORG_1, BU_1)],
       }),
@@ -667,11 +691,12 @@ describe('memberships, client boundary and teams', () => {
       allowed: false, rule: 'no-grant',
     },
     {
-      name: 'a client-level role holder with no membership in the locked organisation is denied',
+      // Reversed by the role-scope correction: a wider scope covers the organisation, membership or not.
+      name: 'a client-level role holder with no membership in the locked organisation is allowed',
       principal: principalFor({ memberships: [member(CLIENT_A, ['WORKFLOW_OPERATOR'])] }),
       permission: 'view',
       resource: operatorsOfOrg1,
-      allowed: false, rule: 'no-grant',
+      allowed: true, rule: 'shared-locks', step: 7,
     },
 
     // Across clients.
@@ -737,6 +762,319 @@ describe('memberships, client boundary and teams', () => {
 
   it.each(rows.map((row) => [row.name, row]))('%s', (_name, row) => {
     expectDecision(row as IDecisionRow);
+  });
+});
+
+// ── role lock scope (correction 1) ──────────────────────────────────────────
+//
+// A listed role must be held at the scope the other locks name, or wider:
+// User.hasRole(clientId, role, organizationId, businessUnitId) on enabled
+// memberships. DEPLOYER is used so that row 4 (ADMIN, WORKFLOW_ADMIN) never
+// decides first.
+
+describe('role lock scope', () => {
+  const rolesOnly = owned({ roles: ['DEPLOYER'] });
+  const rolesInOrg1 = owned({ organizations: [ORG_1], roles: ['DEPLOYER'] });
+  const rolesInBu1 = owned({ businessUnits: [BU_1], roles: ['DEPLOYER'] });
+  const BU_1_IN_ORG_1 = { [BU_1]: ORG_1 };
+
+  const rows: IDecisionRow[] = [
+    // Roles only: client level.
+    {
+      name: 'roles only: a client-level holder is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'])] }),
+      permission: 'execute', resource: rolesOnly,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles only: an organisation-level holder is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1)] }),
+      permission: 'execute', resource: rolesOnly,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles only: a business-unit-level holder is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1, BU_1)] }),
+      permission: 'execute', resource: rolesOnly,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles only: ADMIN of one business unit does not pass roles: [ADMIN]',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['ADMIN'], ORG_1, BU_1)] }),
+      permission: 'execute', resource: workflow({ roles: ['ADMIN'] }, 'module'),
+      allowed: false, rule: 'no-grant',
+    },
+
+    // Roles with organisations: a listed organisation or the client.
+    {
+      name: 'roles + organisations: a holder at the listed organisation is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1)] }),
+      permission: 'execute', resource: rolesInOrg1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles + organisations: a client-level holder with no membership in the organisation is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'])] }),
+      permission: 'execute', resource: rolesInOrg1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles + organisations: a business-unit-level holder inside the organisation is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1, BU_1)] }),
+      permission: 'execute', resource: rolesInOrg1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles + organisations: a holder at another organisation is denied, even as a member of the listed one',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_2), member(CLIENT_A, ['USER'], ORG_1)] }),
+      permission: 'execute', resource: rolesInOrg1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles + organisations: any listed organisation will do',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_2)] }),
+      permission: 'execute', resource: owned({ organizations: [ORG_1, ORG_2], roles: ['DEPLOYER'] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+
+    // Roles with business units: the unit, its organisation, or the client.
+    {
+      name: 'roles + business units: a holder at the listed unit is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1, BU_1)] }),
+      permission: 'execute', resource: rolesInBu1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles + business units: a holder at the unit\'s organisation who is in the unit is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1), member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      permission: 'execute', resource: rolesInBu1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles + business units: a holder at the unit\'s organisation who is not in the unit is allowed (organisation resolved by the service)',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1)] }),
+      permission: 'execute', resource: rolesInBu1,
+      businessUnitOrganizations: BU_1_IN_ORG_1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles + business units: an organisation-level holder is denied when the unit\'s organisation is unknown',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1)] }),
+      permission: 'execute', resource: rolesInBu1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles + business units: a holder at another organisation is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_2)] }),
+      permission: 'execute', resource: rolesInBu1,
+      businessUnitOrganizations: BU_1_IN_ORG_1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles + business units: a client-level holder is allowed without being in the unit',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'])] }),
+      permission: 'execute', resource: rolesInBu1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'roles + business units: a holder at a sibling unit is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1, BU_2)] }),
+      permission: 'execute', resource: rolesInBu1,
+      businessUnitOrganizations: BU_1_IN_ORG_1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles + business units: being listed in the unit\'s members grants no role',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'])], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'execute', resource: rolesInBu1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'roles + business units: the unit\'s organisation comes from BusinessUnit.members when the user is listed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1)], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'execute', resource: rolesInBu1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+
+    // Organisation or business unit locks without roles: membership, as before.
+    {
+      name: 'no roles, organisations: an organisation-level member is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'no roles, organisations: a business-unit member inside the organisation is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'no roles, organisations: a client-level member is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'])] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1] }),
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'no roles, organisations: a user listed in a unit of the organisation is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'])], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'no roles, business units: a member of the unit is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      permission: 'view', resource: owned({ businessUnits: [BU_1] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'no roles, business units: an organisation-level member of the unit\'s organisation is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1)] }),
+      permission: 'view', resource: owned({ businessUnits: [BU_1] }),
+      businessUnitOrganizations: BU_1_IN_ORG_1,
+      allowed: false, rule: 'no-grant',
+    },
+
+    // Organisations and business units both set: the unit must belong to a listed organisation.
+    {
+      name: 'organisations + business units: a member of a unit in a listed organisation is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1], businessUnits: [BU_1] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'organisations + business units: a member of a unit outside the listed organisations is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_2], businessUnits: [BU_1] }),
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'organisations + business units: only the units inside a listed organisation count',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_2, BU_3)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1], businessUnits: [BU_1, BU_3] }),
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'organisations + business units: a user listed in the unit is allowed when the unit is in a listed organisation',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'])], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'view', resource: owned({ organizations: [ORG_1], businessUnits: [BU_1] }),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'organisations + business units + roles: a client-level holder is allowed when the unit is in a listed organisation',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'])] }),
+      permission: 'execute', resource: owned({ organizations: [ORG_1], businessUnits: [BU_1], roles: ['DEPLOYER'] }),
+      businessUnitOrganizations: BU_1_IN_ORG_1,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'organisations + business units + roles: a client-level holder is denied when no unit is in a listed organisation',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'])] }),
+      permission: 'execute', resource: owned({ organizations: [ORG_2], businessUnits: [BU_1], roles: ['DEPLOYER'] }),
+      businessUnitOrganizations: BU_1_IN_ORG_1,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'organisations + business units + roles: denied when the unit\'s organisation is unknown',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['DEPLOYER'])] }),
+      permission: 'execute', resource: owned({ organizations: [ORG_1], businessUnits: [BU_1], roles: ['DEPLOYER'] }),
+      allowed: false, rule: 'no-grant',
+    },
+  ];
+
+  it.each(rows.map((row) => [row.name, row]))('%s', (_name, row) => {
+    expectDecision(row as IDecisionRow);
+  });
+
+  it('names the units whose organisation must be resolved', () => {
+    const principal = principalFor({ memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] });
+    expect(businessUnitsNeedingOrganization(principal, { businessUnits: [BU_1, BU_2], roles: ['DEPLOYER'] })).toEqual([BU_2]);
+    expect(businessUnitsNeedingOrganization(principal, { businessUnits: [BU_2], organizations: [ORG_1] })).toEqual([BU_2]);
+    expect(businessUnitsNeedingOrganization(principal, { businessUnits: [BU_2] })).toEqual([]);
+    expect(businessUnitsNeedingOrganization(principal, { roles: ['DEPLOYER'] })).toEqual([]);
+    expect(businessUnitsNeedingOrganization(principal, null)).toEqual([]);
+  });
+});
+
+// ── business unit membership from BusinessUnit.members (correction 2) ───────
+
+describe('business unit membership from BusinessUnit.members', () => {
+  const myUnit = owned({ businessUnits: [BU_1] });
+
+  const rows: IDecisionRow[] = [
+    {
+      name: 'share with my business unit: a user only in BusinessUnit.members is allowed',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'])], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'execute', resource: myUnit,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'share with my business unit: a user listed with no membership at all is allowed in the workflow\'s client',
+      principal: principalFor({ listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'view', resource: myUnit,
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'share with my business unit: a user listed in another unit is denied',
+      principal: principalFor({ memberships: [member(CLIENT_A, ['USER'])], listedIn: [listed(BU_2, ORG_1)] }),
+      permission: 'view', resource: myUnit,
+      allowed: false, rule: 'no-grant',
+    },
+    {
+      name: 'a listed user still cannot edit',
+      principal: principalFor({ listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'edit', resource: myUnit,
+      allowed: false, rule: 'owner-only-permission', step: 6,
+    },
+    {
+      name: 'the clients boundary applies to a listed user',
+      principal: principalFor({ client: CLIENT_B, memberships: [member(CLIENT_B, ['USER'])], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'view', resource: myUnit,
+      allowed: false, rule: 'client-boundary', step: 2,
+    },
+    {
+      // Pins today's behaviour: BusinessUnit.members has no client, so with no
+      // `clients` on the workflow the entry counts in every client, where a
+      // membership counts only in its own (see the next row).
+      name: 'with no clients on the workflow, a BusinessUnit.members entry counts in any client',
+      principal: principalFor({ client: CLIENT_B, memberships: [member(CLIENT_B, ['USER'])], listedIn: [listed(BU_1, ORG_1)] }),
+      permission: 'view', resource: workflow({ businessUnits: [BU_1] }, 'module'),
+      allowed: true, rule: 'shared-locks', step: 7,
+    },
+    {
+      name: 'with no clients on the workflow, a membership naming the unit counts only in its own client',
+      principal: principalFor({ client: CLIENT_B, memberships: [member(CLIENT_B, ['USER']), member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      permission: 'view', resource: workflow({ businessUnits: [BU_1] }, 'module'),
+      allowed: false, rule: 'no-grant',
+    },
+  ];
+
+  it.each(rows.map((row) => [row.name, row]))('%s', (_name, row) => {
+    expectDecision(row as IDecisionRow);
+  });
+
+  it('merges both sources into one entry per unit, preferring the unit document\'s organisation', () => {
+    const memberships = enabledMembershipsInClient({
+      memberships: [member(CLIENT_A, ['USER'], ORG_2, BU_1), member(CLIENT_A, ['USER'], ORG_1, BU_2)],
+    }, CLIENT_A._id);
+    expect(mergeBusinessUnits(memberships, [listed(BU_1, ORG_1), listed(BU_3, null)])).toEqual([
+      { businessUnitId: BU_1, organizationId: ORG_1 },
+      { businessUnitId: BU_3, organizationId: null },
+      { businessUnitId: BU_2, organizationId: ORG_1 },
+    ]);
+    expect(mergeBusinessUnits(
+      enabledMembershipsInClient({ memberships: [member(CLIENT_A, ['USER'], ORG_2, BU_3)] }, CLIENT_A._id),
+      [listed(BU_3, null)],
+    )).toEqual([{ businessUnitId: BU_3, organizationId: ORG_2 }]);
+  });
+
+  it('ignores a disabled membership but keeps the listing for the same unit', () => {
+    const principal = principalFor({
+      memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1, false)],
+      listedIn: [listed(BU_1, ORG_1)],
+    });
+    expect(principal.memberships).toEqual([]);
+    expect(principal.businessUnits).toEqual([{ businessUnitId: BU_1, organizationId: ORG_1 }]);
   });
 });
 
@@ -922,7 +1260,7 @@ describe('instance rules (initiator, or workflow admin or operator of the same c
 describe('lock combination (decision D5)', () => {
   it('requires at least one lock', () => {
     expect(hasAnyLock({ visibility: 'shared', users: [ALICE] })).toBe(false);
-    expect(allLocksOnOneMembership(USER_IN_A(), { visibility: 'shared' })).toBe(false);
+    expect(allLocksAtOneScope(USER_IN_A(), { visibility: 'shared' })).toBe(false);
   });
 
   it('can be replaced through the policy options', () => {
@@ -987,7 +1325,11 @@ describe('principal', () => {
       ],
     };
 
-    const principal = buildWorkflowPrincipal(user, { _id: objectId(CLIENT_A._id), key: CLIENT_A.key }, [TEAM_1, TEAM_1]);
+    const principal = buildWorkflowPrincipal(
+      user,
+      { _id: objectId(CLIENT_A._id), key: CLIENT_A.key },
+      { teamIds: [TEAM_1, TEAM_1], businessUnits: [listed(BU_3, ORG_2)] },
+    );
 
     expect(principal).toEqual({
       userId: ALICE,
@@ -996,6 +1338,10 @@ describe('principal', () => {
       memberships: [
         { clientId: CLIENT_A._id, organizationId: ORG_1, businessUnitId: BU_1, roles: ['USER'] },
         { clientId: CLIENT_A._id, organizationId: null, businessUnitId: null, roles: ['WORKFLOW_ADMIN'] },
+      ],
+      businessUnits: [
+        { businessUnitId: BU_3, organizationId: ORG_2 },
+        { businessUnitId: BU_1, organizationId: ORG_1 },
       ],
       teamIds: [TEAM_1],
       platformRoles: ['SYSADMIN'],
@@ -1010,8 +1356,8 @@ describe('principal', () => {
   });
 
   it('is anonymous without a user', () => {
-    expect(buildWorkflowPrincipal(null, CLIENT_A, [TEAM_1])).toEqual({
-      userId: null, clientId: CLIENT_A._id, clientKey: CLIENT_A.key, memberships: [], teamIds: [], platformRoles: [],
+    expect(buildWorkflowPrincipal(null, CLIENT_A, { teamIds: [TEAM_1], businessUnits: [listed(BU_1, ORG_1)] })).toEqual({
+      userId: null, clientId: CLIENT_A._id, clientKey: CLIENT_A.key, memberships: [], businessUnits: [], teamIds: [], platformRoles: [],
     });
   });
 
@@ -1031,18 +1377,30 @@ describe('principal', () => {
     expect(holdsRole(memberships, 'C', ORG_1, null)).toBe(false);
     expect(holdsRole(memberships, 'B', ORG_2, null)).toBe(false);
     expect(holdsRole(memberships, 'B', null, null)).toBe(false);
+    // The business unit is matched by its id, so an unknown organisation still finds a unit-level role.
+    expect(holdsRole(memberships, 'C', null, BU_1)).toBe(true);
+    expect(holdsRole(memberships, 'B', null, BU_1)).toBe(false);
   });
 
   describe('resolveWorkflowPrincipal', () => {
     const find = (Team as unknown as { find: jest.Mock }).find;
+    const findUnits = (BusinessUnit as unknown as { find: jest.Mock }).find;
+    /** A mocked `Model.find(...).select(...).lean()` chain resolving to `rows`. */
+    const chain = (rows: unknown[]) => {
+      const lean = jest.fn().mockResolvedValue(rows);
+      const select = jest.fn(() => ({ lean }));
+      return { select, lean };
+    };
 
     beforeEach(() => {
       find.mockReset();
+      findUnits.mockReset();
+      find.mockReturnValue(chain([]));
+      findUnits.mockReturnValue(chain([]));
     });
 
     it('reads team ids from Team.members, excluding deleted teams', async () => {
-      const lean = jest.fn().mockResolvedValue([{ _id: objectId(TEAM_1) }, { _id: TEAM_2 }]);
-      const select = jest.fn(() => ({ lean }));
+      const { select } = chain([{ _id: objectId(TEAM_1) }, { _id: TEAM_2 }]);
       find.mockReturnValue({ select });
 
       const principal = await resolveWorkflowPrincipal({
@@ -1058,19 +1416,75 @@ describe('principal', () => {
       expect(principal.teamIds).toEqual([TEAM_1, TEAM_2]);
     });
 
-    it('does not query teams for an invalid user id', async () => {
-      await expect(findTeamIdsForUser('not-an-object-id')).resolves.toEqual([]);
-      expect(find).not.toHaveBeenCalled();
+    it('reads business units from BusinessUnit.members, excluding deleted units, with their organisation', async () => {
+      const { select } = chain([{ _id: objectId(BU_1), organization: objectId(ORG_1) }, { _id: BU_3 }]);
+      findUnits.mockReturnValue({ select });
+
+      const principal = await resolveWorkflowPrincipal({
+        user: { _id: ALICE, memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_2)] },
+        partner: CLIENT_A,
+      } as unknown as Reactory.Server.IReactoryContext);
+
+      expect(findUnits).toHaveBeenCalledTimes(1);
+      const [query] = findUnits.mock.calls[0];
+      expect(String(query.members)).toBe(ALICE);
+      expect(query.deleted).toEqual({ $ne: true });
+      expect(select).toHaveBeenCalledWith('_id organization');
+      expect(principal.businessUnits).toEqual([
+        { businessUnitId: BU_1, organizationId: ORG_1 },
+        { businessUnitId: BU_3, organizationId: null },
+        { businessUnitId: BU_2, organizationId: ORG_1 },
+      ]);
+      expect(evaluateAccess(principal, 'view', owned({ businessUnits: [BU_1] }))).toMatchObject({ allowed: true, rule: 'shared-locks' });
     });
 
-    it('does not look up teams for an anonymous caller', async () => {
+    it('does not query teams or business units for an invalid user id', async () => {
+      await expect(findTeamIdsForUser('not-an-object-id')).resolves.toEqual([]);
+      await expect(findBusinessUnitsForUser('not-an-object-id')).resolves.toEqual([]);
+      expect(find).not.toHaveBeenCalled();
+      expect(findUnits).not.toHaveBeenCalled();
+    });
+
+    it('does not look up teams or business units for an anonymous caller', async () => {
       const findTeamIds = jest.fn();
+      const findBusinessUnits = jest.fn();
       const principal = await resolveWorkflowPrincipal(
         { user: null, partner: CLIENT_A } as unknown as Reactory.Server.IReactoryContext,
-        { findTeamIds },
+        { findTeamIds, findBusinessUnits },
       );
       expect(principal.userId).toBeNull();
       expect(findTeamIds).not.toHaveBeenCalled();
+      expect(findBusinessUnits).not.toHaveBeenCalled();
+    });
+
+    it('fails closed on BusinessUnit.members when that lookup throws, keeping membership units', async () => {
+      const warn = jest.fn();
+      const principal = await resolveWorkflowPrincipal(
+        { user: { _id: ALICE, memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_2)] }, partner: CLIENT_A, warn } as unknown as Reactory.Server.IReactoryContext,
+        { findTeamIds: async () => [TEAM_1], findBusinessUnits: () => { throw new Error('database unavailable'); } },
+      );
+      expect(principal.businessUnits).toEqual([{ businessUnitId: BU_2, organizationId: ORG_1 }]);
+      expect(principal.teamIds).toEqual([TEAM_1]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(evaluateAccess(principal, 'view', owned({ businessUnits: [BU_1] }))).toMatchObject({ allowed: false, rule: 'no-grant' });
+    });
+
+    it('looks up the organisation of named units, mapping deleted, missing and invalid ids to null', async () => {
+      const { select } = chain([{ _id: objectId(BU_1), organization: objectId(ORG_1) }]);
+      findUnits.mockReturnValue({ select });
+
+      await expect(findBusinessUnitOrganizations([BU_1, BU_2, 'not-an-object-id'])).resolves.toEqual({
+        [BU_1]: ORG_1, [BU_2]: null, 'not-an-object-id': null,
+      });
+      const [query] = findUnits.mock.calls[0];
+      expect(query._id.$in.map(String)).toEqual([BU_1, BU_2]);
+      expect(query.deleted).toEqual({ $ne: true });
+      expect(select).toHaveBeenCalledWith('_id organization');
+    });
+
+    it('does not query unit organisations when no id is valid', async () => {
+      await expect(findBusinessUnitOrganizations(['x'])).resolves.toEqual({ x: null });
+      expect(findUnits).not.toHaveBeenCalled();
     });
 
     it('fails closed on teams when the lookup throws, and logs a warning', async () => {
@@ -1098,7 +1512,12 @@ describe('WorkflowAccessService', () => {
 
   const alice = { _id: ALICE, memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] };
   const create = (props: Record<string, unknown> = {}, context = contextFor(alice)) =>
-    new WorkflowAccessService({ findTeamIds: jest.fn().mockResolvedValue([TEAM_1]), ...props }, context);
+    new WorkflowAccessService({
+      findTeamIds: jest.fn().mockResolvedValue([TEAM_1]),
+      findBusinessUnits: jest.fn().mockResolvedValue([]),
+      findBusinessUnitOrganizations: jest.fn().mockResolvedValue({}),
+      ...props,
+    }, context);
 
   const envBefore = process.env[WORKFLOW_PLATFORM_DEFAULT_ENV];
   afterEach(() => {
@@ -1227,5 +1646,87 @@ describe('WorkflowAccessService', () => {
     const context = contextFor(alice);
     await expect(create({}, context).onStartup()).resolves.toBe(true);
     expect(context.log).toHaveBeenCalled();
+  });
+
+  describe('business units', () => {
+    const deployerOfOrg1 = { _id: BOB, memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1)] };
+
+    it('share with my business unit: allows a user found only in BusinessUnit.members', async () => {
+      const service = create(
+        { findBusinessUnits: jest.fn().mockResolvedValue([listed(BU_2, ORG_1)]) },
+        contextFor({ _id: CAROL, memberships: [member(CLIENT_A, ['USER'])] }),
+      );
+      await expect(service.can('execute', owned({ businessUnits: [BU_2] }))).resolves.toBe(true);
+      await expect(service.can('execute', owned({ businessUnits: [BU_1] }))).resolves.toBe(false);
+    });
+
+    it('resolves the organisation of a unit the caller is not in, once, then caches it', async () => {
+      const findBusinessUnitOrganizations = jest.fn().mockResolvedValue({ [BU_2]: ORG_1 });
+      const service = create({ findBusinessUnitOrganizations }, contextFor(deployerOfOrg1));
+      const resource = owned({ businessUnits: [BU_2], roles: ['DEPLOYER'] });
+
+      await expect(service.can('execute', resource)).resolves.toBe(true);
+      await expect(service.assert('execute', resource)).resolves.toMatchObject({ rule: 'shared-locks' });
+      expect(findBusinessUnitOrganizations).toHaveBeenCalledTimes(1);
+      expect(findBusinessUnitOrganizations).toHaveBeenCalledWith([BU_2]);
+    });
+
+    it('caches a unit that was not found as unknown, which fails closed', async () => {
+      const findBusinessUnitOrganizations = jest.fn().mockResolvedValue({});
+      const service = create({ findBusinessUnitOrganizations }, contextFor(deployerOfOrg1));
+      const resource = owned({ businessUnits: [BU_2], roles: ['DEPLOYER'] });
+
+      await expect(service.can('execute', resource)).resolves.toBe(false);
+      await expect(service.can('execute', resource)).resolves.toBe(false);
+      expect(findBusinessUnitOrganizations).toHaveBeenCalledTimes(1);
+    });
+
+    it('filter: resolves the units of every item in one lookup', async () => {
+      const findBusinessUnitOrganizations = jest.fn().mockResolvedValue({ [BU_2]: ORG_1, [BU_3]: ORG_2 });
+      const service = create({ findBusinessUnitOrganizations }, contextFor(deployerOfOrg1));
+      const items = [
+        owned({ businessUnits: [BU_2], roles: ['DEPLOYER'] }),
+        owned({ businessUnits: [BU_3], roles: ['DEPLOYER'] }),
+        owned({ businessUnits: [BU_2], organizations: [ORG_1], roles: ['DEPLOYER'] }),
+      ];
+      const visible = await service.filter('execute', items);
+      expect(visible).toEqual([items[0], items[2]]);
+      expect(findBusinessUnitOrganizations).toHaveBeenCalledTimes(1);
+      expect([...findBusinessUnitOrganizations.mock.calls[0][0]].sort()).toEqual([BU_2, BU_3].sort());
+    });
+
+    it('does not look up units the caller already belongs to, or units no role or organisation lock needs', async () => {
+      const findBusinessUnitOrganizations = jest.fn().mockResolvedValue({});
+      const service = create(
+        { findBusinessUnitOrganizations },
+        contextFor({ _id: BOB, memberships: [member(CLIENT_A, ['DEPLOYER'], ORG_1), member(CLIENT_A, ['USER'], ORG_1, BU_1)] }),
+      );
+      await expect(service.can('execute', owned({ businessUnits: [BU_1], roles: ['DEPLOYER'] }))).resolves.toBe(true);
+      await expect(service.can('view', owned({ businessUnits: [BU_2] }))).resolves.toBe(false);
+      expect(findBusinessUnitOrganizations).not.toHaveBeenCalled();
+    });
+
+    it('fails closed and logs a warning when the unit lookup throws, and retries next time', async () => {
+      const findBusinessUnitOrganizations = jest.fn()
+        .mockRejectedValueOnce(new Error('database unavailable'))
+        .mockResolvedValueOnce({ [BU_2]: ORG_1 });
+      const context = contextFor(deployerOfOrg1);
+      const service = create({ findBusinessUnitOrganizations }, context);
+      const resource = owned({ businessUnits: [BU_2], roles: ['DEPLOYER'] });
+
+      await expect(service.can('execute', resource)).resolves.toBe(false);
+      expect((context.log as jest.Mock).mock.calls.some(([, , level]) => level === 'warn')).toBe(true);
+      await expect(service.can('execute', resource)).resolves.toBe(true);
+      expect(findBusinessUnitOrganizations).toHaveBeenCalledTimes(2);
+    });
+
+    it('decide uses only organisations already resolved', async () => {
+      const service = create({ findBusinessUnitOrganizations: jest.fn().mockResolvedValue({ [BU_2]: ORG_1 }) }, contextFor(deployerOfOrg1));
+      const principal = await service.getPrincipal();
+      const resource = owned({ businessUnits: [BU_2], roles: ['DEPLOYER'] });
+      expect(service.decide('execute', resource, principal).allowed).toBe(false);
+      await service.explain('execute', resource);
+      expect(service.decide('execute', resource, principal).allowed).toBe(true);
+    });
   });
 });
