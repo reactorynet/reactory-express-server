@@ -28,6 +28,10 @@ const INTEGRATION_SUITES = [
     path: 'src/modules/reactory-core/routes/useraccount/__tests__/acceptance/transactionalEmail.acceptance.test.ts',
     needs: 'a live MongoDB (a DISPOSABLE one: the suite creates and deletes its own documents) for the E5 transactional-email acceptance matrix. Point it at one with TRANSACTIONAL_EMAIL_MONGO_URI; it defaults to mongodb://127.0.0.1:27017/reactory-transactional-email-acceptance.',
   },
+  {
+    path: 'src/modules/reactory-core/workflow/definitions/__tests__/WorkflowDefinitionStore.mongo.test.ts',
+    needs: 'a live MongoDB, from WORKFLOW_DEFINITION_STORE_MONGO_URI or else MONGOOSE. It runs the workflow definition store scenarios against the real reactory_workflow_definitions collection, creating its indexes, and deletes only the documents it wrote (by client ids generated for the run).',
+  },
 ];
 
 // Both projects derive their patterns from this list, so a path that is not a
