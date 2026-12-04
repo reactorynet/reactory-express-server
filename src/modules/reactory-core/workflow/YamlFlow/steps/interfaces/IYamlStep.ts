@@ -10,6 +10,7 @@
  */
 
 import Reactory from '@reactorynet/reactory-core';
+import type { StepTrustLevel, WorkflowTrustTier } from '../../types/StepTrust';
 
 // Re-export from shared types — all existing imports continue to work
 export type StepExecutionContext = Reactory.Workflow.IStepExecutionContext & {
@@ -21,12 +22,29 @@ export type StepExecutionContext = Reactory.Workflow.IStepExecutionContext & {
    * completion, a task callback) must publish under THIS instance's tenant.
    */
   workflow: Reactory.Workflow.IStepExecutionContext['workflow'] & { tenantId?: string };
+  /**
+   * Trust tier of the definition being run, set by the engine adapter from the
+   * tier the definition was built with. Absent means trusted (bare test/CLI
+   * contexts). A restricted run never reads the server's `process.env`.
+   */
+  trustTier?: WorkflowTrustTier;
 };
 export type ValidationResult = Reactory.Workflow.IStepValidationResult;
 export type IYamlStep = Reactory.Workflow.IYamlStep;
 export type StepConstructor = Reactory.Workflow.IStepConstructor;
-export type StepRegistrationOptions = Reactory.Workflow.IStepRegistrationOptions;
-export type StepMetadata = Reactory.Workflow.IStepMetadata;
+export type StepRegistrationOptions = Reactory.Workflow.IStepRegistrationOptions & {
+  /**
+   * Whether the step may run in a restricted (user-authored) definition.
+   * Omitted means `privileged`: a step is closed until someone reviews it and
+   * registers it as `safe`. See types/StepTrust.ts for what `safe` requires.
+   */
+  trust?: StepTrustLevel;
+};
+export type StepMetadata = Omit<Reactory.Workflow.IStepMetadata, 'options'> & {
+  options: StepRegistrationOptions;
+  /** The level the step was registered with, after applying the default. */
+  trust: StepTrustLevel;
+};
 
 /**
  * A step's request for durable engine control AFTER it returns.
