@@ -1,9 +1,10 @@
 /**
- * Who may read or complete a task.
+ * Who may read, update, complete or delete a task, and who may create a task tied
+ * to a workflow instance.
  *
- * Without this check, any authenticated USER could read or complete any task by id,
- * including an approval gate raised by a `user_activity` step in someone else's
- * workflow. A caller is now allowed when either:
+ * Without these checks, any authenticated USER could read, change, complete or
+ * delete any task by id, including an approval gate raised by a `user_activity`
+ * step in someone else's workflow. A caller may act on an existing task when either:
  *
  *  - they are the task's user. A `user_activity` step stores its resolved assignee
  *    in `task.user` (an email is looked up; if no user matches, the step falls back
@@ -18,6 +19,13 @@
  * client, so only its own user can act on it. That includes chat tool approvals,
  * whose `instanceId` holds a conversation id rather than a workflow instance id.
  *
+ * Creating a task with an `instanceId` or `stepId` ties it to a workflow: a
+ * `user_activity` step re-uses a pending task it finds for its instance and step,
+ * and completing a task publishes the event that resumes the step waiting on it.
+ * Only an ADMIN or WORKFLOW_ADMIN of the instance's client may create one. Anyone
+ * with the USER role may still create a task with neither field, for themselves.
+ * Workflow steps write their tasks to the model directly and are not affected.
+ *
  * Refusals throw the same `InsufficientPermissions` error the `@roles` decorator
  * throws, so callers see one error shape for both checks.
  */
@@ -28,7 +36,7 @@ import { IReactoryWorkflowService } from '../../services/Workflow/types';
 /** Roles that let a caller act on any task of a workflow instance in their client. */
 export const WORKFLOW_TASK_ADMIN_ROLES: readonly string[] = ['ADMIN', 'WORKFLOW_ADMIN'];
 
-export type WorkflowTaskOperation = 'read' | 'complete';
+export type WorkflowTaskOperation = 'read' | 'update' | 'complete' | 'delete';
 
 /** Why access was granted: the task is the caller's own, or the caller administers its client. */
 export type WorkflowTaskAccessGrant = 'assignee' | 'client_admin';
@@ -39,6 +47,18 @@ export interface IWorkflowTaskAccessSubject {
   user?: any;
   instanceId?: string | null;
 }
+
+/** The fields of a new task that tie it to a workflow. */
+export interface IWorkflowTaskBinding {
+  instanceId?: string | null;
+  stepId?: string | null;
+}
+
+/**
+ * Why a new task may be created: it is not tied to a workflow, or the caller
+ * administers the client of the instance it is tied to.
+ */
+export type WorkflowTaskBindingGrant = 'unbound' | 'client_admin';
 
 /**
  * The string form of an id that may arrive as an ObjectId, a plain string, or a
@@ -66,6 +86,45 @@ const instanceClientKey = (instance: any): string | undefined => {
 };
 
 /**
+ * Whether the caller holds ADMIN or WORKFLOW_ADMIN in their current client, and
+ * that client is the one the workflow instance runs under. The instance is loaded
+ * only once the caller is known to hold one of those roles. `subject` names what
+ * the check is for, in the warning logged when the instance cannot be loaded.
+ */
+async function isAdminOfInstanceClient(
+  instanceId: string | null | undefined,
+  context: Reactory.Server.IReactoryContext,
+  subject: string,
+): Promise<boolean> {
+  // Checked before hasRole: the context's hasRole reads the current partner, and
+  // with no partner there is no client to be an admin of.
+  const callerClientKey = (context?.partner as any)?.key ? String((context.partner as any).key) : undefined;
+  if (!callerClientKey) return false;
+
+  const isClientAdmin = WORKFLOW_TASK_ADMIN_ROLES.some((role) => context.hasRole(role) === true);
+  if (!isClientAdmin) return false;
+
+  if (!instanceId) return false;
+
+  let instance: any = null;
+  try {
+    const workflowService = context.getService('core.ReactoryWorkflowService@1.0.0') as IReactoryWorkflowService;
+    instance = workflowService ? await workflowService.getWorkflowHistoryById(instanceId) : null;
+  } catch (err: any) {
+    context.log(
+      `Could not load workflow instance ${instanceId} to check access to ${subject}`,
+      { error: err?.message ?? String(err) },
+      'warn',
+      'TaskResolver',
+    );
+    return false;
+  }
+
+  const instanceClient = instanceClientKey(instance);
+  return instanceClient !== undefined && instanceClient === callerClientKey;
+}
+
+/**
  * Works out whether the caller may act on the task. Returns why access is granted,
  * or null when it is not. The workflow instance is loaded only when the caller is
  * not the task's own user but holds an admin role in their current client.
@@ -79,32 +138,8 @@ export async function resolveWorkflowTaskAccess(
 
   if (idOf(task?.user) === callerId) return 'assignee';
 
-  // Checked before hasRole: the context's hasRole reads the current partner, and
-  // with no partner there is no client to be an admin of.
-  const callerClientKey = (context.partner as any)?.key ? String((context.partner as any).key) : undefined;
-  if (!callerClientKey) return null;
-
-  const isClientAdmin = WORKFLOW_TASK_ADMIN_ROLES.some((role) => context.hasRole(role) === true);
-  if (!isClientAdmin) return null;
-
-  if (!task?.instanceId) return null;
-
-  let instance: any = null;
-  try {
-    const workflowService = context.getService('core.ReactoryWorkflowService@1.0.0') as IReactoryWorkflowService;
-    instance = workflowService ? await workflowService.getWorkflowHistoryById(task.instanceId) : null;
-  } catch (err: any) {
-    context.log(
-      `Could not load workflow instance ${task.instanceId} to check access to task ${idOf(task._id)}`,
-      { error: err?.message ?? String(err) },
-      'warn',
-      'TaskResolver',
-    );
-    return null;
-  }
-
-  const taskClientKey = instanceClientKey(instance);
-  return taskClientKey !== undefined && taskClientKey === callerClientKey ? 'client_admin' : null;
+  const subject = `task ${idOf(task?._id) ?? ''}`.trim();
+  return (await isAdminOfInstanceClient(task?.instanceId, context, subject)) ? 'client_admin' : null;
 }
 
 /**
@@ -124,5 +159,34 @@ export async function assertWorkflowTaskAccess(
   throw new InsufficientPermissions(
     `User [${callerId}] does not have permissions to ${operation} task ${taskId ?? ''}`.trim(),
     { taskId, operation, allowedRoles: [...WORKFLOW_TASK_ADMIN_ROLES] },
+  );
+}
+
+/**
+ * Throws `InsufficientPermissions` unless the caller may create a task with this
+ * binding. A task with neither `instanceId` nor `stepId` needs nothing beyond the
+ * USER role. Otherwise the caller must hold ADMIN or WORKFLOW_ADMIN in the client
+ * the instance runs under. Being the task's user counts for nothing here, since
+ * every task a caller creates is their own. A `stepId` without an `instanceId` is
+ * refused: there is no instance whose client could allow it.
+ */
+export async function assertWorkflowTaskBindingAllowed(
+  binding: IWorkflowTaskBinding | null | undefined,
+  context: Reactory.Server.IReactoryContext,
+): Promise<WorkflowTaskBindingGrant> {
+  const instanceId = binding?.instanceId ? String(binding.instanceId) : undefined;
+  const stepId = binding?.stepId ? String(binding.stepId) : undefined;
+  if (!instanceId && !stepId) return 'unbound';
+
+  if (instanceId && (await isAdminOfInstanceClient(instanceId, context, 'a new task bound to it'))) {
+    return 'client_admin';
+  }
+
+  const callerId = idOf((context?.user as any)?._id) ?? 'anonymous';
+  throw new InsufficientPermissions(
+    instanceId
+      ? `User [${callerId}] does not have permissions to create a task bound to workflow instance ${instanceId}`
+      : `User [${callerId}] cannot create a task bound to workflow step ${stepId} without a workflow instance`,
+    { operation: 'create', instanceId, stepId, allowedRoles: [...WORKFLOW_TASK_ADMIN_ROLES] },
   );
 }
