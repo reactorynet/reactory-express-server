@@ -9,6 +9,7 @@ import {
   StepExecutionResult, 
   ValidationResult 
 } from '../interfaces/IYamlStep';
+import { mayReadServerEnvironment } from '../../types/StepTrust';
 
 /**
  * Abstract base class for all YAML workflow steps
@@ -223,14 +224,19 @@ export abstract class BaseYamlStep implements IYamlStep {
     if (trimmed === 'null') return null;
     if (!isNaN(Number(trimmed)) && trimmed !== '') return Number(trimmed);
 
-    // Resolve from environment variables (process.env.VAR or env.VAR)
+    // Resolve from environment variables (process.env.VAR or env.VAR). Both forms
+    // read the instance env first; only a trusted run falls back to the server's
+    // process.env. A restricted run sees the instance env and nothing else.
     const envMatch = trimmed.match(/^(?:process\.)?env\.(.+)$/);
     if (envMatch) {
       const varName = envMatch[1];
       if (context.env && varName in context.env) {
         return context.env[varName];
       }
-      if (typeof process !== 'undefined' && process.env && varName in process.env) {
+      if (
+        mayReadServerEnvironment(context.trustTier) &&
+        typeof process !== 'undefined' && process.env && varName in process.env
+      ) {
         return process.env[varName];
       }
       return undefined;

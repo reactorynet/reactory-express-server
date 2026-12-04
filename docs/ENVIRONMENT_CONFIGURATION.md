@@ -159,12 +159,34 @@ Every server process that reads or writes secrets must have the same keyring.
 
 1. **Add** the new key at the **end** of the list on every server instance and restart them. Nothing changes yet, but every instance can now read records written under it.
 2. **Activate** it by moving it to the **front** and restarting again. New records are written under it; existing records still decrypt with their own key.
-3. **Re-encrypt** existing records under the active key with the rotation script that ships with the keychain service. It uses `reencrypt()`, which skips records already under the active key.
+3. **Re-encrypt** existing records under the active key with `bin/rotate-user-secrets.sh --apply` (see [Re-encrypting stored secrets](#re-encrypting-stored-secrets)). It uses `reencrypt()`, which skips records already under the active key.
 4. **Retire** the old key by removing its entry once no record uses it (`needsRotation()` is false for every record). A record still under a removed key fails with `UNKNOWN_KEY_ID`.
 
 If you used the fallback, keep reading the old records by listing the credential key under its id: `REACTORY_SECRET_KEYS=k2026a:<new key>,default:<value of REACTORY_CREDENTIAL_KEY>`. Then re-encrypt and retire `default` as above.
 
 On a single instance, steps 1 and 2 can be one change.
+
+### Re-encrypting stored secrets
+
+The keychain (`core.UserKeychainService`) stores each user's secrets in the MongoDB collection `reactory_user_secrets`. `bin/rotate-user-secrets.sh` walks that collection and re-encrypts every record that is not under the active key. It reads the keyring and `MONGOOSE` the same way the server does, from `./.env` or the file given with `--env-file`.
+
+```bash
+# Dry run: decrypts every record that needs rotation, writes nothing.
+bin/rotate-user-secrets.sh
+
+# Re-encrypt.
+bin/rotate-user-secrets.sh --apply
+
+# Another environment file, a summary as JSON, no line per record.
+bin/rotate-user-secrets.sh --apply --json --env-file=config/reactory/.env.production
+```
+
+- Run it after the new key is active on every instance (step 2 above), from a host that has the same `REACTORY_SECRET_KEYS` as the servers, old keys included.
+- The summary counts records scanned (by key id), already current, re-encrypted, changed while the script ran, and failed. It never prints a value, a ciphertext or a key.
+- A record the user replaces while the script runs is left alone; the user's new value is already under the active key.
+- A record that cannot be decrypted is listed with its id, owner, name, key id and error code (`UNKNOWN_KEY_ID` when its key is no longer in the keyring), and the exit code is 1. Fix the keyring and run it again before retiring a key.
+- Exit codes: 0 done, 1 some records failed, 2 no keyring, no database or a bad argument.
+- It is safe to re-run. Retire the old key (step 4) only when a dry run reports nothing left to re-encrypt and no failures.
 
 ### Backup and loss
 
