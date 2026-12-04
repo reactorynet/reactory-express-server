@@ -106,7 +106,19 @@ const AGENT_STORAGE_KEY = 'reactory.support.aiAction.agentId';
  */
 const WORKFLOWS_QUERY = `
   query SupportAIActionWorkflowVersions($filter: WorkflowFilterInput) {
-    workflows(filter: $filter, pagination: { page: 1, limit: 50 }) {
+    workflows(
+      filter: $filter
+      pagination: { page: 1, limit: 50 }
+      # Statistics are deliberately NOT requested.
+      #
+      # This dialog only needs the list of registered versions so it can pick the
+      # newest one to launch. Asking for per-workflow statistics makes the server
+      # aggregate the entire workflow-instance collection, which is both wasteful
+      # and (before the opt-in flag existed) the reason this dialog sat on
+      # "resolving registry…" for minutes. Stated explicitly so a future edit does
+      # not silently reintroduce the cost.
+      includeStatistics: false
+    ) {
       workflows {
         id
         nameSpace
@@ -115,6 +127,26 @@ const WORKFLOWS_QUERY = `
       }
     }
   }`;
+
+/**
+ * How long to wait for the workflow registry before giving up.
+ *
+ * The resolution step previously had NO timeout: if the query stalled (which it
+ * did - a registry read could take minutes on a large instance collection) the
+ * chip spun forever and the dialog looked broken, with no error and no retry.
+ * A bounded wait converts an indefinite hang into an actionable message.
+ */
+const WORKFLOW_RESOLVE_TIMEOUT_MS = 20000;
+
+/** Reject if `promise` does not settle within `timeoutMs`. */
+const withTimeout = <T,>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
 
 const DEFAULT_AGENT_ID = 'ReactorAIPersona';
 const DEFAULT_REVIEWER_ID = 'QualityQuinn';
@@ -380,9 +412,16 @@ const SupportTicketAIAction = (props: AIActionProps) => {
     setWorkflowLoading(true);
     setWorkflowError(null);
     try {
-      const response: any = await reactory.graphqlQuery(WORKFLOWS_QUERY, {
-        filter: { nameSpace: WORKFLOW_NAME_SPACE, name: WORKFLOW_NAME },
-      }).then();
+      const response: any = await withTimeout(
+        Promise.resolve(
+          reactory.graphqlQuery(WORKFLOWS_QUERY, {
+            filter: { nameSpace: WORKFLOW_NAME_SPACE, name: WORKFLOW_NAME },
+          }),
+        ),
+        WORKFLOW_RESOLVE_TIMEOUT_MS,
+        `The workflow registry did not respond within ${Math.round(WORKFLOW_RESOLVE_TIMEOUT_MS / 1000)}s. ` +
+        'It may be slow or unavailable - retry, or start the run from the Workflows screen.',
+      );
       const rows = response?.data?.workflows?.workflows || [];
       const versions = registeredWorkflowVersions(rows);
       const latest = pickLatestWorkflowId(rows);
@@ -731,7 +770,7 @@ const SupportTicketAIAction = (props: AIActionProps) => {
               Action with AI
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              {ticket?.reference || ticket?.id}
+              {(ticket?.reference || ticket?.id) as React.ReactNode}
             </Typography>
           </Box>
         </DialogTitle>
@@ -778,7 +817,7 @@ const SupportTicketAIAction = (props: AIActionProps) => {
               label="Agent"
               value={agentId}
               onChange={(event: any) => setAgentId(String(event.target.value))}
-              MenuProps={{ PaperProps: { sx: { maxHeight: 420 } } }}
+              MenuProps={{ slotProps: { paper: { sx: { maxHeight: 420 } } } }}
             >
               {agentOptions.length === 0 && (
                 <MenuItem value={agentId}>{agentId}</MenuItem>
@@ -831,8 +870,10 @@ const SupportTicketAIAction = (props: AIActionProps) => {
                 const parsed = Number(event.target.value);
                 setMaxReviewCycles(Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 1);
               }}
-              inputProps={{ min: 1, max: 10 }}
               sx={{ width: 180 }}
+              slotProps={{
+                htmlInput: { min: 1, max: 10 }
+              }}
             />
           </Box>
 
@@ -844,7 +885,7 @@ const SupportTicketAIAction = (props: AIActionProps) => {
               label="Project"
               value={selectedProjectId}
               onChange={(event: any) => chooseProject(String(event.target.value))}
-              MenuProps={{ PaperProps: { sx: { maxHeight: 380 } } }}
+              MenuProps={{ slotProps: { paper: { sx: { maxHeight: 380 } } } }}
             >
               <MenuItem value="">
                 <em>Custom path (set the repository field below)</em>
@@ -890,17 +931,19 @@ const SupportTicketAIAction = (props: AIActionProps) => {
                 ? 'Using project "' + selectedProject.name + '". The agent works in an isolated git worktree of this repository.'
                 : 'The agent works in an isolated git worktree of this repository. Remembered for next time.'
             }
-            InputProps={{
-              sx: { fontFamily: 'monospace', fontSize: '0.85rem' },
-              // The shared browser requires ADMIN/DEVELOPER; for everyone else the
-              // field itself is the only (and sufficient) way to set the workdir.
-              endAdornment: canBrowseFolders ? (
-                <Button size="small" startIcon={<Icon>folder_open</Icon>} onClick={openPicker}>
-                  Browse
-                </Button>
-              ) : null,
-            }}
             sx={{ mb: pickerNotice ? 0.5 : 2 }}
+            slotProps={{
+              input: {
+                sx: { fontFamily: 'monospace', fontSize: '0.85rem' },
+                // The shared browser requires ADMIN/DEVELOPER; for everyone else the
+                // field itself is the only (and sufficient) way to set the workdir.
+                endAdornment: canBrowseFolders ? (
+                  <Button size="small" startIcon={<Icon>folder_open</Icon>} onClick={openPicker}>
+                    Browse
+                  </Button>
+                ) : null,
+              }
+            }}
           />
 
           {pickerNotice && (
@@ -939,7 +982,7 @@ const SupportTicketAIAction = (props: AIActionProps) => {
               label="Reviewer"
               value={reviewerId}
               onChange={(event: any) => setReviewerId(String(event.target.value))}
-              MenuProps={{ PaperProps: { sx: { maxHeight: 380 } } }}
+              MenuProps={{ slotProps: { paper: { sx: { maxHeight: 380 } } } }}
             >
               {reviewerOptions.length === 0 && (
                 <MenuItem value={reviewerId}>{reviewerId}</MenuItem>
@@ -958,8 +1001,10 @@ const SupportTicketAIAction = (props: AIActionProps) => {
             value={context}
             onChange={(event: any) => setContext(event.target.value)}
             helperText="Pre-filled with the acceptance criteria and the machine-read report/verdict contract. Edit freely."
-            InputProps={{ sx: { fontFamily: 'monospace', fontSize: '0.8rem' } }}
             sx={{ mb: 1 }}
+            slotProps={{
+              input: { sx: { fontFamily: 'monospace', fontSize: '0.8rem' } }
+            }}
           />
 
           {/*
@@ -1027,13 +1072,19 @@ const SupportTicketAIAction = (props: AIActionProps) => {
               }
             >
               <Typography variant="subtitle2">AI run started</Typography>
-              <Typography variant="caption" display="block">
+              <Typography variant="caption" sx={{
+                display: "block"
+              }}>
                 Instance <Link component="span" sx={{ fontFamily: 'monospace' }}>{result.instanceId}</Link> • Status: {result.status}
               </Typography>
-              <Typography variant="caption" display="block">
+              <Typography variant="caption" sx={{
+                display: "block"
+              }}>
                 Workflow {result.workflowId || resolvedWorkflowId} · brief {(context || "").trim().length} characters included.
               </Typography>
-              <Typography variant="caption" display="block">
+              <Typography variant="caption" sx={{
+                display: "block"
+              }}>
                 The agent's conversation is in your chat history. A pull request approval task will appear in your
                 task list when the review passes.
               </Typography>

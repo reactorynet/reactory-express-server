@@ -12,10 +12,10 @@ import {
   DEFAULT_CONTENT_FORMAT,
   IReactoryContentService,
   ReactoryContent,
-  ReactoryContentInput,
+  type ReactoryContentInput,
   ReactoryContentTranslation,
-  ReactoryContentTranslationInput,
-  ReactoryGetContentOptions,
+  type ReactoryContentTranslationInput,
+  type ReactoryGetContentOptions,
 } from '@reactory/server-modules/reactory-core/types/Content';
 
 interface CacheEntry<T> {

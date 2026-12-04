@@ -1,5 +1,4 @@
 import Reactory from '@reactorynet/reactory-core';
-import { roles } from '@reactory/server-core/authentication/decorators';
 import { resolver, property, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver'
 import ApiError from '@reactory/server-core/exceptions';
 import { ObjectId } from 'mongodb';
@@ -25,7 +24,10 @@ class UserMembershipResolver {
   async client(obj: Reactory.Models.TMembership, 
     params: any,
     context: Reactory.Server.IReactoryContext): Promise<Reactory.Models.TReactoryClient> {
-    if(obj.clientId === null || obj.clientId === undefined) throw new ApiError('Membership object cannot have null error')
+    // A membership with no client (e.g. written by an older system-user
+    // initializer) belongs to no application. The field is nullable, so return
+    // null like organization and businessUnit rather than failing the whole user.
+    if (obj.clientId === null || obj.clientId === undefined) return null;
     const systemService: Reactory.Service.IReactorySystemService = context.getService("core.SystemService@1.0.0");
     return systemService.getReactoryClient(obj.clientId);
   }
@@ -68,14 +70,17 @@ class UserMembershipResolver {
     return null;
   }
 
-  @roles(["ADMIN"])
+  // Authority is checked against the membership's own partner, not the partner
+  // the request arrived on: `@roles(["ADMIN"])` would reject an administrator of
+  // the target partner (or a system administrator) who holds no ADMIN
+  // membership in the current one. The schema field is `@auth(scope: AUTHENTICATED)`.
   @mutation("ReactoryCoreRemoveUserMembership")
   async removeUserMembership(obj: any, params: { user_id: string, id: string }, context: Reactory.Server.IReactoryContext): Promise<Reactory.Models.CoreSimpleResponse> {
     const { id, user_id } = params;
     const userService: Reactory.Service.IReactoryUserService = context.getService("core.UserService@1.0.0") as Reactory.Service.IReactoryUserService;
 
-    // The membership's own partner decides who may remove it: `@roles(["ADMIN"])`
-    // alone lets an admin of any partner strip memberships in every other one.
+    // The membership's own partner decides who may remove it. UserService
+    // enforces the same rule for direct service calls.
     const user = (await userService.findUserById(user_id)) as Reactory.Models.IUserDocument;
     if (!user) return { success: false, message: 'User not found' };
     const membership: any = Array.isArray(user.memberships)
@@ -87,7 +92,23 @@ class UserMembershipResolver {
     return userService.removeUserMembership(user_id, id);
   }
 
-  @roles(["ADMIN"])
+  // Authority (over the membership's partner, and over platform roles) is
+  // checked by UserService.setMembershipRoles, so a direct service call is
+  // guarded the same way. The schema field is `@auth(scope: AUTHENTICATED)`.
+  @mutation("ReactoryCoreSetRolesForMembership")
+  async setRolesForMembership(
+    obj: any,
+    params: { user_id: string; id: string; roles: string[] },
+    context: Reactory.Server.IReactoryContext
+  ): Promise<Reactory.Models.CoreSimpleResponse> {
+    const userService = context.getService("core.UserService@1.0.0") as Reactory.Service.IReactoryUserService & {
+      setMembershipRoles(userId: string, membershipId: string, roles: string[]): Promise<Reactory.Models.CoreSimpleResponse>;
+    };
+    return userService.setMembershipRoles(params.user_id, params.id, params.roles);
+  }
+
+  // Authority is checked against the target `clientId` below, not the request's
+  // partner (see removeUserMembership).
   @mutation("ReactoryCoreCreateUserMembership")
   async createUserMembership(
     obj: any,

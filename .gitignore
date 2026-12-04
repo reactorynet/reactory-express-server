@@ -21,6 +21,7 @@ src/modules/*
 !src/modules/generate_index.ts
 !src/modules/reactory-core
 !src/modules/index.ts
+!src/modules/__index.d.ts
 !src/modules/README.md
 !src/modules/available.json
 !src/modules/helpers

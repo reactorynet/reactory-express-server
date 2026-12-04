@@ -11,6 +11,27 @@ import {
   getStatusLabel,
   getExecutionPointerStatusLabel,
 } from './models';
+import {
+  describeTerminationForStatus,
+  hasUnresolvedSalvage,
+  isEngineTerminalStatus,
+  isTerminationReasonStatus,
+  readLastActivity,
+  readReportedWorktree,
+  readSalvageRecord,
+  readTerminationReason,
+  toDateOrNull,
+  type ITerminationReasonDto,
+  type IWorkflowSalvageRecord,
+} from '../termination/TerminationReason';
+import { UnresolvedSalvageError } from '../termination/TerminationRecorder';
+import {
+  WorkflowArchiveService,
+  coerceBoolean,
+  resolveArchiveWindowDays,
+  type IWorkflowArchiveInput,
+  type IWorkflowArchiveResult,
+} from '../ArchiveManager/WorkflowArchiveService';
 
 export enum WorkflowStatus {
   PENDING = 'pending',
@@ -196,6 +217,30 @@ export interface IWorkflowHistoryItem {
   stepCount: number;
   completedStepCount: number;
   failedStepCount: number;
+  /**
+   * WHY the instance was TERMINATED.
+   *
+   * Non-null for EVERY terminated row (status 3, and status 4 "DeadLettered"
+   * which is displayed as TERMINATED): an unattributed row is reported as
+   * `unknown` with an explanatory message rather than as silence — see
+   * `describeTerminationForStatus`. Null while the instance is live AND for
+   * COMPLETE instances: a successful run has no termination reason, so
+   * `terminationReason != null` is a reliable filter for "this run did not
+   * finish".
+   */
+  terminationReason?: ITerminationReasonDto | null;
+  /**
+   * The last moment the ENGINE made progress (newest of the persisted heartbeat,
+   * every pointer start/end time, and `createTime`).
+   *
+   * Compare with wall-clock `now`: a run whose `lastActivity` is hours old while
+   * files are still being written is exactly the "engine lost track while the
+   * agent kept working" case from the incident — `completedStepCount` alone could
+   * not express it.
+   */
+  lastActivity?: Date | null;
+  /** Unpublished work left behind by a terminated run, when one was recorded. */
+  salvage?: IWorkflowSalvageRecord | null;
 }
 
 /**
@@ -215,6 +260,38 @@ export interface IWorkflowExecutionStats {
     complete: number;
     terminated: number;
   }[];
+}
+
+/**
+ * One provider scan, split into the two views callers actually want.
+ *
+ * Both halves come from the SAME `getWorkflowInstanceStats()` call - they were
+ * previously fetched independently, which doubled the cost of every registry
+ * read.
+ */
+export interface IInstanceStatsSnapshot {
+  stats: IWorkflowExecutionStats;
+  /** workflowDefinitionId -> count of non-terminated instances with failed pointers. */
+  instancesWithFailedSteps: Record<string, number>;
+  fetchedAt: Date;
+}
+
+/** Zeroed snapshot used when no persistence provider is configured. */
+export function emptyInstanceStatsSnapshot(): IInstanceStatsSnapshot {
+  return {
+    stats: {
+      total: 0,
+      pending: 0,
+      runnable: 0,
+      complete: 0,
+      terminated: 0,
+      suspended: 0,
+      averageCompletionTime: undefined,
+      byWorkflowDefinition: [],
+    },
+    instancesWithFailedSteps: {},
+    fetchedAt: new Date(),
+  };
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -263,20 +340,55 @@ function mapPointerStatus(engineStatus: number): ExecutionPointerStatus {
 
 function transformToHistoryItem(instance: WorkflowInstance): IWorkflowHistoryItem {
   const status = mapProviderStatus(instance.status);
-
-  const completeTime = instance.completeTime instanceof Date
-    ? instance.completeTime
-    : instance.completeTime
-      ? new Date(instance.completeTime as any)
-      : null;
+  const isTerminal = isEngineTerminalStatus(instance.status);
 
   const createTime = instance.createTime instanceof Date
     ? instance.createTime
     : new Date(instance.createTime as any);
 
+  const lastActivity = readLastActivity(instance);
+
+  // `completeTime` is NULL on several terminal paths in the engine today:
+  //   - WorkflowHost.terminateWorkflow() only sets status = Terminated;
+  //   - the dead-letter paths only set status = DeadLettered;
+  //   - onError(Terminate) only sets status = Terminated.
+  // Nothing set completeTime on those paths, which is why four of six recent
+  // terminated instances had completeTime: null and duration: null. New writes
+  // set it (WorkflowInstanceLifecycleRecorder.recordTermination); for the rows
+  // that predate the fix, and for any path we have not reached yet, derive it
+  // from the last engine activity so duration and every "never finished" query
+  // stay meaningful. A terminal instance IS finished.
+  const recordedCompleteTime = toDateOrNull(instance.completeTime);
+  const completeTime = recordedCompleteTime || (isTerminal ? (lastActivity || createTime) : null);
+
   const duration = completeTime && createTime
     ? completeTime.getTime() - createTime.getTime()
     : null;
+
+  // Termination reason: a recorded cause wins; otherwise a TERMINATED row gets an
+  // explicit `unknown` (recorded: false) instead of silence.
+  //
+  // Deliberately gated on `isTerminationReasonStatus` (3/4), NOT on
+  // `isEngineTerminalStatus` (2/3/4): a successful run has no "why did it not
+  // finish", and synthesising one made 100% of COMPLETE rows claim "the process
+  // may have died" — which also destroyed the field's use as a filter. A stale
+  // recorded reason on a COMPLETE row (written by a drain that ran while the run
+  // was live, before the engine resumed it) is likewise not surfaced: the run
+  // did complete, so there is nothing to explain.
+  const recordedReason = readTerminationReason(instance);
+  const terminationReason: ITerminationReasonDto | null = isTerminationReasonStatus(instance.status)
+    ? (recordedReason
+      ? {
+        code: recordedReason.code,
+        message: recordedReason.message,
+        time: recordedReason.time,
+        source: recordedReason.source || 'derived',
+        recorded: true,
+      }
+      : describeTerminationForStatus(instance.status, completeTime, lastActivity, createTime))
+    : null;
+
+  const salvage = readSalvageRecord(instance);
 
   const executionPointers: IExecutionPointerSummary[] = (instance.executionPointers || []).map(pointer => {
     const startTime = pointer.startTime instanceof Date
@@ -344,6 +456,9 @@ function transformToHistoryItem(instance: WorkflowInstance): IWorkflowHistoryIte
     stepCount: executionPointers.length,
     completedStepCount,
     failedStepCount,
+    terminationReason,
+    lastActivity,
+    salvage,
   };
 }
 
@@ -396,6 +511,32 @@ export class WorkflowLifecycleManager extends EventEmitter {
   private _isInitialized: boolean = false;
   /** Active IPersistenceProvider (null when using in-memory / not set) */
   private persistence: IPersistenceProvider | null = null;
+
+  /**
+   * Hook that lets the guard CAPTURE a missing salvage record before deciding.
+   *
+   * WHY: auto-capture used to run only from the in-memory YAML finalize watch, so
+   * a run started by a PREVIOUS process (the live incident's exact case), a
+   * DeadLettered row, or a code workflow never got a record — and therefore had
+   * no protection at all when someone cleared its history.
+   *
+   * The guard is the right place to close that: it always re-reads persisted
+   * state, and the workflow's own `data.__reactory.worktree` survives the process.
+   * So before answering "is this row blocked?", try to derive a record from the
+   * persisted instance. Set by WorkflowRunner to
+   * `terminationRecorder.captureSalvageForTerminatedInstance`.
+   */
+  /**
+   * Optional hook that derives a salvage record from a row's own persisted
+   * worktree facts (installed by WorkflowRunner as
+   * `rec.captureSalvageForTerminatedInstance`).
+   *
+   * It receives the row the caller already holds, so it can skip its own read
+   * (review R1 on REACTORY-302016408/20261103/4082245933).
+   */
+  private salvageCaptureHook:
+    | ((instanceId: string, instance?: WorkflowInstance | null) => Promise<unknown>)
+    | null = null;
 
   constructor(config: Partial<IWorkflowLifecycleConfig> = {}) {
     super();
@@ -461,6 +602,42 @@ export class WorkflowLifecycleManager extends EventEmitter {
     this.persistence = provider;
   }
 
+  /**
+   * Install the salvage-capture hook (see the field comment).
+   *
+   * Without it the guards still work for records that already exist; with it they
+   * can also derive one from a persisted `data.__reactory.worktree`, which is what
+   * protects runs this process never started.
+   */
+  public setSalvageCaptureHook(
+    hook: ((instanceId: string, instance?: WorkflowInstance | null) => Promise<unknown>) | null,
+  ): void {
+    this.salvageCaptureHook = hook;
+  }
+
+  /**
+   * Try to derive a salvage record for an instance from its persisted data.
+   * Best-effort: never throws, never blocks the caller's decision.
+   *
+   * Returns the hook's record (or null) so the caller does NOT need a second
+   * read to see what the capture produced.
+   */
+  private async attemptSalvageCapture(
+    instanceId: string,
+    instance?: WorkflowInstance | null,
+  ): Promise<IWorkflowSalvageRecord | null> {
+    if (!this.salvageCaptureHook || !instanceId) return null;
+    try {
+      const captured = await this.salvageCaptureHook(instanceId, instance);
+      return (captured as IWorkflowSalvageRecord) || null;
+    } catch (error) {
+      logger.debug(`Salvage capture attempt failed for ${instanceId} (non-fatal)`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
   // ============================================
   // Provider-backed Persistence Methods (M9)
   // ============================================
@@ -523,6 +700,52 @@ export class WorkflowLifecycleManager extends EventEmitter {
   }
 
   /**
+   * Guard for destructive cleanup of a terminated run's artefacts.
+   *
+   * A terminated run that left a dirty worktree with unpublishable work must not
+   * be silently discarded. The engine deliberately knows nothing about `git`:
+   * whoever owns the worktree records it with
+   * `WorkflowRunner.recordWorktreeSalvage()` (path, branch, HEAD, dirty flag) and
+   * cleanup code calls this guard before removing anything. Retention/delete are
+   * guarded too (`deleteWorkflowHistory`, `sweepExpiredInstances`), so the record
+   * cannot be destroyed by an automated sweep either.
+   *
+   * @throws UnresolvedSalvageError when the run owes salvage work.
+   * @returns the record, or null when none was ever written.
+   */
+  public async assertSalvageClear(instanceId: string): Promise<IWorkflowSalvageRecord | null> {
+    if (!this.persistence || !instanceId) return null;
+
+    let instance: WorkflowInstance | null = null;
+    try {
+      instance = await this.persistence.getWorkflowInstance(instanceId);
+    } catch (error) {
+      logger.warn(`assertSalvageClear(${instanceId}): failed to load instance`, error);
+      return null;
+    }
+
+    let record = readSalvageRecord(instance);
+
+    // Same capture attempt as the other guards: a run whose record was never
+    // written (previous process, DeadLettered, code workflow) is still protected
+    // as long as its persisted data reports a worktree.
+    if (!hasUnresolvedSalvage(record)) {
+      await this.attemptSalvageCapture(instanceId);
+      try {
+        const refreshed = await this.persistence.getWorkflowInstance(instanceId);
+        record = readSalvageRecord(refreshed) || record;
+      } catch {
+        /* keep the original answer */
+      }
+    }
+
+    if (hasUnresolvedSalvage(record)) {
+      throw new UnresolvedSalvageError(instanceId, record as IWorkflowSalvageRecord);
+    }
+    return record;
+  }
+
+  /**
    * Get workflow instances by workflow definition ID.
    */
   public async getWorkflowHistoryByDefinitionId(
@@ -542,32 +765,70 @@ export class WorkflowLifecycleManager extends EventEmitter {
     return this.getWorkflowHistory({ status }, pagination);
   }
 
+  // ── Instance-stats snapshot ────────────────────────────────────────────────
+  //
+  // getWorkflowInstanceStats() is the most expensive read in the platform: it
+  // runs four aggregations over the workflow-instance collection, three of which
+  // touch whole documents (instances embed their full executionPointers array,
+  // so the collection averages ~65KB per row). Calling it twice per request - as
+  // the registry list did, once for byStatus and once for failed pointers - turned
+  // a 50s query into a 150s query on a 4.4GB collection.
+  //
+  // Two mitigations, both needed:
+  //   1. COALESCE - concurrent callers share one in-flight promise, so a request
+  //      that needs both halves performs exactly one scan.
+  //   2. CACHE - results are reused for a short window, so opening the registry
+  //      twice (or the dashboard polling) does not rescan.
+  //
+  // Staleness is acceptable because these are operational counters displayed in
+  // a registry list; they are not used to drive execution.
+  private statsSnapshot: { at: number; value: IInstanceStatsSnapshot } | null = null;
+  private statsSnapshotInFlight: Promise<IInstanceStatsSnapshot> | null = null;
   /**
-   * Get workflow execution statistics through the active provider.
+   * Incremented by invalidateInstanceStatsCache(). A scan that started BEFORE an
+   * invalidation must not write its (now stale) result back into the cache - see
+   * the guard in the `.then` below.
    */
-  public async getWorkflowExecutionStats(): Promise<IWorkflowExecutionStats> {
-    if (!this.persistence) {
-      logger.debug('getWorkflowExecutionStats: no persistence provider — returning zero stats');
-      return {
-        total: 0,
-        pending: 0,
-        runnable: 0,
-        complete: 0,
-        terminated: 0,
-        suspended: 0,
-        averageCompletionTime: undefined,
-        byWorkflowDefinition: [],
-      };
+  private statsCacheGeneration: number = 0;
+
+  /**
+   * Snapshot of instance statistics, coalesced and cached.
+   *
+   * Single source of truth for BOTH `getWorkflowExecutionStats()` and
+   * `getInstancesWithFailedSteps()`, which are derived from the same provider
+   * call. Never call `persistence.getWorkflowInstanceStats()` directly.
+   *
+   * @param options.maxAgeMs Cache lifetime. Defaults to WORKFLOW_STATS_CACHE_MS
+   *   (30000). Pass 0 to bypass the cache read (in-flight coalescing still applies).
+   */
+  public async getInstanceStatsSnapshot(options?: { maxAgeMs?: number }): Promise<IInstanceStatsSnapshot> {
+    const configured = Number(process.env.WORKFLOW_STATS_CACHE_MS);
+    const defaultMaxAge = Number.isFinite(configured) && configured >= 0 ? configured : 30_000;
+    const maxAgeMs = options?.maxAgeMs ?? defaultMaxAge;
+
+    const now = Date.now();
+    if (maxAgeMs > 0 && this.statsSnapshot && (now - this.statsSnapshot.at) < maxAgeMs) {
+      return this.statsSnapshot.value;
     }
 
-    try {
+    // Coalesce: a second caller arriving while a scan is running waits for the
+    // same promise instead of starting another aggregation.
+    if (this.statsSnapshotInFlight) {
+      return this.statsSnapshotInFlight;
+    }
+
+    const build = async (): Promise<IInstanceStatsSnapshot> => {
+      if (!this.persistence) {
+        return emptyInstanceStatsSnapshot();
+      }
+
       const stats = await this.persistence.getWorkflowInstanceStats();
 
       // byStatus maps engine WorkflowStatus values:
       // 0=Runnable, 1=Suspended, 2=Complete, 3=Terminated, 4=DeadLettered
       const byStatus = stats.byStatus;
 
-      return {
+      const executionStats: IWorkflowExecutionStats = {
         total: stats.total,
         pending: (byStatus[0] ?? 0),    // Runnable → displayed as Pending/Running
         runnable: (byStatus[0] ?? 0),
@@ -582,6 +843,58 @@ export class WorkflowLifecycleManager extends EventEmitter {
           terminated: d.terminated,
         })),
       };
+
+      return {
+        stats: executionStats,
+        instancesWithFailedSteps: stats.instancesWithFailedSteps || {},
+        fetchedAt: new Date(),
+      };
+    };
+
+    // Capture the generation this scan belongs to. If invalidateInstanceStatsCache()
+    // runs while it is in flight (e.g. a retention sweep deleted rows mid-scan), the
+    // result reflects pre-delete counts and must NOT be cached - otherwise the stale
+    // numbers are served for the whole TTL.
+    const generation = this.statsCacheGeneration;
+
+    const inFlight = build()
+      .then((value) => {
+        if (generation === this.statsCacheGeneration) {
+          this.statsSnapshot = { at: Date.now(), value };
+        }
+        return value;
+      })
+      .finally(() => {
+        this.statsSnapshotInFlight = null;
+      });
+
+    this.statsSnapshotInFlight = inFlight;
+    return inFlight;
+  }
+
+  /**
+   * Invalidate the cached instance-stats snapshot (e.g. after a delete sweep).
+   *
+   * Also bumps the generation so any scan already in flight cannot re-cache its
+   * pre-delete result when it resolves.
+   */
+  public invalidateInstanceStatsCache(): void {
+    this.statsSnapshot = null;
+    this.statsCacheGeneration += 1;
+  }
+
+  /**
+   * Get workflow execution statistics through the active provider.
+   */
+  public async getWorkflowExecutionStats(): Promise<IWorkflowExecutionStats> {
+    if (!this.persistence) {
+      logger.debug('getWorkflowExecutionStats: no persistence provider — returning zero stats');
+      return emptyInstanceStatsSnapshot().stats;
+    }
+
+    try {
+      const snapshot = await this.getInstanceStatsSnapshot();
+      return snapshot.stats;
     } catch (error) {
       logger.error('Failed to get workflow execution stats', error);
       throw error;
@@ -597,8 +910,8 @@ export class WorkflowLifecycleManager extends EventEmitter {
     }
 
     try {
-      const stats = await this.persistence.getWorkflowInstanceStats();
-      return stats.instancesWithFailedSteps;
+      const snapshot = await this.getInstanceStatsSnapshot();
+      return snapshot.instancesWithFailedSteps;
     } catch (error) {
       logger.error('Failed to get instances with failed steps', error);
       return {};
@@ -735,6 +1048,60 @@ export class WorkflowLifecycleManager extends EventEmitter {
   }
 
   /**
+   * Return the salvage record for an instance IFF it still blocks cleanup.
+   *
+   * Load failures are treated as "nothing to block on": the guard exists to
+   * protect work, and an unreadable row cannot be protected by refusing every
+   * delete (that would wedge retention).
+   */
+  private async getUnresolvedSalvageFor(
+    instanceOrId: string | WorkflowInstance | null | undefined,
+  ): Promise<IWorkflowSalvageRecord | null> {
+    if (!this.persistence || !instanceOrId) return null;
+
+    // Callers that already hold the row (sweep, clear-by-definition) pass it in:
+    // the record is embedded in the document, so there is no need to re-read it.
+    const provided = typeof instanceOrId === 'string' ? null : instanceOrId;
+    const instanceId = typeof instanceOrId === 'string'
+      ? instanceOrId
+      : String((instanceOrId as any).id || (instanceOrId as any)._id || '');
+    if (!instanceId) return null;
+
+    let instance: WorkflowInstance | null = provided;
+    if (!instance) {
+      try {
+        instance = await this.persistence.getWorkflowInstance(instanceId);
+      } catch {
+        return null;
+      }
+    }
+    // A row that does not exist cannot owe salvage work.
+    if (!instance) return null;
+
+    const existing = readSalvageRecord(instance);
+    if (hasUnresolvedSalvage(existing)) {
+      return existing as IWorkflowSalvageRecord;
+    }
+
+    // R1 (REACTORY-302016408/20261103/4082245933). Decide from the row we ALREADY
+    // hold. A salvage record can only be derived for a terminated row that carries
+    // worktree facts, so anything else is a definitive "nothing to block on" and
+    // must not touch the database at all.
+    //
+    // Before this guard the sweep/clear paths did TWO more serial single-document
+    // reads per row (the hook's own load, then a refresh) for rows that could never
+    // yield a record — up to 20,000 rows x 2 reads of ~65 KB documents per sweep.
+    // Today that was EVERY row, because nothing writes worktree facts yet.
+    if (!isTerminationReasonStatus((instance as any).status)) return null;
+    if (!readReportedWorktree(instance)) return null;
+
+    // The hook is given the row we already hold, so it performs no read of its own,
+    // and its RETURN VALUE is the answer — there is no second re-read.
+    const captured = await this.attemptSalvageCapture(instanceId, instance);
+    return hasUnresolvedSalvage(captured) ? captured : null;
+  }
+
+  /**
    * Delete a single workflow execution history item by instance ID.
    */
   public async deleteWorkflowHistory(instanceId: string): Promise<{ success: boolean; deletedCount: number; message?: string }> {
@@ -743,6 +1110,21 @@ export class WorkflowLifecycleManager extends EventEmitter {
     }
 
     try {
+      // Salvage guard: a terminated run that owes unpublished work must not have
+      // its instance row (the only pointer to the worktree) deleted out from under
+      // the operator. Acknowledge or record the salvage SHA first.
+      const salvage = await this.getUnresolvedSalvageFor(instanceId);
+      if (salvage) {
+        return {
+          success: false,
+          deletedCount: 0,
+          message:
+            `Workflow instance ${instanceId} is blocked pending salvage acknowledgement: ` +
+            `${salvage.worktreePath || 'unknown worktree'}` +
+            `${salvage.branch ? ` on branch ${salvage.branch}` : ''} still holds unpublished work.`,
+        };
+      }
+
       const deleted = await this.persistence.deleteWorkflowInstance(instanceId);
 
       if (!deleted) {
@@ -778,13 +1160,37 @@ export class WorkflowLifecycleManager extends EventEmitter {
     }
 
     try {
-      const deletedCount = await this.persistence.deleteWorkflowInstances(instanceIds);
+      // Salvage guard (batch): delete the rows we are allowed to delete and
+      // report the ones held back, rather than failing the whole batch.
+      const blocked: string[] = [];
+      const deletable: string[] = [];
+      for (const instanceId of instanceIds) {
+        if (await this.getUnresolvedSalvageFor(instanceId)) {
+          blocked.push(instanceId);
+        } else {
+          deletable.push(instanceId);
+        }
+      }
+
+      if (deletable.length === 0) {
+        return {
+          success: false,
+          deletedCount: 0,
+          message:
+            `All ${blocked.length} instance(s) are blocked pending salvage acknowledgement: ` +
+            blocked.join(', '),
+        };
+      }
+
+      const deletedCount = await this.persistence.deleteWorkflowInstances(deletable);
 
       logger.info(`Deleted ${deletedCount} workflow execution history items`);
       return {
         success: true,
         deletedCount,
-        message: `Successfully deleted ${deletedCount} workflow instances`,
+        message: blocked.length > 0
+          ? `Deleted ${deletedCount}; ${blocked.length} blocked pending salvage acknowledgement: ${blocked.join(', ')}`
+          : `Successfully deleted ${deletedCount} workflow instances`,
       };
     } catch (error) {
       logger.error('Failed to delete workflow execution history batch', error);
@@ -794,8 +1200,36 @@ export class WorkflowLifecycleManager extends EventEmitter {
 
   /**
    * Clear all workflow execution history for a specific workflow definition.
+   *
+   * SALVAGE-GUARDED. This is the fourth deletion route (the other three are
+   * `deleteWorkflowHistory`, `deleteWorkflowHistoryBatch` and
+   * `sweepExpiredInstances`) and it is reachable from the
+   * `clearWorkflowExecutionHistory` mutation. It used to call
+   * `deleteWorkflowInstancesByDefinitionId` unconditionally, so an operator
+   * clearing one definition's history silently destroyed any unresolved salvage
+   * record — and with it the only pointer to a worktree holding unpublished work.
+   * That was the exact hole the guard exists to prevent, so the wipe is now
+   * partitioned the same way the other routes are.
+   *
+   * Rows are listed first (bounded), then the allowed ones are deleted by id. A
+   * definition with more instances than the page bound keeps its oldest rows for
+   * a later pass rather than risking an unguarded mass delete, and `hasMore`
+   * reports that.
    */
-  public async clearWorkflowHistory(workflowDefinitionId: string): Promise<{ success: boolean; deletedCount: number; message?: string }> {
+  public async clearWorkflowHistory(
+    workflowDefinitionId: string,
+    options: { batchSize?: number; maxBatches?: number } = {},
+  ): Promise<{
+    success: boolean;
+    deletedCount: number;
+    message?: string;
+    /** Instances held back because they still owe salvage work. */
+    skippedSalvage?: number;
+    /** Ids held back, so an operator knows exactly what to resolve. */
+    blockedInstanceIds?: string[];
+    /** True when more rows remain (hit the page bound) — run again to continue. */
+    hasMore?: boolean;
+  }> {
     if (!this.persistence) {
       return { success: false, deletedCount: 0, message: 'No persistence provider configured' };
     }
@@ -804,20 +1238,349 @@ export class WorkflowLifecycleManager extends EventEmitter {
       return { success: false, deletedCount: 0, message: 'Workflow definition ID is required' };
     }
 
-    try {
-      const deletedCount = await this.persistence.deleteWorkflowInstancesByDefinitionId(workflowDefinitionId);
+    const batchSize = Math.min(Math.max(Math.trunc(options?.batchSize ?? 500) || 500, 1), 500);
+    const maxBatches = Math.min(Math.max(Math.trunc(options?.maxBatches ?? 20) || 20, 1), 200);
 
-      logger.info(`Cleared ${deletedCount} workflow execution history items for ${workflowDefinitionId}`);
+    try {
+      let deletedCount = 0;
+      let skippedSalvage = 0;
+      let hasMore = false;
+      const blockedInstanceIds: string[] = [];
+
+      for (let batch = 0; batch < maxBatches; batch += 1) {
+        // Always page from 0: the previous batch was deleted, so the next window
+        // slides up. Rows held back for salvage are skipped by id, not by paging.
+        const { instances } = await this.persistence.queryWorkflowInstances({
+          workflowDefinitionId,
+          take: batchSize,
+          skip: 0,
+          sortField: 'createTime',
+          sortOrder: 'asc',
+        });
+
+        if (!instances || instances.length === 0) {
+          hasMore = false;
+          break;
+        }
+
+        const deletable: string[] = [];
+        for (const instance of instances) {
+          const instanceId = String((instance as any).id || (instance as any)._id || '');
+          if (!instanceId) continue;
+
+          if (await this.getUnresolvedSalvageFor(instance)) {
+            skippedSalvage += 1;
+            blockedInstanceIds.push(instanceId);
+            continue;
+          }
+          deletable.push(instanceId);
+        }
+
+        if (deletable.length === 0) {
+          // Every row on this page is held back. Paging from 0 would return the
+          // same rows forever, so stop and report the backlog.
+          hasMore = false;
+          break;
+        }
+
+        deletedCount += await this.persistence.deleteWorkflowInstances(deletable);
+        hasMore = instances.length >= batchSize;
+        if (!hasMore) break;
+      }
+
+      if (deletedCount > 0) {
+        this.invalidateInstanceStatsCache();
+      }
+
+      logger.info(
+        `Cleared ${deletedCount} workflow execution history items for ${workflowDefinitionId}` +
+        (skippedSalvage > 0 ? ` — ${skippedSalvage} held back pending salvage acknowledgement` : '')
+      );
+
       return {
         success: true,
         deletedCount,
-        message: `Successfully cleared ${deletedCount} workflow instances for ${workflowDefinitionId}`,
+        skippedSalvage,
+        blockedInstanceIds,
+        hasMore,
+        message: skippedSalvage > 0
+          ? `Cleared ${deletedCount}; ${skippedSalvage} blocked pending salvage acknowledgement: ${blockedInstanceIds.join(', ')}`
+          : `Successfully cleared ${deletedCount} workflow instances for ${workflowDefinitionId}`,
       };
     } catch (error) {
       logger.error('Failed to clear workflow execution history', error);
       throw error;
     }
   }
+
+  // ============================================
+  // Retention — time-scoped sweeping of terminal instances
+  // ============================================
+
+  /**
+   * Delete terminal workflow instances older than a cutoff, in bounded batches.
+   *
+   * WHY THIS EXISTS
+   * ---------------
+   * The `workflows` collection is append-only by nature: every run adds a document
+   * that embeds its full executionPointers array (average ~65KB). At the time of
+   * writing it held ~67,000 instances / 4.4GB, and every dashboard statistic or
+   * registry read has to traverse it. Without retention the read cost grows
+   * monotonically with the number of runs ever executed - the platform gets
+   * slower every day it is used.
+   *
+   * SAFETY
+   * ------
+   *  - Only TERMINAL statuses are eligible (default Complete + Terminated).
+   *    Runnable/Suspended instances are live work and are refused even if the
+   *    caller asks for them.
+   *  - Work is bounded per call (`batchSize` x `maxBatches`), so a sweep can never
+   *    monopolise the database. `hasMore` reports whether to run again.
+   *  - `dryRun` reports the match count without deleting, so an operator can size
+   *    the impact before committing.
+   *  - Instances that still owe salvage work (a terminated run that left
+   *    unpublished changes behind) are skipped and counted in `skippedSalvage`:
+   *    the instance row is the only pointer to that worktree.
+   *  - The stats cache is invalidated on a real delete so counters are not stale.
+   *
+   * Provider-agnostic: uses only queryWorkflowInstances + deleteWorkflowInstances,
+   * so it works for Mongo, SQLite and Postgres alike.
+   */
+  public async sweepExpiredInstances(options: {
+    olderThanDays: number;
+    statuses?: WorkflowESStatus[];
+    batchSize?: number;
+    maxBatches?: number;
+    dryRun?: boolean;
+  }): Promise<{
+    matched: number;
+    deleted: number;
+    /** Rows held back because they still owe salvage work. */
+    skippedSalvage: number;
+    batches: number;
+    hasMore: boolean;
+    cutoff: Date;
+  }> {
+    const startedAt = Date.now();
+    const olderThanDays = Number(options?.olderThanDays);
+
+    if (!Number.isFinite(olderThanDays) || olderThanDays <= 0) {
+      throw new Error('sweepExpiredInstances: olderThanDays must be a positive number');
+    }
+
+    const cutoff = new Date(startedAt - olderThanDays * 24 * 60 * 60 * 1000);
+    const batchSize = Math.min(Math.max(Math.trunc(options?.batchSize ?? 500) || 500, 1), 500);
+    const maxBatches = Math.min(Math.max(Math.trunc(options?.maxBatches ?? 20) || 20, 1), 200);
+    const dryRun = options?.dryRun === true;
+
+    // Terminal-only. Runnable(0) and Suspended(1) are live and never swept.
+    const requested = Array.isArray(options?.statuses) && options.statuses.length > 0
+      ? options.statuses
+      : [WorkflowESStatus.COMPLETE, WorkflowESStatus.TERMINATED];
+    const statuses = requested.filter(
+      (s) => s === WorkflowESStatus.COMPLETE || s === WorkflowESStatus.TERMINATED
+    );
+
+    if (statuses.length === 0) {
+      throw new Error(
+        'sweepExpiredInstances: only COMPLETE and TERMINATED instances may be swept ' +
+        '(Runnable/Suspended instances are live work)'
+      );
+    }
+
+    if (!this.persistence) {
+      return { matched: 0, deleted: 0, skippedSalvage: 0, batches: 0, hasMore: false, cutoff };
+    }
+
+    let matched = 0;
+    let deleted = 0;
+    let batches = 0;
+    let hasMore = false;
+    let skippedSalvage = 0;
+
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+      // Always page from 0: the previous batch was deleted, so the next-oldest
+      // window slides up. Skipping would skip rows we just removed.
+      const { instances, total } = await this.persistence.queryWorkflowInstances({
+        status: statuses as any,
+        createdBefore: cutoff,
+        take: batchSize,
+        skip: 0,
+        sortField: 'createTime',
+        sortOrder: 'asc',
+      });
+
+      batches += 1;
+
+      if (dryRun) {
+        // A dry run deletes nothing, so one page would come back forever. Report
+        // the EXACT match count from the provider's `total` (Mongo's is a
+        // countDocuments on the same filter, SQLite/Postgres return total too) -
+        // paging would cap `matched` at batchSize and under-report a backlog.
+        matched = typeof total === 'number' && total >= 0
+          ? Math.max(total, instances?.length ?? 0)
+          : (instances?.length ?? 0);
+        hasMore = false;
+        break;
+      }
+
+      if (!instances || instances.length === 0) {
+        hasMore = false;
+        break;
+      }
+
+      matched += instances.length;
+
+      // Salvage guard: never delete the only pointer to unpublished work. Rows
+      // held back stay in the collection (and are reported) until the salvage
+      // record is acknowledged or a salvage/published SHA is recorded.
+      const ids: string[] = [];
+      for (const instance of instances) {
+        const instanceId = String((instance as any).id || (instance as any)._id || '');
+        if (!instanceId) continue;
+        if (await this.getUnresolvedSalvageFor(instance)) {
+          skippedSalvage += 1;
+          continue;
+        }
+        ids.push(instanceId);
+      }
+
+      if (ids.length === 0) {
+        // Every row on this page is held back. Paging from 0 would return the
+        // same rows forever, so stop and let the caller see the backlog.
+        hasMore = false;
+        break;
+      }
+
+      deleted += await this.persistence.deleteWorkflowInstances(ids);
+      hasMore = instances.length >= batchSize;
+      if (!hasMore) break;    }
+
+    if (deleted > 0) {
+      this.invalidateInstanceStatsCache();
+      logger.info(
+        `Workflow retention sweep removed ${deleted} terminal instances older than ${cutoff.toISOString()} ` +
+        `in ${batches} batch(es) (${Date.now() - startedAt}ms)` +
+        (skippedSalvage > 0 ? ` — ${skippedSalvage} held back pending salvage acknowledgement` : '')
+      );
+    }
+
+    return { matched, deleted, skippedSalvage, batches, hasMore, cutoff };
+  }
+
+  // ============================================
+  // Retention — archiving of terminal instances
+  // ============================================
+
+  /**
+   * Archive terminal workflow instances older than a cutoff, then delete exactly
+   * what was verified on disk.
+   *
+   * This SUPERSEDES `sweepExpiredInstances` on the automatic path
+   * (`WORKFLOW_RETENTION_DAYS` timer) and backs the
+   * `core.ArchiveWorkflowRuns@1.0.0` YAML workflow. The sweeper deletes without
+   * exporting, so if both ever ran on the same data a run could vanish without
+   * ever having been archived — silently. "Archive then delete" is strictly
+   * safer than "delete", so the retention timer now calls this instead.
+   *
+   * SAFETY
+   *  - Only COMPLETE / TERMINATED are eligible; live work is refused.
+   *  - Work is bounded per call (`batchSize` x `maxBatches`); `hasMore` says
+   *    whether to run again.
+   *  - `dryRun` reports the EXACT eligible count from the provider and writes /
+   *    deletes nothing.
+   *  - Rows that still owe salvage work are skipped: their document is the only
+   *    pointer to an unpublished worktree.
+   *  - The verification gate lives in WorkflowArchiveService: no delete happens
+   *    before the written gzip has been read back and matched to the batch.
+   *
+   * @param input   Archive window and batch bounds.
+   * @param options Filesystem roots. Default to REACTORY_DATA / APP_DATA_ROOT.
+   */
+  public async archiveExpiredInstances(
+    input: IWorkflowArchiveInput,
+    options: { dataRoot?: string; archiveRoot?: string; catalogRoot?: string } = {},
+  ): Promise<IWorkflowArchiveResult> {
+    const startedAt = Date.now();
+    // RC1: ONE resolver. This used to default to a hard-coded 30 here while the
+    // service defaulted separately and the YAML overrode both — three sources of
+    // truth for the number the purge workflow compares against. Delegating means
+    // there is exactly one place that can be wrong, and it is the tested one.
+    const olderThanDays = resolveArchiveWindowDays(input?.olderThanDays);
+    // Mirror the service's coercion: a YAML `service_invoke` interpolates
+    // `${input.dryRun}` to a STRING, and the failure payloads below report
+    // `dryRun` back to the caller — a strict === true would mislabel a failed
+    // dry run as a real one.
+    const dryRun = coerceBoolean(input?.dryRun, false);
+    const dataRoot =
+      options.dataRoot || process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '';
+
+    const empty = (
+      message: string,
+      success: boolean,
+    ): IWorkflowArchiveResult => ({
+      success,
+      message,
+      archived: 0,
+      deleted: 0,
+      logsMoved: 0,
+      logsMissing: 0,
+      skippedSalvage: 0,
+      alreadyArchived: 0,
+      eligible: 0,
+      batches: 0,
+      hasMore: false,
+      stopReason: 'noEligible',
+      rearchived: 0,
+      cutoff: new Date(startedAt - olderThanDays * 86400000).toISOString(),
+      archiveRoot: options.archiveRoot || '',
+      bytesWritten: 0,
+      durationMs: Date.now() - startedAt,
+      dryRun,
+      buckets: [],
+    });
+
+    if (!this.persistence) {
+      return empty(
+        'No persistence provider configured — the workflow archive needs a live instance collection.',
+        false,
+      );
+    }
+
+    if (!dataRoot) {
+      return empty(
+        'REACTORY_DATA (or APP_DATA_ROOT) is not configured — there is nowhere to write the archive.',
+        false,
+      );
+    }
+
+    try {
+      const service = new WorkflowArchiveService({
+        persistence: this.persistence,
+        dataRoot,
+        archiveRoot: options.archiveRoot,
+        catalogRoot: options.catalogRoot,
+        // The salvage guard is why this lives on the lifecycle manager: it owns
+        // the only implementation of the check, and the record it reads is
+        // embedded in the row we already hold.
+        salvageGuard: (instance) => this.getUnresolvedSalvageFor(instance),
+      });
+
+      const result = await service.archiveWorkflowInstances(input);
+
+      if (result.deleted > 0) {
+        // Counters are served from a cached snapshot; a real delete invalidates it.
+        this.invalidateInstanceStatsCache();
+      }
+
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('Workflow archive failed', error);
+      return empty(`Workflow archive failed: ${message}`, false);
+    }
+  }
+
 
   // ============================================
   // In-Memory Workflow Management (Existing)

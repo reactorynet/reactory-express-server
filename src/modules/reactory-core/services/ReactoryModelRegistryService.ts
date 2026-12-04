@@ -1,8 +1,8 @@
 import Reactory, {
   Service,
-  Server,
-  IReactoryComponentDefinition,
-  IReactoryComponentFeature,
+  type Server,
+  type IReactoryComponentDefinition,
+  type IReactoryComponentFeature,
 } from "@reactorynet/reactory-core"; // import necessary types
 import { service } from "@reactory/server-core/application/decorators/service";
 import { cached } from "@reactory/server-core/application/decorators/cache";

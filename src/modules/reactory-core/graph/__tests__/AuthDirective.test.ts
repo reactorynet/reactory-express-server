@@ -14,6 +14,7 @@ const typeDefs = `
 
   type Query {
     tenantThing: String @auth(roles: ["ADMIN"])
+    signedInThing: String @auth(scope: AUTHENTICATED)
     orgThing(organizationId: String): String @auth(roles: ["ORG_ADMIN"], scope: ORGANIZATION, orgArg: "organizationId")
     nestedOrgThing(input: OrgInput): String @auth(roles: ["ORG_ADMIN"], scope: ORGANIZATION, orgArg: "input.organizationId")
     buThing(organizationId: String, businessUnitId: String): String
@@ -33,6 +34,7 @@ const typeDefs = `
 const resolvers = {
   Query: {
     tenantThing: () => 'tenant-ok',
+    signedInThing: () => 'signed-in-ok',
     orgThing: () => 'org-ok',
     nestedOrgThing: () => 'nested-ok',
     buThing: () => 'bu-ok',
@@ -89,6 +91,24 @@ describe('WP-A7: @auth directive', () => {
     it('does not count a role held only inside an organization', async () => {
       const result = await run('{ tenantThing }', contextFor([{ roles: ['USER'] }, { roles: ['ADMIN'], org: 'org-1' }]));
       expect(result.errors?.[0].extensions?.code).toBe('FORBIDDEN');
+    });
+  });
+
+  describe('AUTHENTICATED scope', () => {
+    it('admits a signed-in user who holds no role in the request tenant', async () => {
+      const result = await run('{ signedInThing }', contextFor([]));
+      expect(result.errors).toBeUndefined();
+      expect(result.data?.signedInThing).toBe('signed-in-ok');
+    });
+
+    it('raises UNAUTHENTICATED for the anonymous user', async () => {
+      const result = await run('{ signedInThing }', contextFor([{ roles: ['ANON'] }]));
+      expect(result.errors?.[0].extensions?.code).toBe('UNAUTHENTICATED');
+    });
+
+    it('raises UNAUTHENTICATED when there is no user at all', async () => {
+      const result = await run('{ signedInThing }', { ...contextFor([]), user: null });
+      expect(result.errors?.[0].extensions?.code).toBe('UNAUTHENTICATED');
     });
   });
 

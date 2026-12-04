@@ -9,7 +9,7 @@
  */
 
 // Core components
-export { YamlFlowParser, WorkflowInfo, WorkflowComplexity } from './YamlFlowParser';
+export { YamlFlowParser, type WorkflowInfo, type WorkflowComplexity } from './YamlFlowParser';
 export { YamlValidator } from './validators/YamlValidator';
 export { ParameterSubstitution } from './parsers/ParameterSubstitution';
 

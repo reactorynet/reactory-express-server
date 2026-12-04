@@ -12,14 +12,13 @@ import {
 import { ISecurityStats } from "@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager";
 import { IWorkflowConfig } from "@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager";
 import { IScheduleConfig, IScheduledWorkflow, ISchedulerStats } from "@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler";
-
 // Re-export types from LifecycleManager for convenience
 export {
-  IWorkflowHistoryFilter,
-  IWorkflowHistoryPagination,
-  IPaginatedWorkflowHistory,
-  IWorkflowHistoryItem,
-  IWorkflowExecutionStats,
+  type IWorkflowHistoryFilter,
+  type IWorkflowHistoryPagination,
+  type IPaginatedWorkflowHistory,
+  type IWorkflowHistoryItem,
+  type IWorkflowExecutionStats,
   WorkflowESStatus,
 };
 
@@ -175,6 +174,90 @@ export interface IWorkflowStatistics {
   failedExecutions: number;
   averageExecutionTime: number;
 }
+
+/**
+ * Options controlling how much work `getWorkflows` does to build its result.
+ *
+ * Enrichment is not free: `statistics` requires an aggregation over the whole
+ * workflow-instance collection, which is the single most expensive read in the
+ * platform. Callers that only need identity (id / name / version) - such as the
+ * support-ticket AI action, which just picks the newest version to launch -
+ * must be able to say so explicitly instead of paying for a scan they discard.
+ */
+export interface IWorkflowQueryOptions {
+  /**
+   * Include per-workflow execution `statistics`. Defaults to FALSE.
+   *
+   * When false no instance aggregation is performed at all and `statistics` is
+   * omitted from the result. Filters that are *defined in terms of* statistics
+   * (`hasErrors`, `neverRun`) force this on, because otherwise they would
+   * silently filter on a value that was never computed.
+   */
+  includeStatistics?: boolean;
+
+  /**
+   * Maximum age of the cached instance-stats snapshot, in milliseconds.
+   *
+   * Defaults to WORKFLOW_STATS_CACHE_MS (30s). Only used when statistics are
+   * included. 0 disables caching.
+   */
+  statsMaxAgeMs?: number;
+}
+
+/**
+ * A retention sweep request.
+ *
+ * Retention is expressed in days rather than dates so that a scheduled sweep
+ * does not have to compute cutoffs itself, and so the intent is visible in the
+ * caller.
+ */
+export interface IWorkflowRetentionInput {
+  /** Delete terminal instances created more than this many days ago. */
+  olderThanDays: number;
+  /**
+   * Statuses eligible for sweeping. Defaults to Complete + Terminated.
+   * Runnable/Suspended instances are NEVER swept - they are live work.
+   */
+  statuses?: string[];
+  /** Max instances to process in a single call. Defaults to 500. */
+  batchSize?: number;
+  /** Max batches to process. Defaults to 20 (caps one run's work). */
+  maxBatches?: number;
+  /** Report what would be deleted without deleting. */
+  dryRun?: boolean;
+}
+
+export interface IWorkflowRetentionResult {
+  success: boolean;
+  message?: string;
+  /** Instances matched by the retention predicate across all batches. */
+  matched: number;
+  /** Instances actually deleted (0 when dryRun). */
+  deleted: number;
+  /** Batches executed. */
+  batches: number;
+  /** True when more work remains (hit maxBatches). */
+  hasMore: boolean;
+  cutoff: string;
+  statuses: string[];
+  dryRun: boolean;
+  durationMs: number;
+}
+
+/**
+ * An archive request.
+ *
+ * Same bounded-batch / dry-run contract as the retention sweep, so an operator
+ * has one mental model: `olderThanDays` + `batchSize` + `maxBatches` + `dryRun`.
+ * The difference is what happens to a matched row: it is written to disk and
+ * verified BEFORE it is deleted.
+ */
+export type IWorkflowArchiveInput =
+  import('@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService').IWorkflowArchiveInput;
+
+/** Outcome of an archive run (see WorkflowArchiveService). */
+export type IWorkflowArchiveResult =
+  import('@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService').IWorkflowArchiveResult;
 
 export interface RegisteredWorkflow {
   id: string;
@@ -474,7 +557,11 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   getWorkflowConfigurations(): Promise<IWorkflowConfigurationResponse>;
   
   // Workflow Registry
-  getWorkflows(filter?: IWorkflowFilterInput, pagination?: IPaginationInput): Promise<IPaginatedWorkflows>;
+  getWorkflows(
+    filter?: IWorkflowFilterInput,
+    pagination?: IPaginationInput,
+    options?: IWorkflowQueryOptions
+  ): Promise<IPaginatedWorkflows>;
   getWorkflowRegistry(): Promise<IWorkflowRegistryResponse>;
   getWorkflow(nameSpace: string, name: string): Promise<RegisteredWorkflow>;
   getWorkflowWithId(id: string): Promise<RegisteredWorkflow>;
@@ -489,7 +576,40 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   startWorkflow(workflowId: string, input?: IWorkflowExecutionInput): Promise<IWorkflowInstance>;
   pauseWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult>;
   resumeWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult>;
-  cancelWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult>;
+  /**
+   * Cancel a running instance. `reason` (optional) is persisted as the
+   * instance's termination reason so a cancelled run can be told apart from a
+   * crash / OOM / provider failure in the history view.
+   */
+  cancelWorkflowInstance(instanceId: string, reason?: string): Promise<IWorkflowOperationResult>;
+
+  /**
+   * Record worktree salvage facts for a terminated run (path, branch, HEAD,
+   * dirty state). While the record is unresolved the instance cannot be deleted.
+   */
+  recordWorkflowSalvage(
+    instanceId: string,
+    input: {
+      worktreePath?: string;
+      branch?: string;
+      headSha?: string;
+      dirty?: boolean;
+      changedFileCount?: number;
+      message?: string;
+      required?: boolean;
+    },
+  ): Promise<IWorkflowOperationResult>;
+
+  /** Resolve a salvage record (commit SHA, published SHA, or acknowledgement). */
+  acknowledgeWorkflowSalvage(
+    instanceId: string,
+    input?: {
+      acknowledgedBy?: string;
+      note?: string;
+      salvageSha?: string;
+      publishedSha?: string;
+    },
+  ): Promise<IWorkflowOperationResult>;
 
   // Workflow Events (signal / continue steps that are waiting for an event)
   /**
@@ -540,6 +660,15 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   deleteWorkflowHistory(instanceId: string): Promise<IWorkflowOperationResult>;
   deleteWorkflowHistoryBatch(instanceIds: string[]): Promise<IWorkflowOperationResult>;
   clearWorkflowHistory(workflowDefinitionId: string): Promise<IWorkflowOperationResult>;
+
+  /** Time-scoped retention sweep of terminal instances (COMPLETE / TERMINATED only). */
+  sweepWorkflowInstances(input: IWorkflowRetentionInput): Promise<IWorkflowRetentionResult>;
+
+  /**
+   * Archive terminal instances older than a cutoff to disk, then delete exactly
+   * what was verified. Supersedes the delete-only sweep on the automatic path.
+   */
+  archiveWorkflowInstances(input: IWorkflowArchiveInput): Promise<IWorkflowArchiveResult>;
   
   // Workflow Schedules
   getWorkflowSchedules(pagination?: IPaginationInput): Promise<IPaginatedSchedules>;

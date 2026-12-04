@@ -996,7 +996,7 @@ extend type Mutation {
     user_id: String!, 
     id: String!, 
     roles: [String]!
-  ): CoreSimpleResponse @auth(roles: ["ADMIN"])
+  ): CoreSimpleResponse @auth(scope: AUTHENTICATED)
   
   """
   Creates a new membership record for a user.
@@ -1007,7 +1007,7 @@ extend type Mutation {
     organization: String, 
     businessUnit: String, 
     roles: [String]
-  ): UserMembership @auth(roles: ["ADMIN"])
+  ): UserMembership @auth(scope: AUTHENTICATED)
   
   """
   Switches the user's active context to a specific membership.
@@ -1022,7 +1022,7 @@ extend type Mutation {
   ReactoryCoreRemoveUserMembership(
     user_id: String!, 
     id: String!
-  ): CoreSimpleResponse @auth(roles: ["ADMIN"])
+  ): CoreSimpleResponse @auth(scope: AUTHENTICATED)
 
   """
   Creates a new user and assigns them a membership for a specific ReactoryClient (application).
@@ -1033,7 +1033,7 @@ extend type Mutation {
     clientId: String!,
     password: String,
     roles: [String]
-  ): User @auth(roles: ["ADMIN"])
+  ): User @auth(scope: AUTHENTICATED)
 
   """
   Updates social media profiles for a user.
