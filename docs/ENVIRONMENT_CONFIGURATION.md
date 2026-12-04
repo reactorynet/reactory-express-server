@@ -133,3 +133,39 @@ Every script in `bin/` conforms to this pattern:
 | `bin/build.sh` | `copy_env_file`, `source_env_file`, packages resolved `.env` into build tar |
 | `bin/depends.sh` | Checks for `.env.<env>`, falls back to base `.env` or `./.env` |
 | `bin/terraform.sh` | Sources base `.env` first if present, then environment override if present |
+
+---
+
+## 6. Secret Encryption Keys (`REACTORY_SECRET_KEYS`)
+
+`src/security/secretCrypto.ts` encrypts secrets that are stored for users, such as keychain entries. It uses AES-256-GCM with a key derived by scrypt from a master key and a random salt per record. Each stored record names the key it was written under, and is bound to its owner and name, so it cannot be copied to another user. Older stores (the OAuth token store and module-specific credential encryption) still use their own variables and are not affected by this section.
+
+### Configuration
+
+```bash
+# kid:key pairs, comma-separated. The first entry is the active key.
+REACTORY_SECRET_KEYS=k2026b:<new key>,k2026a:<older key>
+```
+
+- **Active key**: new records are always written under the first entry. The other entries are only used to read records written under them.
+- **Key id (`kid`)**: 1-64 letters, digits, `.`, `_` or `-`. It is stored in every record, so never rename a key id or change the key behind one.
+- **Key**: at least 16 characters; everything after the first `:` of the entry. Generate one with `openssl rand -base64 32`.
+- **Fallback**: only when `REACTORY_SECRET_KEYS` is unset or blank, `REACTORY_CREDENTIAL_KEY` is used as a single key with the id `default`.
+- **No key**: with neither variable set, the server refuses to encrypt or decrypt secrets (`SecretKeyringMissingError`). It never falls back to `SECRET_SAUCE` or any other variable.
+
+Every server process that reads or writes secrets must have the same keyring.
+
+### Adding a key and retiring an old one
+
+1. **Add** the new key at the **end** of the list on every server instance and restart them. Nothing changes yet, but every instance can now read records written under it.
+2. **Activate** it by moving it to the **front** and restarting again. New records are written under it; existing records still decrypt with their own key.
+3. **Re-encrypt** existing records under the active key with the rotation script that ships with the keychain service. It uses `reencrypt()`, which skips records already under the active key.
+4. **Retire** the old key by removing its entry once no record uses it (`needsRotation()` is false for every record). A record still under a removed key fails with `UNKNOWN_KEY_ID`.
+
+If you used the fallback, keep reading the old records by listing the credential key under its id: `REACTORY_SECRET_KEYS=k2026a:<new key>,default:<value of REACTORY_CREDENTIAL_KEY>`. Then re-encrypt and retire `default` as above.
+
+On a single instance, steps 1 and 2 can be one change.
+
+### Backup and loss
+
+> **Warning:** Losing the keyring makes every stored secret unrecoverable. There is no recovery key. Keep the keyring in a secrets manager and back it up separately from database backups; a database backup without its keyring cannot be decrypted, and a keyring stored beside the database protects nothing.

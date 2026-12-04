@@ -34,7 +34,14 @@ export {
   configureYamlFlowRuntime,
   createWorkflowContext,
   getYamlStepRegistry,
+  getWorkflowContextTtlMs,
 } from './execution/YamlFlowRuntime';
+export type { WorkflowIdentity } from './execution/YamlFlowRuntime';
+export {
+  WorkflowIdentityError,
+  isWorkflowIdentityError,
+  type WorkflowIdentityErrorCode,
+} from './execution/WorkflowIdentity';
 
 // NOTE: YamlWorkflowExecutor (the former standalone flat-topological runner) is
 // retained only for design-time validation (used by the GraphQL resolver). The
