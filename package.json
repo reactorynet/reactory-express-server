@@ -229,7 +229,7 @@
     "svg-to-pdfkit": "0.1.8",
     "swagger-jsdoc": "6.2.8",
     "swagger-ui-express": "4.1.6",
-    "tar": "7.4.0",
+    "tar": "8.0.2",
     "tedious": "18.6.1",
     "tree-sitter": "0.25.1",
     "tree-sitter-c-sharp": "0.23.5",
