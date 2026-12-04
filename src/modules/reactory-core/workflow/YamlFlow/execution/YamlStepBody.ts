@@ -6,7 +6,8 @@
  * and at run time this adapter:
  *   1. reads the shared, serializable workflow data (TData) off the engine
  *      instance (context.workflow.data);
- *   2. rebuilds a Reactory context from the carried identity (durable-safe);
+ *   2. rebuilds a Reactory context from the carried identity (durable-safe); an
+ *      identity that no longer resolves fails the step instead of running it;
  *   3. creates the concrete IYamlStep via the shared registry and executes it
  *      with a YAML IStepExecutionContext built from TData;
  *   4. records outputs back into TData.stepResults / TData.outputs and lets
@@ -25,6 +26,7 @@
 import { StepBody, StepExecutionContext, ExecutionResult } from '@reactorynet/workflow-es';
 import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/workflow/InstanceResourceManager';
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
+import { failStepForIdentity } from './WorkflowIdentity';
 import { StepCreationParams } from '../types/WorkflowDefinition';
 import { StepControlDirective, StepExecutionResult } from '../steps/interfaces/IYamlStep';
 import { stampLastActivity } from '../../termination/TerminationReason';
@@ -441,7 +443,15 @@ export class YamlStepBody extends StepBody {
     // Build the logger up front so setup failures (config validation, etc.) are
     // also captured in the instance log, not just step-execution failures.
     const logger = makeLogger(context, data);
-    const reactoryContext = await createWorkflowContext(data.__identity);
+    // An identity that cannot be resolved fails the step (and, unless the lookup
+    // itself failed, terminates the run). It never falls back to the system context.
+    let reactoryContext: Awaited<ReturnType<typeof createWorkflowContext>>;
+    try {
+      reactoryContext = await createWorkflowContext(data.__identity);
+    } catch (err) {
+      stampLastActivity(context.workflow);
+      throw failStepForIdentity({ instance: context.workflow, data, step: def, error: err, logger });
+    }
     const registry = getYamlStepRegistry();
 
     // Marker so the catch-all below doesn't double-log a failure already logged
