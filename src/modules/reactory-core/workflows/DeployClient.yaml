@@ -10,6 +10,11 @@ version: 1.0.0
 description: "Compiles and deploys Reactory PWA Client frontends with cache clearing, configuration generation, and deployment synchronization to Kubernetes, Podman, or S3/distribution targets."
 tags: [build, deploy, client, pwa, kubernetes, podman]
 metadata:
+  # Role lock, enforced by the workflow service: who may see and start this
+  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; SYSTEM keeps
+  # the system identity working.
+  security:
+    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM]
   timeout: 900000
 
 inputs:

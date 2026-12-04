@@ -169,3 +169,37 @@ On a single instance, steps 1 and 2 can be one change.
 ### Backup and loss
 
 > **Warning:** Losing the keyring makes every stored secret unrecoverable. There is no recovery key. Keep the keyring in a secrets manager and back it up separately from database backups; a database backup without its keyring cannot be decrypted, and a keyring stored beside the database protects nothing.
+
+---
+
+## 7. Workflow Access
+
+`ReactoryWorkflowService` checks every list, read and start of a workflow definition with `core.WorkflowAccessService` (`src/modules/reactory-core/workflow/access/`). Two variables shape what it allows for the workflows that ship with the platform.
+
+### Development workflows (`REACTORY_DEV_WORKFLOWS`)
+
+The `reactory-dev.*` workflows (git commit, test runs, client and desktop builds, local podman deploys, health and self-healing loops) run commands against the server's own source tree. They belong on development servers.
+
+```bash
+# enabled | disabled. Unset: enabled unless NODE_ENV=production.
+REACTORY_DEV_WORKFLOWS=disabled
+```
+
+- **Unset or blank**: registered when `NODE_ENV` is not `production`, not registered when it is.
+- **`enabled`** (or `true`, `on`, `yes`, `1`): registered, also in production.
+- **`disabled`** (or `false`, `off`, `no`, `0`): not registered.
+- **Any other value**: not registered, and a warning is logged at startup.
+
+When they are not registered, the workflow service also treats every workflow in the `reactory-dev` namespace as unknown, for every caller, including copies that earlier runs left in `$REACTORY_DATA/workflows/catalog/reactory-dev/`. Schedules start workflows through the runner directly, so do not schedule a `reactory-dev` workflow on a server where they are turned off.
+
+Whether registered or not, each `reactory-dev` workflow is role-locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN`, `SYSTEM` and `DEVELOPER`: a user with only `USER` can neither see nor start it.
+
+### Platform workflows without roles (`REACTORY_WORKFLOW_PLATFORM_ACCESS`)
+
+A shipped or catalog workflow that declares no roles follows this setting.
+
+- **`legacy-open`** (default): any signed-in user of the client may see and start it, as before access checks existed.
+- **`restricted`**: only `ADMIN` and `WORKFLOW_ADMIN` of the client, and platform roles, may.
+- **Any other value**: `restricted`, with a warning.
+
+A workflow declares roles in its YAML under `metadata.security.roles`, or in its module registration as `roles`. The deployment, cluster sync, archive and purge workflows in `core` ship locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN` and `SYSTEM`, in every version found in the catalog.
