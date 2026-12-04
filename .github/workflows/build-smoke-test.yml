@@ -77,16 +77,13 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # setup-node first: a runner without a preinstalled Node has no `corepack`
+      # until it has run. This job does not use setup-node's Yarn cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
