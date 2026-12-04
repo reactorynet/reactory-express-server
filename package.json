@@ -156,7 +156,7 @@
     "ioredis": "^5.6.1",
     "isomorphic-fetch": "^3.0.0",
     "javascript-state-machine": "^3.0.1",
-    "js-yaml": "^4.1.0",
+    "js-yaml": "^4.3.2",
     "jsonwebtoken": "^8.1.0",
     "jwt-simple": "^0.5.6",
     "lodash": "^4.17.15",
