@@ -345,6 +345,19 @@ private discoverModuleSteps(): void {
 }
 ```
 
+### Step Trust and Workflow Tiers
+
+Every registered step type has a trust level, `safe` or `privileged`, set with the `trust` registration option. A step is `safe` only when it works on the run's own data (inputs, variables, step results, the instance `env`) and cannot reach the file system, a shell, a database, the network, another workflow instance's data or arbitrary server code, and does not evaluate code the author supplied. A step registered without `trust` is `privileged`, so a module's steps stay closed until someone reviews them and registers them with `trust: 'safe'`. The level of each core step, with the reason, is next to its registration in `YamlStepRegistry.registerDefaultSteps()`, and `getStepCatalog()` returns it.
+
+Each built YAML definition has a tier, passed as the optional second argument of `buildYamlWorkflowClass(definition, tier)`:
+
+| | `trusted` (default) | `restricted` |
+| --- | --- | --- |
+| Steps | All | Only `safe` steps. A privileged step is refused when reached: the run is terminated with a recorded reason and the step does not execute. A privileged structural step (`condition`, `for_each`, `while`, `wait_event`) is not interpreted, so its expressions and child steps never run. |
+| `${env.X}`, `${process.env.X}` | Instance `env`, then the server's `process.env` | Instance `env` only |
+
+The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved.
+
 ### Built-in Step Types
 
 All 12 core steps are located in `YamlFlow/steps/core/` and extend `BaseYamlStep`:
