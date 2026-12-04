@@ -1,5 +1,6 @@
 import Reactory from '@reactorynet/reactory-core';
 import { service } from '@reactory/server-core/application/decorators';
+import { roles } from '@reactory/server-core/authentication/decorators';
 import {
   WorkflowRunner,
 } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/WorkflowRunner';
@@ -16,6 +17,11 @@ import {
   IScheduleConfigInput,
   IUpdateScheduleInput,
   IWorkflowFilterInput,
+  IWorkflowQueryOptions,
+  IWorkflowRetentionInput,
+  IWorkflowRetentionResult,
+  type IWorkflowArchiveInput,
+  IWorkflowArchiveResult,
   IInstanceFilterInput,
   IAuditFilterInput,
   IPaginationInput,
@@ -46,10 +52,36 @@ import {
   IWorkflowValidationError,
 } from './types';
 import { IScheduleConfig } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
+import {
+  WorkflowArchiveFailureError,
+  coerceBoolean,
+} from '@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService';
 import { IWorkflowInstance, IWorkflowLifecycleStats, WorkflowStatus, WorkflowPriority } from '@reactory/server-modules/reactory-core/workflow/LifecycleManager/LifecycleManager';
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
 import { IScheduledWorkflow, ISchedulerStats } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
+
+/**
+ * Roles allowed to run the retention/archive path (`archiveWorkflowInstances`).
+ *
+ * #169 item 1: the GraphQL `sweepWorkflowInstances` mutation is `@auth`-guarded,
+ * but this service METHOD had no guard at all — and every workflow reaches it
+ * through `service_invoke`. It ARCHIVES and then DELETES rows from MongoDB, so a
+ * workflow running under any ordinary user could destroy history that was never
+ * exported. `core.WorkflowArchiveService.purgeArchives` has carried a guard since
+ * #166; this is the same rule for the archiver.
+ *
+ * `SYSTEM` is in the list on purpose: the scheduled
+ * `core.ArchiveWorkflowRuns@1.0.0` runs with no `runAs`, so the step's context is
+ * the system context (its user carries `SYSTEM`). Silently stopping retention is
+ * the failure mode to avoid here, so a schedule that DOES set `runAs` must name
+ * an ADMIN / WORKFLOW_ADMIN / SYSADMIN user — see the test that pins the
+ * scheduled path.
+ *
+ * `SYSADMIN` is included because it is the other platform role
+ * (`utils/platformRoles.PLATFORM_ROLES`) beside `SYSTEM`.
+ */
+export const WORKFLOW_ARCHIVE_ROLES: string[] = ['ADMIN', 'WORKFLOW_ADMIN', 'SYSADMIN', 'SYSTEM'];
 
 @service({
   name: "ReactoryWorkflowService",
@@ -336,30 +368,51 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   }
 
   // Workflow Registry
-  async getWorkflows(filter?: IWorkflowFilterInput, pagination?: IPaginationInput): Promise<IPaginatedWorkflows> {
+  async getWorkflows(
+    filter?: IWorkflowFilterInput,
+    pagination?: IPaginationInput,
+    options?: IWorkflowQueryOptions
+  ): Promise<IPaginatedWorkflows> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
 
       // Get registered workflows from WorkflowRunner
       const allWorkflows = await workflowRunner?.getRegisteredWorkflows() as any as RegisteredWorkflow[] || [];
 
-      // Get execution stats from MongoDB
-      const executionStats = await this.getWorkflowExecutionStats();
+      // Statistics are OPT-IN.
+      //
+      // Computing them requires an aggregation over the entire workflow-instance
+      // collection (instances embed their executionPointers, ~65KB/row), which was
+      // measured at ~50s on a 4.4GB collection - and the enrichment below used to
+      // request it TWICE (once for byStatus, once for failed pointers). Callers
+      // that only need identity - the support-ticket AI action just picks the
+      // newest version to launch - must not pay for a scan whose result they drop.
+      //
+      // Filters defined in terms of statistics force the extra work on, otherwise
+      // they would filter on a value nobody computed.
+      const filterNeedsStatistics =
+        filter?.hasErrors !== undefined || filter?.neverRun !== undefined;
+      const includeStatistics = options?.includeStatistics === true || filterNeedsStatistics;
 
       // Get scheduler and lifecycle manager for active status
       const scheduler = workflowRunner?.getScheduler();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
 
-      // Get counts of non-terminated instances with failed execution pointers
-      // This captures step-level failures that workflow-es hasn't marked as TERMINATED
-      const failedStepCounts = await lifecycleManager?.getInstancesWithFailedSteps() || {};
+      // ONE provider scan, shared by both halves, coalesced and cached.
+      const snapshot = includeStatistics
+        ? await lifecycleManager?.getInstanceStatsSnapshot({ maxAgeMs: options?.statsMaxAgeMs })
+        : null;
+      const executionStats = snapshot?.stats ?? null;
+      // Counts of non-terminated instances with failed execution pointers - these
+      // capture step-level failures that workflow-es hasn't marked TERMINATED.
+      const failedStepCounts = snapshot?.instancesWithFailedSteps ?? {};
 
       // Enrich workflows with execution stats and active status
       const enrichedWorkflows = await Promise.all(allWorkflows.map(async (workflow: any) => {
         const workflowId = `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
 
-        // Get execution statistics from MongoDB
-        const stats = executionStats.byWorkflowDefinition.find(
+        // Per-definition rollup (null when statistics were not requested).
+        const stats = executionStats?.byWorkflowDefinition.find(
           s => s.workflowDefinitionId === workflowId
         );
 
@@ -400,12 +453,18 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
           status: isActive ? 'ACTIVE' : 'INACTIVE',
           workflowType: workflow.workflowType || 'CODE',
           location: workflow.location || undefined,
-          statistics: {
-            totalExecutions,
-            successfulExecutions,
-            failedExecutions,
-            averageExecutionTime: executionStats.averageCompletionTime || 0
-          }
+          // Omitted entirely when statistics were not requested, so the resolver
+          // returns null and the client sees no fabricated zeros.
+          ...(includeStatistics
+            ? {
+                statistics: {
+                  totalExecutions,
+                  successfulExecutions,
+                  failedExecutions,
+                  averageExecutionTime: executionStats?.averageCompletionTime || 0
+                }
+              }
+            : {}),
         };
       }));
 
@@ -1045,13 +1104,45 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async getWorkflowInstance(instanceId: string): Promise<IWorkflowInstance> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      const instance = await workflowRunner?.getLifecycleManager()?.getWorkflowInstance(instanceId);
-      
-      if (!instance) {
+      const lifecycleManager = workflowRunner?.getLifecycleManager();
+
+      // In-memory instances (legacy / lifecycle-manager-tracked) win.
+      const inMemory = lifecycleManager?.getWorkflowInstance(instanceId);
+      if (inMemory) {
+        return inMemory;
+      }
+
+      // Engine instances (every YAML workflow, including ProcessAITicket) are
+      // never registered with the lifecycle manager — it only tracks instances it
+      // created itself. Reading the in-memory map alone therefore made the
+      // `workflowInstance` query throw for exactly the runs this platform
+      // executes, and would have made the terminationReason / lastActivity /
+      // salvage fields permanently null. Hydrate the persisted instance through
+      // the history read path (the one that carries those fields) instead.
+      const persisted = await lifecycleManager?.getWorkflowHistoryById(instanceId);
+      if (!persisted) {
         throw new Error(`Workflow instance ${instanceId} not found`);
       }
 
-      return instance;
+      const data = (persisted.data || {}) as Record<string, any>;
+      return {
+        id: persisted.id,
+        workflowDefinitionId: persisted.workflowDefinitionId,
+        version: persisted.version,
+        // Numeric engine status: the GraphQL instanceStatus resolver maps it.
+        status: persisted.status,
+        createTime: persisted.createTime,
+        completeTime: persisted.completeTime,
+        startTime: persisted.createTime,
+        endTime: persisted.completeTime,
+        duration: persisted.duration,
+        input: data.inputs ?? null,
+        output: data.outputs ?? null,
+        steps: persisted.executionPointers || [],
+        terminationReason: persisted.terminationReason ?? null,
+        lastActivity: persisted.lastActivity ?? null,
+        salvage: persisted.salvage ?? null,
+      } as unknown as IWorkflowInstance;
     } catch (error) {
       this.context.log('Error getting workflow instance', { error }, 'error');
       throw error;
@@ -1133,10 +1224,18 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
-  async cancelWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult> {
+  async cancelWorkflowInstance(instanceId: string, reason?: string): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      await workflowRunner?.cancelWorkflowInstance(instanceId);
+      // `reason` is persisted as the instance's termination reason
+      // (code: cancelled). Without it a cancelled run was indistinguishable from
+      // a crash in the history view. Kept as a one-argument call when no reason is
+      // supplied so existing callers/mocks see the unchanged signature.
+      if (reason) {
+        await workflowRunner?.cancelWorkflowInstance(instanceId, reason);
+      } else {
+        await workflowRunner?.cancelWorkflowInstance(instanceId);
+      }
       
       return {
         success: true,
@@ -1147,6 +1246,85 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       return {
         success: false,
         message: `Failed to cancel workflow instance: ${error.message}`
+      };
+    }
+  }
+
+  /**
+   * Record worktree salvage facts for a terminated run.
+   *
+   * The engine deliberately knows nothing about git: the workflow that owns the
+   * worktree reports { path, branch, headSha, dirty, changedFileCount } and the
+   * engine persists it and refuses to let the instance be deleted until the
+   * record is resolved. See WorkflowInstanceLifecycleRecorder.
+   */
+  async recordWorkflowSalvage(
+    instanceId: string,
+    input: {
+      worktreePath?: string;
+      branch?: string;
+      headSha?: string;
+      dirty?: boolean;
+      changedFileCount?: number;
+      message?: string;
+      required?: boolean;
+    },
+  ): Promise<IWorkflowOperationResult> {
+    try {
+      if (!instanceId) {
+        return { success: false, message: 'instanceId is required' };
+      }
+      if (!input || !input.worktreePath) {
+        return { success: false, message: 'worktreePath is required to record salvage' };
+      }
+      const workflowRunner = await this.getWorkflowRunner();
+      const record = await workflowRunner?.recordWorktreeSalvage(instanceId, input);
+      if (!record) {
+        return { success: false, message: `Could not record salvage for instance ${instanceId}` };
+      }
+      return {
+        success: true,
+        message: `Recorded salvage for instance ${instanceId}`,
+        data: record,
+      };
+    } catch (error) {
+      this.context.log('Error recording workflow salvage', { error, instanceId }, 'error');
+      return {
+        success: false,
+        message: `Failed to record salvage: ${error.message}`,
+      };
+    }
+  }
+
+  /**
+   * Resolve a salvage record so the instance can be cleaned up: a commit that
+   * preserved the work, a published merge, or an explicit acknowledgement.
+   */
+  async acknowledgeWorkflowSalvage(
+    instanceId: string,
+    input: {
+      acknowledgedBy?: string;
+      note?: string;
+      salvageSha?: string;
+      publishedSha?: string;
+    } = {},
+  ): Promise<IWorkflowOperationResult> {
+    try {
+      const workflowRunner = await this.getWorkflowRunner();
+      const record = await workflowRunner?.acknowledgeWorktreeSalvage(instanceId, input);
+      if (!record) {
+        return { success: false, message: `No salvage record found for instance ${instanceId}` };
+      }
+      return {
+        success: true,
+        message: `Salvage acknowledged for instance ${instanceId}`,
+        data: record,
+      };
+    } catch (error) {
+      this.context.log('Error acknowledging workflow salvage', { error, instanceId }, 'error');
+      return {
+        success: false,
+        message: `Failed to acknowledge salvage: ${error.message}`,
       };
     }
   }
@@ -1393,6 +1571,263 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   // ============================================
 
   /**
+   * Retention sweep — now an ALIAS for {@link archiveWorkflowInstances}.
+   *
+   * RC2: this used to call `sweepExpiredInstances`, which deletes terminal
+   * instances WITHOUT exporting them. It was guarded only against a *scheduled*
+   * archive workflow, and `core.ArchiveWorkflowRuns@1.0.0` is not scheduled by
+   * default — so in a default deployment a WORKFLOW_ADMIN calling this mutation
+   * still destroyed history that had never been archived, silently. That is the
+   * exact loss B5 says must be resolved, so the mutation now takes B5's second
+   * option: "make it call the archive first and delete only what the archive
+   * verified".
+   *
+   * Consequences of the change:
+   *  - `deleted`/`matched` are populated from the archive outcome, so the
+   *    existing callers and message wording keep working;
+   *  - anything ineligible for archival (a RUNNABLE row, a salvage-blocked row)
+   *    is NOT deleted — that is the point;
+   *  - a `dryRun` reports what would be archived and deleted, and writes nothing;
+   *  - `LifecycleManager.sweepExpiredInstances` still exists (and is still
+   *    tested) but is no longer reachable from any mutation or timer. Retiring it
+   *    outright is a follow-up once nothing else references it.
+   *
+   * Only COMPLETE and TERMINATED instances are eligible - Runnable and Suspended
+   * instances are live work and are refused even if a caller asks for them.
+   *
+   * RESIDUAL GAP (#169 item 1). This alias reaches the archive through
+   * `lifecycleManager.archiveExpiredInstances` rather than through
+   * `this.archiveWorkflowInstances`, so it does NOT inherit that method's
+   * `@roles(WORKFLOW_ARCHIVE_ROLES)` guard — its only gate is the `@auth` on the
+   * GraphQL mutation, and a workflow can call it through `service_invoke` too.
+   * Routing it through the guarded method would change who may use the
+   * Operations dashboard (the form admits WORKFLOW_OPERATOR and USER), which is
+   * a product decision, so it is recorded here rather than changed silently.
+   *
+   * The exposure is NARROWER than "an unprivileged caller can archive anything"
+   * (review S3 on #170). Because the window resolves through the shared
+   * raise-only clamp, such a caller cannot pick a window narrower than
+   * `REACTORY_WORKFLOW_ARCHIVE_DAYS`; only COMPLETE and TERMINATED rows are ever
+   * eligible; and a row is deleted only after its archive has been written and
+   * verified. What remains is extra LOAD and TIMING on a collection that is
+   * already the slowest thing in the platform — not unauthorised data loss.
+   */
+  async sweepWorkflowInstances(input: IWorkflowRetentionInput): Promise<IWorkflowRetentionResult> {
+    const startedAt = Date.now();
+    const dryRun = coerceBoolean(input?.dryRun, false);
+    try {
+      const workflowRunner = await this.getWorkflowRunner();
+      const lifecycleManager = workflowRunner?.getLifecycleManager();
+
+      if (!lifecycleManager) {
+        return {
+          success: false,
+          message: 'No lifecycle manager available - the workflow persistence provider is not configured.',
+          matched: 0,
+          deleted: 0,
+          batches: 0,
+          hasMore: false,
+          cutoff: new Date().toISOString(),
+          statuses: [],
+          dryRun,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+
+      // RC2: there is no delete-without-archive path any more. The sweep is an
+      // alias for the archive, so "delete" only ever follows "verified".
+      const statusNames = input?.statuses;
+      let statuses: number[] | undefined;
+
+      if (Array.isArray(statusNames) && statusNames.length > 0) {
+        const normalised = statusNames.map((s) => String(s).trim().toUpperCase());
+
+        // Reject unknown names instead of silently dropping them. Filtering them
+        // out meant a typo (e.g. "COMPLETED") produced an empty list, which then
+        // fell back to the default [COMPLETE, TERMINATED] - so a caller who asked
+        // for something narrow got the widest possible sweep instead of an error.
+        // `hasOwnProperty` alone also accepts numeric strings ("2"), because a
+        // numeric enum carries a reverse mapping: WorkflowESStatus['2'] === 'COMPLETE'.
+        // Those resolve to a NAME rather than a number and would later be rejected
+        // by the lifecycle manager with a confusing "only COMPLETE and TERMINATED"
+        // message. Require a forward, numeric-valued mapping instead.
+        const unknown = normalised.filter(
+          (name) => typeof (WorkflowESStatus as any)[name] !== 'number'
+        );
+        if (unknown.length > 0) {
+          const valid = Object.keys(WorkflowESStatus).filter((k) => Number.isNaN(Number(k)));
+          return {
+            success: false,
+            message: `Unknown workflow status name(s): ${unknown.join(', ')}. Valid values: ${valid.join(', ')}.`,
+            matched: 0,
+            deleted: 0,
+            batches: 0,
+            hasMore: false,
+            cutoff: new Date().toISOString(),
+            statuses: [],
+            dryRun,
+            durationMs: Date.now() - startedAt,
+          };
+        }
+
+        statuses = normalised.map((name) => (WorkflowESStatus as any)[name] as number);
+      }
+
+      const archive = await lifecycleManager.archiveExpiredInstances({
+        olderThanDays: input?.olderThanDays,
+        statuses: statuses as any,
+        batchSize: input.batchSize,
+        maxBatches: input.maxBatches,
+        dryRun,
+      });
+
+      // `matched` is the retention predicate's count, and it comes from the
+      // archive's STRUCTURED `eligible` field — never from `archived`/`deleted`,
+      // which are 0 by definition on a dry run. Deriving it from those counts
+      // made a 67,246-row backlog report `matched: 0` alongside the archive's own
+      // "67246 ... would be archived": the exact PR #144 bug class this ticket
+      // names, in the one mutation an operator uses to SIZE the delete.
+      //
+      // `IWorkflowRetentionResult.matched` is documented as "instances matched by
+      // the retention predicate", so this is also the published GraphQL contract.
+      const matched = typeof archive.eligible === 'number'
+        ? archive.eligible
+        : archive.archived + archive.deleted;
+
+      // Word the message for the MODE, and never re-word the archive's own.
+      // A failed run (a held lock, a verification failure, no REACTORY_DATA) must
+      // read as what happened, not as "nothing found" — that inversion is how a
+      // stopped archive becomes invisible.
+      const message = !archive.success
+        ? archive.message
+        : dryRun
+          ? archive.message
+          : archive.deleted > 0 || archive.archived > 0
+            ? `Archived and deleted ${archive.deleted} terminal instance(s) older than ${archive.cutoff} ` +
+              `(${archive.archived} archived, ${archive.logsMoved} log file(s))`
+            : `No terminal instances older than ${archive.cutoff} were found`;
+
+      return {
+        success: archive.success,
+        message,
+        matched,
+        deleted: archive.deleted,
+        batches: archive.batches,
+        hasMore: archive.hasMore,
+        cutoff: archive.cutoff,
+        statuses: (statuses && statuses.length > 0 ? statuses : [WorkflowESStatus.COMPLETE, WorkflowESStatus.TERMINATED])
+          .map((s: number) => WorkflowESStatus[s]),
+        dryRun,
+        durationMs: Date.now() - startedAt,
+      };
+    } catch (error) {
+      this.context.log('Error sweeping workflow instances', { error, input }, 'error');
+      return {
+        success: false,
+        message: `Retention sweep failed: ${error?.message || String(error)}`,
+        matched: 0,
+        deleted: 0,
+        batches: 0,
+        hasMore: false,
+        cutoff: new Date().toISOString(),
+        statuses: [],
+        dryRun,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  /**
+   * Archive terminal workflow instances older than a cutoff, then delete only
+   * what was written and verified on disk.
+   *
+   * This is the entry point behind the `core.ArchiveWorkflowRuns@1.0.0` YAML
+   * workflow (`service_invoke`). It SUPERSEDES the delete-only retention sweep
+   * on the automatic path: `startRetentionSweeper` now calls this instead of
+   * `sweepExpiredInstances`, because a run that is deleted but never exported
+   * cannot be recovered, while an exported-but-not-deleted run can simply be
+   * deleted on the next pass.
+   *
+   * CONTRACT (same shape as `sweepWorkflowInstances`, one mental model):
+   *  - `dryRun` reports the EXACT eligible count and writes/deletes nothing;
+   *  - work is bounded by `batchSize` x `maxBatches` and `hasMore` reports the
+   *    remainder;
+   *  - an empty eligible set is a clean no-op with a truthful message;
+   *  - a batch whose written gzip fails verification leaves MongoDB untouched.
+   *
+   * AUTHORISATION (#169 item 1). This method deletes rows once they are archived,
+   * so it carries the same guard as the purge: {@link WORKFLOW_ARCHIVE_ROLES}.
+   * The guard is on the METHOD, not only on the GraphQL mutation, because a
+   * workflow reaches it through `service_invoke` without passing a resolver.
+   * The scheduled `core.ArchiveWorkflowRuns@1.0.0` path runs under the system
+   * context (`SYSTEM`), which the list includes; a runAs schedule must name an
+   * ADMIN / WORKFLOW_ADMIN / SYSADMIN user.
+   */
+  @roles(WORKFLOW_ARCHIVE_ROLES)
+  async archiveWorkflowInstances(input: IWorkflowArchiveInput): Promise<IWorkflowArchiveResult> {
+    const startedAt = Date.now();
+    // YAML `service_invoke` interpolates inputs to strings; parse leniently so a
+    // scheduled dry run cannot be reported as a real one (or vice versa).
+    const dryRun = coerceBoolean(input?.dryRun, false);
+
+    const failure = (message: string): IWorkflowArchiveResult => ({
+      success: false,
+      message,
+      archived: 0,
+      deleted: 0,
+      logsMoved: 0,
+      logsMissing: 0,
+      skippedSalvage: 0,
+      alreadyArchived: 0,
+      eligible: 0,
+      batches: 0,
+      hasMore: false,
+      stopReason: 'noEligible',
+      rearchived: 0,
+      cutoff: new Date().toISOString(),
+      archiveRoot: '',
+      bytesWritten: 0,
+      durationMs: Date.now() - startedAt,
+      dryRun,
+      buckets: [],
+    });
+
+    try {
+      const workflowRunner = await this.getWorkflowRunner();
+      const lifecycleManager = workflowRunner?.getLifecycleManager();
+
+      if (!lifecycleManager) {
+        throw new WorkflowArchiveFailureError(
+          failure(
+            'No lifecycle manager available - the workflow persistence provider is not configured.',
+          ),
+        );
+      }
+
+      const result = await lifecycleManager.archiveExpiredInstances(input);
+
+      // RC3: the scheduled workflow must not go green on a failed archive.
+      // `ServiceInvokeStep` only reports failure when the method THROWS, and the
+      // workflow's `checkSuccess` condition merely logs — so returning a
+      // `success:false` result made a verification failure, a missing
+      // REACTORY_DATA or a locked root look like a completed run forever. Nothing
+      // else in this codebase consumes this method as a value (there is no
+      // GraphQL mutation for it), so throwing is safe here and correct there.
+      if (!result.success) {
+        throw new WorkflowArchiveFailureError(result);
+      }
+
+      return result;
+    } catch (error) {
+      if (error instanceof WorkflowArchiveFailureError) throw error;
+      this.context.log('Error archiving workflow instances', { error, input }, 'error');
+      throw new WorkflowArchiveFailureError(
+        failure(`Workflow archive failed: ${error?.message || String(error)}`),
+      );
+    }
+  }
+
+  /**
    * Delete a single workflow execution history item
    * @param instanceId - The workflow instance ID to delete
    * @returns Operation result
@@ -1455,11 +1890,18 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       const lifecycleManager = workflowRunner?.getLifecycleManager();
       
       const result = await lifecycleManager.clearWorkflowHistory(workflowDefinitionId);
-      
+
       return {
         success: result.success,
         message: result.message,
-        data: { deletedCount: result.deletedCount }
+        // `skippedSalvage`/`blockedInstanceIds` are surfaced so an operator can
+        // see exactly which runs were held back instead of silently losing them.
+        data: {
+          deletedCount: result.deletedCount,
+          skippedSalvage: result.skippedSalvage ?? 0,
+          blockedInstanceIds: result.blockedInstanceIds ?? [],
+          hasMore: result.hasMore ?? false,
+        },
       };
     } catch (error) {
       this.context.log('Error clearing workflow history', { error, workflowDefinitionId }, 'error');

@@ -22,6 +22,11 @@ import logger from '@reactory/server-core/logging';
  *     BUSINESS_UNIT  membership on the business unit named by `buArg` (within
  *                    `orgArg` when given), or on that organisation, or a
  *                    tenant-wide membership.
+ *     AUTHENTICATED  any signed-in, non-anonymous user; `roles` is ignored.
+ *                    For fields whose resolver checks authority against a
+ *                    target taken from its arguments (a `clientId`), where a
+ *                    check on the request's tenant would reject authorized
+ *                    callers. The resolver must enforce that authority.
  *   A narrower scope inherits from the wider one, so a tenant ADMIN keeps
  *   access to every organisation. A scoped check whose argument is missing
  *   from the request is denied.
@@ -40,7 +45,7 @@ import logger from '@reactory/server-core/logging';
  * to `enabled: true, value: false`. Strict is the default.
  */
 
-export type AuthScope = 'TENANT' | 'ORGANIZATION' | 'BUSINESS_UNIT';
+export type AuthScope = 'TENANT' | 'ORGANIZATION' | 'BUSINESS_UNIT' | 'AUTHENTICATED';
 
 export interface AuthDirectiveArgs {
   roles?: string[];
@@ -107,6 +112,8 @@ export const isPermitted = (
     roles.some((role) => context.hasRole(role, partner, asDoc(organizationId), asDoc(businessUnitId)) === true);
 
   switch (scope) {
+    case 'AUTHENTICATED':
+      return !isAnonymous(context);
     case 'ORGANIZATION': {
       const organizationId = idFrom(args, directive.orgArg);
       if (!organizationId) return false;

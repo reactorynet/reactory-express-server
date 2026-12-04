@@ -9,7 +9,7 @@ import {
  } from "@reactory/server-modules/reactory-core/models/ReactoryCalendar";
 import { service } from "@reactory/server-core/application/decorators/service";
 import { PostgresDataSource } from "../models";
-import { Models } from '@reactorynet/reactory-core';
+import { CalendarServiceTriggerType, CalendarTriggerEventType, CalendarWorkflowTriggerType } from '@reactory/server-modules/reactory-core/models/ReactoryCalendar/enums';
 import { ReactoryCalendarEntryService } from "./ReactoryCalendarEntryService";
 
 @service({
@@ -66,7 +66,7 @@ export class ReactoryCalendarIntegrationService implements Reactory.Service.IRea
    */
   async processWorkflowTriggers(
     entry: ReactoryCalendarEntry,
-    eventType:  Models.ReactoryCalendarTriggerEventType
+    eventType:  Reactory.Models.ReactoryCalendarTriggerEventType
   ): Promise<void> {
     try {
       // Find relevant workflow triggers for this entry
@@ -77,16 +77,16 @@ export class ReactoryCalendarIntegrationService implements Reactory.Service.IRea
       // Filter triggers that match the event type
       const relevantTriggers = workflowTriggers.filter(trigger => {
         switch (eventType) {
-          case Models.ReactoryCalendarTriggerEventType.CREATED:
-            return trigger.triggerType === Models.ReactoryCalendarWorkflowTriggerType.ON_CREATE;
-          case Models.ReactoryCalendarTriggerEventType.UPDATED:
-            return trigger.triggerType === Models.ReactoryCalendarWorkflowTriggerType.ON_UPDATE;
-          case Models.ReactoryCalendarTriggerEventType.DELETED:
-            return trigger.triggerType === Models.ReactoryCalendarWorkflowTriggerType.ON_DELETE;
-          case Models.ReactoryCalendarTriggerEventType.STARTING:
-            return trigger.triggerType === Models.ReactoryCalendarWorkflowTriggerType.TIME_BASED;
-          case Models.ReactoryCalendarTriggerEventType.PARTICIPANT_RESPONSE:
-            return trigger.triggerType === Models.ReactoryCalendarWorkflowTriggerType.PARTICIPANT_RESPONSE;
+          case CalendarTriggerEventType.CREATED:
+            return trigger.triggerType === CalendarWorkflowTriggerType.ON_CREATE;
+          case CalendarTriggerEventType.UPDATED:
+            return trigger.triggerType === CalendarWorkflowTriggerType.ON_UPDATE;
+          case CalendarTriggerEventType.DELETED:
+            return trigger.triggerType === CalendarWorkflowTriggerType.ON_DELETE;
+          case CalendarTriggerEventType.STARTING:
+            return trigger.triggerType === CalendarWorkflowTriggerType.TIME_BASED;
+          case CalendarTriggerEventType.PARTICIPANT_RESPONSE:
+            return trigger.triggerType === CalendarWorkflowTriggerType.PARTICIPANT_RESPONSE;
           default:
             return false;
         }
@@ -118,16 +118,16 @@ export class ReactoryCalendarIntegrationService implements Reactory.Service.IRea
       // Filter triggers that match the event type
       const relevantTriggers = serviceTriggers.filter(trigger => {
         switch (eventType) {
-          case Models.ReactoryCalendarTriggerEventType.CREATED:
-            return trigger.triggerType === Models.ReactoryCalendarServiceTriggerType.ON_CREATE;
-          case Models.ReactoryCalendarTriggerEventType.UPDATED:
-            return trigger.triggerType === Models.ReactoryCalendarServiceTriggerType.ON_UPDATE;
-          case Models.ReactoryCalendarTriggerEventType.DELETED:
-            return trigger.triggerType === Models.ReactoryCalendarServiceTriggerType.ON_DELETE;
-          case Models.ReactoryCalendarTriggerEventType.STARTING:
-            return trigger.triggerType === Models.ReactoryCalendarServiceTriggerType.TIME_BASED;
-          case Models.ReactoryCalendarTriggerEventType.PARTICIPANT_RESPONSE:
-            return trigger.triggerType === Models.ReactoryCalendarServiceTriggerType.PARTICIPANT_RESPONSE;
+          case CalendarTriggerEventType.CREATED:
+            return trigger.triggerType === CalendarServiceTriggerType.ON_CREATE;
+          case CalendarTriggerEventType.UPDATED:
+            return trigger.triggerType === CalendarServiceTriggerType.ON_UPDATE;
+          case CalendarTriggerEventType.DELETED:
+            return trigger.triggerType === CalendarServiceTriggerType.ON_DELETE;
+          case CalendarTriggerEventType.STARTING:
+            return trigger.triggerType === CalendarServiceTriggerType.TIME_BASED;
+          case CalendarTriggerEventType.PARTICIPANT_RESPONSE:
+            return trigger.triggerType === CalendarServiceTriggerType.PARTICIPANT_RESPONSE;
           default:
             return false;
         }
@@ -202,12 +202,12 @@ export class ReactoryCalendarIntegrationService implements Reactory.Service.IRea
   async getPendingTimeBasedTriggers(currentTime: Date = new Date()): Promise<ReactoryCalendarWorkflowTrigger[]> {
     // Find workflow triggers that should fire based on time
     const workflowTriggers = await this.workflowTriggerRepository.find({
-      where: { triggerType: Models.ReactoryCalendarWorkflowTriggerType.TIME_BASED }
+      where: { triggerType: CalendarWorkflowTriggerType.TIME_BASED }
     });
 
     // Find service triggers that should fire based on time
     const serviceTriggers = await this.serviceTriggerRepository.find({
-      where: { triggerType: Models.ReactoryCalendarServiceTriggerType.TIME_BASED }
+      where: { triggerType: CalendarServiceTriggerType.TIME_BASED }
     });
 
     // Filter triggers that are due to execute
@@ -237,7 +237,7 @@ export class ReactoryCalendarIntegrationService implements Reactory.Service.IRea
         });
 
         if (entry) {
-          await this.executeWorkflowTrigger(trigger, entry, Models.ReactoryCalendarTriggerEventType.STARTING);
+          await this.executeWorkflowTrigger(trigger, entry, CalendarTriggerEventType.STARTING);
         }
       } catch (error) {
         console.error(`Error processing time-based trigger ${trigger.id}:`, error);

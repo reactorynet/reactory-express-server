@@ -2,11 +2,13 @@ import Reactory from "@reactorynet/reactory-core";
 import { anonymousAccountSeeds, warnGeneratedAnonymousPassword } from '@reactory/server-core/authentication/password/anonymousAccounts';
 import { ObjectId } from "mongodb";
 import ApiError, {
+  InsufficientPermissions,
   RecordNotFoundError,
   UserExistsError,
   UserValidationError,
 } from "@reactory/server-core/exceptions";
 import User from '@reactory/server-modules/reactory-core/models/User'
+import Organigram from '@reactory/server-modules/reactory-core/models/Organigram';
 import ReactoryClient from '@reactory/server-modules/reactory-core/models/ReactoryClient';
 import Organization from '@reactory/server-modules/reactory-core/models/Organization';
 import Region from '@reactory/server-modules/reactory-core/models/Region';
@@ -22,6 +24,7 @@ import {
 } from '@reactory/server-core/data'
 import Constants from '@reactory/server-core/constants';
 import { validateUserLocale } from '@reactory/server-modules/reactory-core/utils/userLanguage';
+import { assertCanAdministerPartner, assertCanGrantRoles, canAdministerPartner, isSystemAdministrator, PLATFORM_ROLES } from '@reactory/server-modules/reactory-core/utils/partnerAuthority';
 import { seedOrganizationDemographics } from '@reactory/server-modules/reactory-core/services/demographics/seedOrganizationDemographics';
 import fs from 'fs';
 import path from 'path';
@@ -91,7 +94,6 @@ class UserService implements Reactory.Service.IReactoryUserService {
    * @param businessUnit - business unit to assign to the user
    * @returns
    */
-  @roles(["SYSTEM", "ADMIN", "ORG-ADMIN::${arguments[2].id}"])
   async createUserForOrganization (
     user: Reactory.Models.IUserCreateParams,
     password: string,
@@ -102,6 +104,7 @@ class UserService implements Reactory.Service.IReactoryUserService {
     businessUnit: Reactory.Models.IBusinessUnitDocument
   ): Promise<CreateUserResult> {
     const { context } = this;
+    this.assertCanCreateUserFor(partner);
     const result: CreateUserResult = { 
       errors: [], 
       organization: organization       
@@ -240,13 +243,41 @@ class UserService implements Reactory.Service.IReactoryUserService {
     throw new Error("Method not implemented.");
   }
 
-  @roles(["ORG-ADMIN::${arguments[2].id}", "USER::${arguments[0].id}"])
+  /**
+   * Whether the caller may read a user's peers (organigram) in an organization:
+   * the user themselves, a system administrator, or an administrator of a
+   * partner through which the user is a member of that organization.
+   */
+  private async canViewUserPeers(
+    id: string | ObjectId,
+    organizationId: string | ObjectId,
+  ): Promise<boolean> {
+    const caller = this.context.user;
+    if (!caller) return false;
+    if (String(caller._id) === String(id)) return true;
+    if (isSystemAdministrator(caller)) return true;
+    const target = await User.findById(id).exec();
+    const partners = (target?.memberships || [])
+      .filter((m) => m && m.organizationId && String(m.organizationId) === String(organizationId))
+      .map((m) => m.clientId)
+      .filter(Boolean);
+    return partners.some((partnerId) => canAdministerPartner(caller, partnerId));
+  }
+
+  // Authority is checked in the body: the former @roles templates
+  // ("ORG-ADMIN::${arguments[2].id}", "USER::${arguments[0].id}") never
+  // rendered to "true", so every caller, the user included, was refused.
   async getUserPeers(
     id: string | ObjectId,
     organization_id: string | ObjectId
   ): Promise<Reactory.Models.IOrganigramDocument> {
     if (id === null) return null;
     if (organization_id === null) return null;
+    if (!(await this.canViewUserPeers(id, organization_id))) {
+      throw new InsufficientPermissions(
+        `User [${this.context.user?._id?.toString() ?? 'anonymous'}] may not view the peers of user [${String(id)}]`,
+      );
+    }
 
     const key = `${id}::${organization_id}`;
 
@@ -744,7 +775,6 @@ class UserService implements Reactory.Service.IReactoryUserService {
     return Promise.resolve(true);
   }
 
-  @roles(["ADMIN"])
   async removeUserMembership(
     userId: string | ObjectId,
     membershipId: string | ObjectId
@@ -759,6 +789,16 @@ class UserService implements Reactory.Service.IReactoryUserService {
         throw new ApiError("User not found");
       }
 
+      // Only an administrator of the membership's own partner (or a system
+      // administrator) may remove it, however this method is reached.
+      const membership: any = Array.isArray(user.memberships)
+        ? (user.memberships as any[]).find((m: any) => String(m?._id ?? '') === String(membershipId))
+        : null;
+      if (!membership) {
+        throw new ApiError("Membership not found");
+      }
+      assertCanAdministerPartner(this.context, membership.clientId);
+
       user.memberships.remove(membershipId);
       await user.save();
 
@@ -767,11 +807,103 @@ class UserService implements Reactory.Service.IReactoryUserService {
         message: "Membership removed",
       };
     } catch (err) {
+      if (err instanceof InsufficientPermissions) throw err;
       return {
         success: false,
         message: err.message,
       };
     }
+  }
+
+  /**
+   * Replaces the roles on one of a user's memberships.
+   *
+   * Authority is checked against the membership's own partner, as for
+   * removeUserMembership. Only a system administrator may add or remove a
+   * platform role (SYSADMIN, SYSTEM): a partner admin could otherwise mint or
+   * strip platform authority through a membership.
+   */
+  async setMembershipRoles(
+    userId: string | ObjectId,
+    membershipId: string | ObjectId,
+    roles: string[]
+  ): Promise<Reactory.Models.CoreSimpleResponse> {
+    try {
+      if (!userId || !membershipId) {
+        throw new ApiError("Invalid user or membership id");
+      }
+      const nextRoles = Array.from(new Set(
+        (Array.isArray(roles) ? roles : [])
+          .filter((role): role is string => typeof role === 'string')
+          .map((role) => role.trim())
+          .filter((role) => role.length > 0)
+      ));
+      if (nextRoles.length === 0) {
+        throw new ApiError("A membership needs at least one role. Remove the membership instead.");
+      }
+
+      const user: Reactory.Models.IUserDocument = await User.findById(userId);
+      if (!user) {
+        throw new ApiError("User not found");
+      }
+      const membership: any = Array.isArray(user.memberships)
+        ? (user.memberships as any[]).find((m: any) => String(m?._id ?? '') === String(membershipId))
+        : null;
+      if (!membership) {
+        throw new ApiError("Membership not found");
+      }
+
+      assertCanAdministerPartner(this.context, membership.clientId);
+      const currentRoles: string[] = Array.isArray(membership.roles) ? membership.roles : [];
+      assertCanGrantRoles(this.context, nextRoles.filter((role) => !currentRoles.includes(role)));
+      const revokedPlatformRoles = currentRoles.filter(
+        (role) => PLATFORM_ROLES.includes(role) && !nextRoles.includes(role)
+      );
+      if (revokedPlatformRoles.length > 0 && !isSystemAdministrator(this.context?.user)) {
+        throw new InsufficientPermissions(
+          `Only a system administrator may remove [${revokedPlatformRoles.join(', ')}]`,
+          { roles: revokedPlatformRoles },
+        );
+      }
+
+      membership.roles = nextRoles;
+      user.markModified?.("memberships");
+      await user.save();
+
+      return {
+        success: true,
+        message: "Roles updated",
+        payload: { id: String(membership._id), roles: nextRoles },
+      } as Reactory.Models.CoreSimpleResponse;
+    } catch (err) {
+      if (err instanceof InsufficientPermissions) throw err;
+      return {
+        success: false,
+        message: err.message,
+      };
+    }
+  }
+
+  /**
+   * Who may create a user (or add a membership to an existing one) in
+   * `partner`. This replaces `@roles(["SYSTEM", "ADMIN", ...])`, which checked
+   * the partner the request arrived on, so it rejected an administrator of the
+   * target partner, and its `ORG-ADMIN::${...}` entries never evaluated to
+   * "true". Allowed: the system user, a system administrator or an
+   * administrator of `partner`, and (as before) an ADMIN of the request's
+   * partner when that is the target partner.
+   */
+  private assertCanCreateUserFor(partner: Reactory.Models.IReactoryClientDocument): void {
+    const { context } = this;
+    const targetId = String(partner?._id ?? context?.partner?._id ?? '');
+    const isRequestPartner = targetId.length > 0 && targetId === String(context?.partner?._id ?? '');
+    if (context?.hasRole?.('SYSTEM') === true) return;
+    if (canAdministerPartner(context?.user, targetId)) return;
+    if (isRequestPartner && context?.hasRole?.('ADMIN') === true) return;
+    throw new InsufficientPermissions(
+      `User [${context?.user?._id?.toString() ?? 'anonymous'}] may not create users for partner [${targetId}]`,
+      { partnerId: targetId },
+    );
   }
 
   getExecutionContext(): Reactory.Server.IReactoryContext {
@@ -962,11 +1094,14 @@ class UserService implements Reactory.Service.IReactoryUserService {
         .sort({ lastName: 1, firstName: 1 })
         .exec() as unknown as Reactory.Models.IUserDocument[];
 
-      // Filter memberships to only include those for the requested client
+      // Filter memberships to only include those for the requested client.
+      // A membership without a clientId (legacy or partially written data)
+      // belongs to no client; skip it rather than failing the whole list.
+      const requestedClientId = clientObjectId.toString();
       users.forEach(user => {
         if (user.memberships) {
-          user.memberships = user.memberships.filter(membership => 
-            membership.clientId.toString() === clientObjectId.toString()
+          user.memberships = user.memberships.filter(membership =>
+            membership?.clientId?.toString() === requestedClientId
           );
         }
       });

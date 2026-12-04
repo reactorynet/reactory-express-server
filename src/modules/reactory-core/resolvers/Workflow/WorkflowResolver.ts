@@ -14,12 +14,16 @@ import {
   IWorkflowHistoryPagination,
   WorkflowESStatus,
   IWorkflowDefinitionInput,
+  IWorkflowRetentionInput,
 } from '../../services/Workflow/types';
 import { IWorkflowInstanceDocument } from '@reactory/server-modules/reactory-core/workflow/LifecycleManager';
 import { IScheduleConfig, IScheduledWorkflow } from '@reactory/server-modules/reactory-core/workflow';
 import { YamlWorkflowExecutor } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/execution/YamlWorkflowExecutor';
 import { WorkflowRunner } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/WorkflowRunner';
-import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/workflow/InstanceResourceManager';
+import {
+  resolveInstanceLogTarget,
+  toCdnRelativePath,
+} from '@reactory/server-modules/reactory-core/workflow/ArchiveManager';
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
 import Helpers from '@reactory/server-core/authentication/strategies/helpers';
 
@@ -32,6 +36,68 @@ import Helpers from '@reactory/server-core/authentication/strategies/helpers';
 const getWorkflowService = (context: Reactory.Server.IReactoryContext): IReactoryWorkflowService => {
   return context.getService("core.ReactoryWorkflowService@1.0.0") as IReactoryWorkflowService;
 }
+
+/**
+ * The persisted termination code is a lower-case kebab token ('provider-error')
+ * because it is also written to the instance document; the GraphQL enum exposes
+ * SCREAMING_SNAKE. Map explicitly rather than relying on a default resolver —
+ * an unknown token would otherwise become an invalid enum value and null out the
+ * whole field.
+ */
+const TERMINATION_CODE_TO_ENUM: Record<string, string> = {
+  crash: 'CRASH',
+  oom: 'OOM',
+  cancelled: 'CANCELLED',
+  timeout: 'TIMEOUT',
+  'provider-error': 'PROVIDER_ERROR',
+  shutdown: 'SHUTDOWN',
+  unknown: 'UNKNOWN',
+};
+
+const TERMINATION_SOURCE_TO_ENUM: Record<string, string> = {
+  cancel: 'CANCEL',
+  timeout: 'TIMEOUT',
+  'dead-letter': 'DEAD_LETTER',
+  provider: 'PROVIDER',
+  step: 'STEP',
+  process: 'PROCESS',
+  shutdown: 'SHUTDOWN',
+  owner: 'OWNER',
+  derived: 'DERIVED',
+};
+
+/** Tolerant of absent/legacy values: never throw, always return null or a valid shape. */
+const mapTerminationReason = (value: any): any => {
+  if (!value || typeof value !== 'object' || !value.code) return null;
+  return {
+    code: TERMINATION_CODE_TO_ENUM[String(value.code)] || 'UNKNOWN',
+    message: typeof value.message === 'string' ? value.message : '',
+    time: value.time || null,
+    source: TERMINATION_SOURCE_TO_ENUM[String(value.source)] || 'DERIVED',
+    recorded: value.recorded !== false,
+  };
+};
+
+/** Adds the derived `unresolved` flag the schema exposes. */
+const mapSalvage = (value: any): any => {
+  if (!value || typeof value !== 'object') return null;
+  const resolved = !!value.publishedSha || !!value.salvageSha || !!value.acknowledgedAt;
+  return {
+    required: value.required === true,
+    worktreePath: value.worktreePath ?? null,
+    branch: value.branch ?? null,
+    headSha: value.headSha ?? null,
+    dirty: value.dirty ?? null,
+    changedFileCount: value.changedFileCount ?? null,
+    message: value.message ?? null,
+    recordedAt: value.recordedAt || null,
+    acknowledgedAt: value.acknowledgedAt ?? null,
+    acknowledgedBy: value.acknowledgedBy ?? null,
+    salvageSha: value.salvageSha ?? null,
+    publishedSha: value.publishedSha ?? null,
+    unresolved: value.required === true && !resolved,
+  };
+};
 
 // @ts-ignore - this has to be called without the () as this throws an error in the decorator
 @resolver
@@ -69,12 +135,47 @@ class WorkflowResolver {
     obj: any,
     params: {
       filter?: IWorkflowFilterInput,
-      pagination?: IPaginationInput
+      pagination?: IPaginationInput,
+      /**
+       * Opt in to per-workflow execution statistics.
+       *
+       * Defaults to false because computing them aggregates the entire
+       * workflow-instance collection. Callers that only need identity (id, name,
+       * version) - e.g. the support-ticket AI action resolving the newest
+       * definition to launch - must leave this off.
+       */
+      includeStatistics?: boolean,
+      /** Override the stats cache lifetime in ms (0 disables caching). */
+      statsMaxAgeMs?: number,
     },
     context: Reactory.Server.IReactoryContext
   ) {
     const workflowService = getWorkflowService(context);
-    return workflowService.getWorkflows(params.filter, params.pagination);
+
+    // Floor the cache-lifetime override. `statsMaxAgeMs: 0` means "rescan", and a
+    // single rescan of a large instance collection costs ~50s. Coalescing limits
+    // that to one at a time, but a caller could still drive back-to-back full
+    // aggregations deliberately. Clamp the floor (and allow 0 only for an
+    // administrator, who is expected to be diagnosing) so a routine WORKFLOW_OPERATOR
+    // cannot turn one query into a sustained scan.
+    const STATS_MIN_CACHE_MS = 5000;
+    const requested = params.statsMaxAgeMs;
+    let statsMaxAgeMs: number | undefined = requested;
+
+    if (typeof requested === 'number') {
+      // hasRole(clientId, role, organizationId?) - a single role per call.
+      const partnerId = (context as any)?.partner?._id;
+      const canForceRescan = typeof context?.user?.hasRole === 'function' && !!partnerId && (
+        context.user.hasRole(partnerId, 'ADMIN') === true ||
+        context.user.hasRole(partnerId, 'WORKFLOW_ADMIN') === true
+      );
+      statsMaxAgeMs = canForceRescan ? Math.max(requested, 0) : Math.max(requested, STATS_MIN_CACHE_MS);
+    }
+
+    return workflowService.getWorkflows(params.filter, params.pagination, {
+      includeStatistics: params.includeStatistics === true,
+      statsMaxAgeMs,
+    });
   }
 
   @roles(["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"], 'args.context')
@@ -237,26 +338,44 @@ class WorkflowResolver {
   ): Promise<string | null> {
     const workflowService = getWorkflowService(context);
     const instance = await workflowService.getWorkflowHistoryById(params.instanceId);
-    if (!instance) return null;
-
-    // workflowDefinitionId format: "namespace.Name@version"
-    const defId: string = (instance as any).workflowDefinitionId || '';
-    const atIdx = defId.lastIndexOf('@');
-    const version = atIdx !== -1 ? defId.substring(atIdx + 1) : '1.0.0';
-    const withoutVersion = atIdx !== -1 ? defId.substring(0, atIdx) : defId;
-    const dotIdx = withoutVersion.indexOf('.');
-    const nameSpace = dotIdx !== -1 ? withoutVersion.substring(0, dotIdx) : withoutVersion;
-    const name = dotIdx !== -1 ? withoutVersion.substring(dotIdx + 1) : withoutVersion;
-
-    const rm = new InstanceResourceManager(nameSpace, name, version, params.instanceId);
-    const logPath = rm.getLogFilePath();
-
-    const fs = await import('node:fs');
-    if (!fs.existsSync(logPath)) return null;
-
     const dataRoot = process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '';
-    const path = await import('node:path');
-    const relPath = path.relative(dataRoot, logPath);
+
+    // workflowDefinitionId format: "namespace.Name@version"; absent once the run
+    // has been archived out of the live collection.
+    const defId: string = (instance as any)?.workflowDefinitionId || '';
+
+    // One decision, three outcomes: live file, archived file, or genuinely no
+    // log. See ArchiveManager/logResolution for why that lives outside this
+    // resolver (it is unit-tested there; this resolver's suite needs modules the
+    // worktree may not have).
+    const target = await resolveInstanceLogTarget({
+      dataRoot,
+      instanceId: params.instanceId,
+      definitionId: defId || null,
+    });
+
+    // A null return means "this run has no log anywhere". An ARCHIVED run still
+    // yields a URL, so callers can tell the two apart (B8). The archived file is
+    // gzipped; the CDN handler for /workflows/archive/** decodes it, so the
+    // browser's `fetch(url).then(r => r.text())` still sees plain text.
+    if (target.status === 'missing' || !target.path) return null;
+
+    const logPath = target.path;
+
+    // The CDN serves APP_DATA_ROOT. A log outside it (a custom archiveRoot on
+    // another volume) cannot be reached by express.static at all, so report
+    // "no URL" rather than minting a URL that 404s. `toCdnRelativePath` is the
+    // tested half of this assembly (N3).
+    const relPath = toCdnRelativePath(dataRoot, logPath);
+    if (!relPath) {
+      context.log(
+        'Workflow instance log is outside the served data root; no CDN URL can be built',
+        { instanceId: params.instanceId, logPath, dataRoot },
+        'warn',
+        'WorkflowResolver',
+      );
+      return null;
+    }
 
     // `/cdn/workflows/...` is NOT in the route-access exemption list, so the
     // browser's file fetch has to satisfy two gates on its own:
@@ -489,16 +608,68 @@ class WorkflowResolver {
     }
   }
 
+  /**
+   * Record worktree salvage facts for a terminated run. The engine never runs
+   * `git`; the owner of the worktree reports the facts here and the instance row
+   * is then protected from deletion until the record is resolved.
+   */
   @roles(["WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"], 'args.context')
-  @mutation("cancelWorkflowInstance")
-  async cancelWorkflowInstance(
+  @mutation("recordWorkflowInstanceSalvage")
+  async recordWorkflowInstanceSalvage(
     obj: any,
-    params: { instanceId: string },
+    params: { instanceId: string; input: any },
     context: Reactory.Server.IReactoryContext
   ) {
     const workflowService = getWorkflowService(context);
     try {
-      return await workflowService.cancelWorkflowInstance(params.instanceId);
+      return await workflowService.recordWorkflowSalvage(params.instanceId, params.input || {});
+    } catch (error: any) {
+      context.log('Error recording workflow salvage', { error, params }, 'error', 'WorkflowResolver');
+      return { success: false, message: `Failed to record salvage: ${error.message}` };
+    }
+  }
+
+  /**
+   * Resolve a salvage record (commit SHA, published SHA, or explicit
+   * acknowledgement) so the instance can be cleaned up.
+   */
+  @roles(["WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"], 'args.context')
+  @mutation("acknowledgeWorkflowInstanceSalvage")
+  async acknowledgeWorkflowInstanceSalvage(
+    obj: any,
+    params: { instanceId: string; note?: string; salvageSha?: string; publishedSha?: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    const workflowService = getWorkflowService(context);
+    try {
+      return await workflowService.acknowledgeWorkflowSalvage(params.instanceId, {
+        acknowledgedBy: (context as any)?.user?.email || 'unknown',
+        note: params.note,
+        salvageSha: params.salvageSha,
+        publishedSha: params.publishedSha,
+      });
+    } catch (error: any) {
+      context.log('Error acknowledging workflow salvage', { error, params }, 'error', 'WorkflowResolver');
+      return { success: false, message: `Failed to acknowledge salvage: ${error.message}` };
+    }
+  }
+
+  @roles(["WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"], 'args.context')
+  @mutation("cancelWorkflowInstance")
+  async cancelWorkflowInstance(
+    obj: any,
+    params: { instanceId: string; reason?: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    const workflowService = getWorkflowService(context);
+    try {
+      // The reason is persisted as the instance's termination reason, so an
+      // operator cancel carries the operator's explanation into the history.
+      // Kept as a one-argument call when no reason is supplied, so the existing
+      // calling contract (and every caller that asserts on it) is unchanged.
+      return params.reason
+        ? await workflowService.cancelWorkflowInstance(params.instanceId, params.reason)
+        : await workflowService.cancelWorkflowInstance(params.instanceId);
     } catch (error) {
       context.log('Error cancelling workflow instance', { error, params }, 'error', 'WorkflowResolver');
       return {
@@ -674,6 +845,40 @@ class WorkflowResolver {
       return {
         success: false,
         message: `Failed to delete workflow execution history: ${error.message}`
+      };
+    }
+  }
+
+  /**
+   * Time-scoped retention sweep of terminal workflow instances.
+   *
+   * Deliberately ADMIN/WORKFLOW_ADMIN only: it removes history. `dryRun` reports
+   * the impact without deleting, which is the intended first call in an
+   * unfamiliar environment.
+   */
+  @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
+  @mutation("sweepWorkflowInstances")
+  async sweepWorkflowInstances(
+    obj: any,
+    params: { input: IWorkflowRetentionInput },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    const workflowService = getWorkflowService(context);
+    try {
+      return await workflowService.sweepWorkflowInstances(params.input);
+    } catch (error: any) {
+      context.log('Error sweeping workflow instances', { error, params }, 'error', 'WorkflowResolver');
+      return {
+        success: false,
+        message: `Retention sweep failed: ${error?.message || String(error)}`,
+        matched: 0,
+        deleted: 0,
+        batches: 0,
+        hasMore: false,
+        cutoff: new Date().toISOString(),
+        statuses: [],
+        dryRun: params?.input?.dryRun === true,
+        durationMs: 0,
       };
     }
   }
@@ -896,6 +1101,38 @@ class WorkflowResolver {
     const end = obj.endTime || obj.completedAt || obj.completeTime;
     if (start && end) return new Date(end).getTime() - new Date(start).getTime();
     return null;
+  }
+
+  // ─── Termination reason / last activity / salvage ──────────────────────────
+
+  @property("WorkflowInstance", "terminationReason")
+  instanceTerminationReason(obj: any) {
+    return mapTerminationReason(obj?.terminationReason);
+  }
+
+  @property("WorkflowInstance", "lastActivity")
+  instanceLastActivity(obj: any) {
+    return obj?.lastActivity || null;
+  }
+
+  @property("WorkflowInstance", "salvage")
+  instanceSalvage(obj: any) {
+    return mapSalvage(obj?.salvage);
+  }
+
+  @property("WorkflowExecutionHistory", "terminationReason")
+  historyTerminationReason(obj: any) {
+    return mapTerminationReason(obj?.terminationReason);
+  }
+
+  @property("WorkflowExecutionHistory", "lastActivity")
+  historyLastActivity(obj: any) {
+    return obj?.lastActivity || null;
+  }
+
+  @property("WorkflowExecutionHistory", "salvage")
+  historySalvage(obj: any) {
+    return mapSalvage(obj?.salvage);
   }
 
   @property("WorkflowSchedule", "id")

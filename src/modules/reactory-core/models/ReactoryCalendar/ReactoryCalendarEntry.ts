@@ -2,7 +2,7 @@ import { ClientKeyColumn } from '../../../../database/tenant/ClientKeyColumn';
 import type { CalendarRepository } from './repository';
 import { Entity, PrimaryGeneratedColumn, Column, Index, CreateDateColumn, UpdateDateColumn, BaseEntity } from "typeorm";
 import { Brackets } from "typeorm";
-import { Models } from '@reactorynet/reactory-core'
+import { CalendarEntryStatus } from './enums'
 
 @Entity({ name: 'reactory_calendar_entry' })
 // Critical indexes for calendar performance
@@ -110,7 +110,7 @@ export class ReactoryCalendarEntry extends BaseEntity {
   static findInDateRange(repo: CalendarRepository<ReactoryCalendarEntry>, calendarIds: number[], startDate: Date, endDate: Date, status?: Reactory.Models.ReactoryCalendarEntryStatus[]) {
     const query = repo.createQueryBuilder('entry')
       .where('entry.calendar_id IN (:...calendarIds)', { calendarIds })
-      .andWhere('entry.status != :cancelled', { cancelled: Models.ReactoryCalendarEntryStatus.CANCELLED })
+      .andWhere('entry.status != :cancelled', { cancelled: CalendarEntryStatus.CANCELLED })
       .andWhere(
         new Brackets(qb => {
           qb.where('entry.start_date <= :endDate', { endDate })
@@ -130,7 +130,7 @@ export class ReactoryCalendarEntry extends BaseEntity {
     const query = repo.createQueryBuilder('entry')
       .innerJoin('reactory_calendar_participant', 'participant',
         'participant.entry_id = entry.id AND participant.user_id = :userId', { userId })
-      .where('entry.status != :cancelled', { cancelled: Models.ReactoryCalendarEntryStatus.CANCELLED })
+      .where('entry.status != :cancelled', { cancelled: CalendarEntryStatus.CANCELLED })
       .andWhere('entry.start_date <= :endDate', { endDate })
       .andWhere('entry.end_date >= :startDate', { startDate })
       .orderBy('entry.start_date', 'ASC');
@@ -179,7 +179,7 @@ export class ReactoryCalendarEntry extends BaseEntity {
   static findConflictingEvents(repo: CalendarRepository<ReactoryCalendarEntry>, calendarIds: number[], startDate: Date, endDate: Date, excludeEntryId?: number) {
     const query = repo.createQueryBuilder('entry')
       .where('entry.calendar_id IN (:...calendarIds)', { calendarIds })
-      .andWhere('entry.status = :confirmed', { confirmed: Models.ReactoryCalendarEntryStatus.CONFIRMED })
+      .andWhere('entry.status = :confirmed', { confirmed: CalendarEntryStatus.CONFIRMED })
       .andWhere(
         new Brackets(qb => {
           qb.where('entry.start_date < :endDate', { endDate })

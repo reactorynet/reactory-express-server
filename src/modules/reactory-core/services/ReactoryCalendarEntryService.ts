@@ -9,7 +9,7 @@ import { service } from "@reactory/server-core/application/decorators/service";
 import { PostgresDataSource } from "@reactory/server-modules/reactory-core/models";
 import { Repository } from "typeorm";
 import { getTenantRepository, tenantManager, TenantRepository } from "@reactory/server-core/database/tenant/TenantRepository";
-import { Models } from '@reactorynet/reactory-core';
+import { CalendarEntryPriority, CalendarEntryStatus } from '@reactory/server-modules/reactory-core/models/ReactoryCalendar/enums';
 export interface CreateReactoryCalendarEntryInput {
   calendarId: number;
   title: string;
@@ -120,8 +120,8 @@ export class ReactoryCalendarEntryService implements Reactory.Service.IReactoryD
         organizerId,
         createdBy: organizerId,
         updatedBy: organizerId,
-        status: input.status || Models.ReactoryCalendarEntryStatus.CONFIRMED,
-        priority: input.priority || Models.ReactoryCalendarEntryPriority.NORMAL,
+        status: input.status || CalendarEntryStatus.CONFIRMED,
+        priority: input.priority || CalendarEntryPriority.NORMAL,
         timeZone: input.timeZone || 'UTC',
         isAllDay: input.isAllDay || false,
         tags: input.tags || [],
@@ -268,7 +268,7 @@ export class ReactoryCalendarEntryService implements Reactory.Service.IReactoryD
       }
 
       // Soft delete by marking as cancelled
-      entry.status = Models.ReactoryCalendarEntryStatus.CANCELLED;
+      entry.status = CalendarEntryStatus.CANCELLED;
       entry.updatedBy = userId;
       entry.updatedAt = new Date();
 
@@ -282,7 +282,7 @@ export class ReactoryCalendarEntryService implements Reactory.Service.IReactoryD
    */
   async getEntry(id: number, userId?: string): Promise<ReactoryCalendarEntry | null> {
     const entry = await this.entryRepository.findOne({
-      where: { id, status: Models.ReactoryCalendarEntryStatus.CONFIRMED }
+      where: { id, status: CalendarEntryStatus.CONFIRMED }
     });
     if (!entry) return null;
 
@@ -489,7 +489,7 @@ export class ReactoryCalendarEntryService implements Reactory.Service.IReactoryD
       timeZone: modifications.timeZone || originalEntry.timeZone,
       isAllDay: modifications.isAllDay || originalEntry.isAllDay,
       recurrence: modifications.recurrence || originalEntry.recurrence,
-      status: modifications.status || Models.ReactoryCalendarEntryStatus.CONFIRMED,
+      status: modifications.status || CalendarEntryStatus.CONFIRMED,
       priority: modifications.priority || originalEntry.priority,
       category: modifications.category || originalEntry.category,
       tags: modifications.tags || originalEntry.tags,

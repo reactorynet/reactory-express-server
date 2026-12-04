@@ -1,3 +1,7 @@
+# Runner: the job reads the runner label from a repository variable, so a mirror
+# or fork can run this workflow on its own runners. With it unset, the job runs
+# on the same GitHub-hosted runner as before.
+#   CI_RUNNER_DOCKER  jobs that build or run container images (default: ubuntu-latest)
 name: Build smoke test
 
 # Exercises the same path bin/bic.sh drives locally: compile the server,
@@ -28,15 +32,50 @@ on:
       - ".github/workflows/build-smoke-test.yml"
   workflow_dispatch: {}
 
+# Optional GitHub App for the private config/reactory submodule (see "Submodule checkout token").
+# Set the SUBMODULE_APP_CLIENT_ID and SUBMODULE_APP_PRIVATE_KEY secrets to enable it.
+env:
+  SUBMODULE_APP_CLIENT_ID: ${{ secrets.SUBMODULE_APP_CLIENT_ID }}
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     steps:
+      # Hosted runners for private repositories (forks and mirrors) have less disk and
+      # memory than the ones for public repositories. Remove preinstalled SDKs this job never
+      # uses, so the build has room on any of them.
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+
+      # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
+      # resolves to a private repo can't check it out with it. When the app secrets
+      # are set, mint a read-only token scoped to this repo and the devops submodule;
+      # otherwise skip this and check out with the default token.
+      - name: Submodule checkout token
+        id: submodule-token
+        if: env.SUBMODULE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ env.SUBMODULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SUBMODULE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            reactory-express-server-devops
+          permission-contents: read
+
       - uses: actions/checkout@v4
         with:
           # config/reactory is a submodule (reactory-express-server-devops) —
           # the Dockerfile actually being built lives there, not in this repo.
+          # No later step needs git credentials, so they are not persisted.
           submodules: true
+          token: ${{ steps.submodule-token.outputs.token || github.token }}
+          persist-credentials: false
 
       # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
       # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
@@ -89,3 +128,92 @@ jobs:
 
       - name: Build server image
         run: bin/build-image.sh reactory podman
+
+      # bin/build-image.sh BUILDS the image but never RUNS it, so a broken entrypoint, a missing
+      # file: dependency or an unprovisioned browser is invisible to this workflow.
+      #
+      # playwright ships no browser; the Dockerfile provisions one with `playwright install`. This
+      # runs the launch gate baked into the image, so a browser/package mismatch - the exact
+      # failure that made playwright 1.59.1 -> 1.65.1 look safe on a developer machine and break in
+      # production - fails HERE instead of at first browser macro.
+      - name: Verify the built image can launch a browser
+        run: |
+          set -euo pipefail
+          if command -v podman >/dev/null 2>&1; then RUNTIME=podman; else RUNTIME=docker; fi
+          IMAGE="localhost/reactory/reactory-express-server:$(node -p "require('./package.json').version")"
+          echo "Running the image launch gate against ${IMAGE} with ${RUNTIME}"
+          # This workflow builds CORE-ONLY: src/modules are separate private repos and are
+          # absent here, so there is no app/modules, no playwright workspace dependency and
+          # therefore no browser to verify. Report that as SKIPPED rather than passing, so a
+          # green run never implies a browser was proven to launch. The Dockerfile's own gate
+          # still executes in a module-bearing (production) build, where it can.
+          if ! "${RUNTIME}" run --rm "${IMAGE}" node -e "require.resolve('playwright')" >/dev/null 2>&1; then
+            echo "SKIPPED (not passed): this image has no playwright (core-only build, no modules)."
+            echo "Browser provisioning is exercised only in a build that includes src/modules."
+            exit 0
+          fi
+          "${RUNTIME}" run --rm "${IMAGE}" node /usr/local/bin/reactory-playwright-smoke.js
+
+      # A launch is necessary but not sufficient: navigate, read the title and render a real PNG,
+      # which is what ReactorPlaywrightService and the playwright workflow steps do.
+      - name: Verify a real navigation and screenshot inside the image
+        run: |
+          set -euo pipefail
+          if command -v podman >/dev/null 2>&1; then RUNTIME=podman; else RUNTIME=docker; fi
+          IMAGE="localhost/reactory/reactory-express-server:$(node -p "require('./package.json').version")"
+          # This workflow builds CORE-ONLY: src/modules are separate private repos and are
+          # absent here, so there is no app/modules, no playwright workspace dependency and
+          # therefore no browser to verify. Report that as SKIPPED rather than passing, so a
+          # green run never implies a browser was proven to launch. The Dockerfile's own gate
+          # still executes in a module-bearing (production) build, where it can.
+          if ! "${RUNTIME}" run --rm "${IMAGE}" node -e "require.resolve('playwright')" >/dev/null 2>&1; then
+            echo "SKIPPED (not passed): this image has no playwright (core-only build, no modules)."
+            echo "Browser provisioning is exercised only in a build that includes src/modules."
+            exit 0
+          fi
+          "${RUNTIME}" run --rm "${IMAGE}" node /usr/local/bin/reactory-playwright-smoke.js \
+            --navigate "data:text/html,<title>reactory-image-smoke</title><h1>navigation ok</h1>" \
+            --screenshot /tmp/image-smoke.png
+          echo "navigation + screenshot produced a PNG inside the image"
+
+      # The operator-facing record of what provisioning costs, so a future change that starts
+      # pulling firefox or webkit is visible in the log.
+      - name: Report image size and provisioned browser
+        run: |
+          set -euo pipefail
+          if command -v podman >/dev/null 2>&1; then RUNTIME=podman; else RUNTIME=docker; fi
+          IMAGE="localhost/reactory/reactory-express-server:$(node -p "require('./package.json').version")"
+          echo "image size: $("${RUNTIME}" image inspect "${IMAGE}" --format '{{.Size}}') bytes"
+          # This workflow builds CORE-ONLY: src/modules are separate private repos and are
+          # absent here, so there is no app/modules, no playwright workspace dependency and
+          # therefore no browser to verify. Report that as SKIPPED rather than passing, so a
+          # green run never implies a browser was proven to launch. The Dockerfile's own gate
+          # still executes in a module-bearing (production) build, where it can.
+          if ! "${RUNTIME}" run --rm "${IMAGE}" node -e "require.resolve('playwright')" >/dev/null 2>&1; then
+            echo "SKIPPED (not passed): this image has no playwright (core-only build, no modules)."
+            echo "Browser provisioning is exercised only in a build that includes src/modules."
+            exit 0
+          fi
+          "${RUNTIME}" run --rm "${IMAGE}" node -e "
+            const path = require('path');
+            const { chromium } = require(path.join(process.cwd(), 'node_modules', 'playwright'));
+            console.log('  PLAYWRIGHT_BROWSERS_PATH =', process.env.PLAYWRIGHT_BROWSERS_PATH);
+            console.log('  executablePath           =', chromium.executablePath());
+          "
+
+      # The image COPYs bin/verify/playwright-browser-smoke.js; the module repo keeps its own copy
+      # at scripts/verify/ for jest and local runs. They must stay byte-identical or the gate that
+      # guards the image stops guarding what the module tests. src/modules is absent in this
+      # workflow (the modules are separate repos), so this reports SKIPPED there rather than
+      # claiming a pass it did not verify.
+      - name: Check the two copies of the smoke test agree
+        run: |
+          set -euo pipefail
+          MODULE_COPY="src/modules/reactory-reactor/scripts/verify/playwright-browser-smoke.js"
+          if [ -f "$MODULE_COPY" ]; then
+            diff -u "$MODULE_COPY" bin/verify/playwright-browser-smoke.js
+            echo "identical: $MODULE_COPY == bin/verify/playwright-browser-smoke.js"
+          else
+            echo "SKIPPED (not passed): $MODULE_COPY is absent - src/modules is gitignored in this"
+            echo "checkout, so the drift check can only run in a checkout that has the module."
+          fi

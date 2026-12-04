@@ -1,4 +1,5 @@
 import { ObjectId } from 'mongodb';
+import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import UserMembershipResolver from '../UserMembershipResolver';
 import UserResolver from '../../UserResolver';
 import {
@@ -54,6 +55,7 @@ const makeContext = (user: any, partnerId = PARTNER_A, target: any = makeTarget(
   const userService = {
     findUserById: jest.fn(async () => target),
     removeUserMembership: jest.fn(async () => ({ success: true, message: 'Membership removed' })),
+    setMembershipRoles: jest.fn(async (_userId: string, id: string, roles: string[]) => ({ success: true, message: 'Roles updated', payload: { id, roles } })),
     createUserForOrganization: jest.fn(async () => ({ user: { _id: target._id } })),
   };
   const systemService = { getReactoryClient: jest.fn(async (id: string) => ({ _id: id })) };
@@ -209,5 +211,109 @@ describe('ReactoryCoreCreateUserForApplication', () => {
     await userResolver().ReactoryCoreCreateUserForApplication(null, { input, clientId: PARTNER_A, roles: ['USER'] }, context);
 
     expect(userService.createUserForOrganization).toHaveBeenCalled();
+  });
+});
+
+/**
+ * The outer guard must not check the request's partner. These callers hold no
+ * ADMIN there (`hasRole` is false), yet are authorized for the target partner.
+ */
+describe('authority comes from the target partner, not the request partner', () => {
+  const withoutRequestPartnerAdmin = (user: any, target?: any) => {
+    const built = makeContext(user, PARTNER_A, target);
+    built.context.hasRole = jest.fn(() => false);
+    return built;
+  };
+
+  it('lets an administrator of partner B grant a membership in B from a partner A request', async () => {
+    const { context, target } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_B, roles: ['ADMIN'] }]));
+
+    await membershipResolver().createUserMembership(null, { user_id: TARGET_ID, clientId: PARTNER_B, roles: ['USER'] }, context);
+
+    expect(target.save).toHaveBeenCalled();
+    expect(context.hasRole).not.toHaveBeenCalled();
+  });
+
+  it('lets an administrator of partner B remove a B membership from a partner A request', async () => {
+    const target = makeTarget([{ clientId: PARTNER_B, roles: ['USER'] }]);
+    const { context, userService } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_B, roles: ['ADMIN'] }]), target);
+
+    const result = await membershipResolver().removeUserMembership(null, { user_id: TARGET_ID, id: String(target.memberships[0]._id) }, context);
+
+    expect(result.success).toBe(true);
+    expect(userService.removeUserMembership).toHaveBeenCalled();
+  });
+
+  it('lets a system administrator without a request-partner ADMIN membership create users for partner B', async () => {
+    const { context, userService } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_A, roles: ['USER'] }], ['SYSADMIN']));
+
+    await userResolver().ReactoryCoreCreateUserForApplication(null, { input: { email: 'someone@example.com' }, clientId: PARTNER_B, roles: ['USER'] }, context);
+
+    expect(userService.createUserForOrganization).toHaveBeenCalled();
+  });
+
+  it('still refuses a signed-in caller who administers neither partner', async () => {
+    const { context, target } = withoutRequestPartnerAdmin(caller([{ clientId: PARTNER_A, roles: ['USER'] }]));
+
+    await expect(membershipResolver().createUserMembership(null, { user_id: TARGET_ID, clientId: PARTNER_B, roles: ['USER'] }, context))
+      .rejects.toThrow(/not an administrator of partner/);
+    expect(target.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('ReactoryCoreSetRolesForMembership', () => {
+  it('delegates to UserService.setMembershipRoles, which enforces partner authority', async () => {
+    const { context, userService } = makeContext(caller([{ clientId: PARTNER_A, roles: ['ADMIN'] }]));
+    const membershipId = new ObjectId().toHexString();
+
+    const result = await membershipResolver().setRolesForMembership(
+      null,
+      { user_id: TARGET_ID, id: membershipId, roles: ['USER', 'DEVELOPER'] },
+      context,
+    );
+
+    expect(userService.setMembershipRoles).toHaveBeenCalledWith(TARGET_ID, membershipId, ['USER', 'DEVELOPER']);
+    expect(result).toMatchObject({ success: true, payload: { roles: ['USER', 'DEVELOPER'] } });
+  });
+});
+
+describe('UserMembership.client', () => {
+  it('returns null for a membership without a client instead of failing the user', async () => {
+    const { context } = makeContext(caller([{ clientId: PARTNER_A, roles: ['ADMIN'] }]));
+    await expect(membershipResolver().client({ roles: ['SYSTEM'] } as any, {}, context)).resolves.toBeNull();
+  });
+
+  it('looks up the client of a membership that has one', async () => {
+    const { context, systemService } = makeContext(caller([{ clientId: PARTNER_A, roles: ['ADMIN'] }]));
+
+    await expect(membershipResolver().client({ clientId: PARTNER_A, roles: ['USER'] } as any, {}, context))
+      .resolves.toEqual({ _id: PARTNER_A });
+    expect(systemService.getReactoryClient).toHaveBeenCalledWith(PARTNER_A);
+  });
+});
+
+describe('User.peers', () => {
+  const withPeersService = (getUserPeers: jest.Mock) => ({
+    getService: () => ({ getUserPeers }),
+  });
+  const user = {
+    _id: new ObjectId(TARGET_ID),
+    memberships: [{ clientId: PARTNER_A, organizationId: new ObjectId(), roles: ['USER'] }],
+  };
+
+  it('returns null instead of failing the user when the caller may not see peers', async () => {
+    const getUserPeers = jest.fn(async () => {
+      throw new InsufficientPermissions('may not view the peers');
+    });
+    const refused = withPeersService(getUserPeers);
+    await expect(userResolver().peers(user, {}, refused)).resolves.toBeNull();
+  });
+
+  it('returns the peers when allowed, and rethrows other errors', async () => {
+    const organigram = { peers: [] as unknown[] };
+    const allowed = withPeersService(jest.fn(async () => organigram));
+    await expect(userResolver().peers(user, {}, allowed)).resolves.toBe(organigram);
+    const failing = jest.fn(async () => { throw new Error('database down'); });
+    await expect(userResolver().peers(user, {}, withPeersService(failing))).rejects.toThrow('database down');
   });
 });

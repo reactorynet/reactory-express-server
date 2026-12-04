@@ -9,6 +9,16 @@ import type {
 // jest.integration.config.ts (`yarn test:integration`) instead.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const integrationSuites = require('./test/integrationSuites');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { existsSync } = require('fs');
+
+// src/modules/index.ts imports the generated module index statically (Bun
+// needs it in the static import graph). The index is written at server
+// startup, so a fresh checkout or CI has none; resolve it to an empty list.
+const generatedModuleIndexMapper: Record<string, string> =
+  existsSync(`${__dirname}/src/modules/__index.ts`)
+    ? {}
+    : { '^\\./__index$': '<rootDir>/test/setup/emptyModuleIndex.ts' };
 
 export default async (): Promise<JestConfigWithTsJest> => {
 
@@ -100,6 +110,7 @@ export default async (): Promise<JestConfigWithTsJest> => {
       '^@reactory/server-core/(.*)$': '<rootDir>/src/$1',
       '^@reactory/server-modules/(.*)$': '<rootDir>/src/modules/$1',
       '^test/(.*)$': '<rootDir>/test/$1',
+      ...generatedModuleIndexMapper,
     },
     // Jest's default testMatch collects everything under __tests__/, including
     // files that are not test suites. `support/` holds shared fixtures and

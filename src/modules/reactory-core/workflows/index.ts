@@ -3,6 +3,7 @@ import { loadYamlWorkflow } from '@reactory/server-modules/reactory-core/workflo
 import exampleWorkflows from './examples';
 import devWorkflows from './dev';
 import supportWorkflows from './Support';
+import retentionWorkflows from './Retention';
 
 // ─────────────────────────────────────────────
 // Load all YAML workflow definitions
@@ -14,6 +15,7 @@ const WORKFLOW_FILES = [
     { filename: 'DeployClient.yaml', nameSpace: 'core', name: 'DeployClient', version: '1.0.0' },
     { filename: 'SyncClusterData.yaml', nameSpace: 'core', name: 'SyncClusterData', version: '1.0.0' },
     { filename: 'VerifyDeployment.yaml', nameSpace: 'core', name: 'VerifyDeployment', version: '1.0.0' },
+    { filename: 'ArchiveWorkflowRuns.yaml', nameSpace: 'core', name: 'ArchiveWorkflowRuns', version: '1.0.0' },
 ];
 const workflows: Reactory.Workflow.IWorkflow[] = WORKFLOW_FILES
     .map(({ nameSpace, name, filename, version }) => loadYamlWorkflow(nameSpace, name, filename, version, __dirname))
@@ -30,5 +32,7 @@ workflows.push(...devWorkflows);
 // Support ticket triage & escalation workflows (core namespace)
 workflows.push(...supportWorkflows);
 
+// Archive retention / purge workflows (core namespace, Ticket C)
+workflows.push(...retentionWorkflows);
 export default workflows;
 

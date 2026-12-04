@@ -1,3 +1,8 @@
+# Runners: jobs read the runner label from repository variables, so a mirror or
+# fork can run this workflow on its own runners. With them unset, every job runs
+# on the same GitHub-hosted runner as before.
+#   CI_RUNNER         jobs that need no Docker (default: ubuntu-latest)
+#   CI_RUNNER_DOCKER  jobs that start service containers (default: ubuntu-latest)
 name: CI
 
 on:
@@ -6,13 +11,38 @@ on:
   pull_request:
   workflow_dispatch: {}
 
+# Optional GitHub App for the private config/reactory submodule (see "Submodule checkout token").
+# Set the SUBMODULE_APP_CLIENT_ID and SUBMODULE_APP_PRIVATE_KEY secrets to enable it.
+env:
+  SUBMODULE_APP_CLIENT_ID: ${{ secrets.SUBMODULE_APP_CLIENT_ID }}
+
 jobs:
   typecheck:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
+      # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
+      # resolves to a private repo can't check it out with it. When the app secrets
+      # are set, mint a read-only token scoped to this repo and the devops submodule;
+      # otherwise skip this and check out with the default token.
+      - name: Submodule checkout token
+        id: submodule-token
+        if: env.SUBMODULE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ env.SUBMODULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SUBMODULE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            reactory-express-server-devops
+          permission-contents: read
+
       - uses: actions/checkout@v4
         with:
+          # No later step needs git credentials, so they are not persisted.
           submodules: true
+          token: ${{ steps.submodule-token.outputs.token || github.token }}
+          persist-credentials: false
 
       # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
       # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
@@ -37,11 +67,30 @@ jobs:
         run: yarn typecheck
 
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
+      # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
+      # resolves to a private repo can't check it out with it. When the app secrets
+      # are set, mint a read-only token scoped to this repo and the devops submodule;
+      # otherwise skip this and check out with the default token.
+      - name: Submodule checkout token
+        id: submodule-token
+        if: env.SUBMODULE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ env.SUBMODULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SUBMODULE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            reactory-express-server-devops
+          permission-contents: read
+
       - uses: actions/checkout@v4
         with:
           submodules: true
+          token: ${{ steps.submodule-token.outputs.token || github.token }}
+          persist-credentials: false
 
       # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
       # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
@@ -66,11 +115,30 @@ jobs:
         run: yarn lint
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
+      # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
+      # resolves to a private repo can't check it out with it. When the app secrets
+      # are set, mint a read-only token scoped to this repo and the devops submodule;
+      # otherwise skip this and check out with the default token.
+      - name: Submodule checkout token
+        id: submodule-token
+        if: env.SUBMODULE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ env.SUBMODULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SUBMODULE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            reactory-express-server-devops
+          permission-contents: read
+
       - uses: actions/checkout@v4
         with:
           submodules: true
+          token: ${{ steps.submodule-token.outputs.token || github.token }}
+          persist-credentials: false
 
       # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
       # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
@@ -193,7 +261,7 @@ jobs:
   # these suites. Promoting it to a gate is a separate change.
   integration:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17
@@ -232,9 +300,28 @@ jobs:
       REACTORY_POSTGRES_DB: reactory
       API_URI_ROOT: http://localhost:4000
     steps:
+      # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
+      # resolves to a private repo can't check it out with it. When the app secrets
+      # are set, mint a read-only token scoped to this repo and the devops submodule;
+      # otherwise skip this and check out with the default token.
+      - name: Submodule checkout token
+        id: submodule-token
+        if: env.SUBMODULE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ env.SUBMODULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SUBMODULE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            reactory-express-server-devops
+          permission-contents: read
+
       - uses: actions/checkout@v4
         with:
           submodules: true
+          token: ${{ steps.submodule-token.outputs.token || github.token }}
+          persist-credentials: false
 
       # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
       # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
@@ -259,7 +346,7 @@ jobs:
   # leave no drift against the entities; the startup governance integration
   # test runs against a second empty database.
   migrations:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17
@@ -281,9 +368,28 @@ jobs:
       REACTORY_POSTGRES_PASSWORD: reactory
       PGPASSWORD: reactory
     steps:
+      # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
+      # resolves to a private repo can't check it out with it. When the app secrets
+      # are set, mint a read-only token scoped to this repo and the devops submodule;
+      # otherwise skip this and check out with the default token.
+      - name: Submodule checkout token
+        id: submodule-token
+        if: env.SUBMODULE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ env.SUBMODULE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SUBMODULE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+            reactory-express-server-devops
+          permission-contents: read
+
       - uses: actions/checkout@v4
         with:
           submodules: true
+          token: ${{ steps.submodule-token.outputs.token || github.token }}
+          persist-credentials: false
 
       # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
       # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).

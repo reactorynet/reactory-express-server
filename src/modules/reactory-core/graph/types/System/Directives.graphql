@@ -8,11 +8,17 @@
 Where a role passed to @auth must be held. A narrower scope inherits from
 the wider one: a tenant-wide membership satisfies ORGANIZATION and
 BUSINESS_UNIT checks.
+
+AUTHENTICATED admits any signed-in, non-anonymous user and ignores `roles`.
+Use it only where the resolver checks authority against a target named in
+its arguments (for example a `clientId`), so that a tenant-scoped role check
+here would reject callers who are authorized for that target.
 """
 enum AuthScope {
   TENANT
   ORGANIZATION
   BUSINESS_UNIT
+  AUTHENTICATED
 }
 
 """

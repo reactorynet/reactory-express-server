@@ -15,7 +15,8 @@ interface DetailPanelDependencies {
 
 interface DetailPanelProps {
   reactory: Reactory.Client.IReactoryApi,
-  ticket: Reactory.Models.IReactorySupportTicket,
+  ticket?: Reactory.Models.IReactorySupportTicket,
+  formData?: Reactory.Models.IReactorySupportTicket,
   useCase?: string,
   rowData?: any,
 }
@@ -49,12 +50,23 @@ interface DetailPanelProps {
  */
 const lastActiveTabByTicket: { [ticketId: string]: number } = {};
 
+// FQN widgets can be mounted directly by SchemaField without applying the
+// object field's ui:props-map. Accept its formData as well as the grid's ticket.
+// Keep loading outside the stateful panel so data arrival/removal cannot change
+// hook order, and key the child so navigation does not retain another ticket's state.
 const SupportTicketDetailPanel = (props: DetailPanelProps) => {
-  const { reactory, ticket: initialTicket, useCase = 'grid', rowData } = props;
-  
-  if (!initialTicket) {
+  const React = props.reactory.getComponent<Reactory.React>('react.React');
+  const ticket = props.ticket ?? props.formData;
+  if (!ticket?.id) {
     return <div>No ticket data available</div>;
   }
+  return <LoadedSupportTicketDetailPanel {...props} ticket={ticket} key={ticket.id} />;
+};
+
+const LoadedSupportTicketDetailPanel = (
+  props: DetailPanelProps & { ticket: Reactory.Models.IReactorySupportTicket }
+) => {
+  const { reactory, ticket: initialTicket } = props;
 
   const {
     React,
