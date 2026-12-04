@@ -37,6 +37,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      # Hosted runners for private repositories (forks and mirrors) have less disk and
+      # memory than the ones for public repositories. Remove preinstalled SDKs this job never
+      # uses, so the build has room on any of them.
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+
       # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
       # resolves to a private repo can't check it out with it. When the app secrets
       # are set, mint a read-only token scoped to this repo and the devops submodule;
