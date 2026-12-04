@@ -44,18 +44,23 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # Node first, then Corepack, then the Yarn cache. setup-node's cache
+      # lookup runs `yarn`, which must be this repo's Yarn 4 (packageManager)
+      # from Corepack, not a global Yarn 1; and a runner without a preinstalled
+      # Node has no `corepack` until setup-node has installed one. The second
+      # setup-node finds that Node already installed and only restores the cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "yarn"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
+
+      - name: Restore the Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "yarn"
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
       - name: Install dependencies
@@ -92,18 +97,23 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # Node first, then Corepack, then the Yarn cache. setup-node's cache
+      # lookup runs `yarn`, which must be this repo's Yarn 4 (packageManager)
+      # from Corepack, not a global Yarn 1; and a runner without a preinstalled
+      # Node has no `corepack` until setup-node has installed one. The second
+      # setup-node finds that Node already installed and only restores the cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "yarn"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
+
+      - name: Restore the Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "yarn"
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
       - name: Install dependencies
@@ -140,18 +150,23 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # Node first, then Corepack, then the Yarn cache. setup-node's cache
+      # lookup runs `yarn`, which must be this repo's Yarn 4 (packageManager)
+      # from Corepack, not a global Yarn 1; and a runner without a preinstalled
+      # Node has no `corepack` until setup-node has installed one. The second
+      # setup-node finds that Node already installed and only restores the cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "yarn"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
+
+      - name: Restore the Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "yarn"
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
       - name: Install dependencies
@@ -193,18 +208,23 @@ jobs:
         with:
           submodules: true
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # Node first, then Corepack, then the Yarn cache. setup-node's cache
+      # lookup runs `yarn`, which must be this repo's Yarn 4 (packageManager)
+      # from Corepack, not a global Yarn 1; and a runner without a preinstalled
+      # Node has no `corepack` until setup-node has installed one. The second
+      # setup-node finds that Node already installed and only restores the cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "yarn"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
+
+      - name: Restore the Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "yarn"
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
       - name: Install dependencies
@@ -323,18 +343,23 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # Node first, then Corepack, then the Yarn cache. setup-node's cache
+      # lookup runs `yarn`, which must be this repo's Yarn 4 (packageManager)
+      # from Corepack, not a global Yarn 1; and a runner without a preinstalled
+      # Node has no `corepack` until setup-node has installed one. The second
+      # setup-node finds that Node already installed and only restores the cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "yarn"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
+
+      - name: Restore the Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "yarn"
 
       - name: Install dependencies
         run: yarn install --no-immutable
@@ -391,18 +416,23 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # Node first, then Corepack, then the Yarn cache. setup-node's cache
+      # lookup runs `yarn`, which must be this repo's Yarn 4 (packageManager)
+      # from Corepack, not a global Yarn 1; and a runner without a preinstalled
+      # Node has no `corepack` until setup-node has installed one. The second
+      # setup-node finds that Node already installed and only restores the cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "yarn"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
+
+      - name: Restore the Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "yarn"
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
       - name: Install dependencies
