@@ -1,3 +1,8 @@
+# Runners: jobs read the runner label from repository variables, so a mirror or
+# fork can run this workflow on its own runners. With them unset, every job runs
+# on the same GitHub-hosted runner as before.
+#   CI_RUNNER         jobs that need no Docker (default: ubuntu-latest)
+#   CI_RUNNER_DOCKER  jobs that start service containers (default: ubuntu-latest)
 name: CI
 
 on:
@@ -13,7 +18,7 @@ env:
 
 jobs:
   typecheck:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
       # resolves to a private repo can't check it out with it. When the app secrets
@@ -62,7 +67,7 @@ jobs:
         run: yarn typecheck
 
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
       # resolves to a private repo can't check it out with it. When the app secrets
@@ -110,7 +115,7 @@ jobs:
         run: yarn lint
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
       # resolves to a private repo can't check it out with it. When the app secrets
@@ -186,7 +191,7 @@ jobs:
   # these suites. Promoting it to a gate is a separate change.
   integration:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17
@@ -271,7 +276,7 @@ jobs:
   # leave no drift against the entities; the startup governance integration
   # test runs against a second empty database.
   migrations:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17
