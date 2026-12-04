@@ -8981,10 +8981,10 @@ __metadata:
     isomorphic-fetch: "npm:^3.0.0"
     javascript-state-machine: "npm:^3.0.1"
     jest: "npm:29.5.0"
-    jsdom: "npm:^9.12.0"
     js-yaml: "npm:^4.1.0"
     jsdoc: "npm:^4.0.2"
     jsdoc-ts-utils: "npm:^3.1.0"
+    jsdom: "npm:^9.12.0"
     jsonwebtoken: "npm:^8.1.0"
     jwt-simple: "npm:^0.5.6"
     lodash: "npm:^4.17.15"
@@ -9001,7 +9001,7 @@ __metadata:
     mongoose: "npm:7.1.1"
     morgan: "npm:^1.10.0"
     mssql: "npm:^10.0.1"
-    multer: "npm:^1.4.5-lts.1"
+    multer: "npm:^2.5.0"
     mysql: "npm:^2.18.1"
     mysql2: "npm:^3.10.2"
     natural: "npm:^6.3.0"
@@ -13319,7 +13319,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"busboy@npm:1.6.0, busboy@npm:^1.0.0, busboy@npm:^1.6.0":
+"busboy@npm:1.6.0, busboy@npm:^1.6.0":
   version: 1.6.0
   resolution: "busboy@npm:1.6.0"
   dependencies:
@@ -14289,7 +14289,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"concat-stream@npm:^1.5.2, concat-stream@npm:~1.6.0":
+"concat-stream@npm:~1.6.0":
   version: 1.6.2
   resolution: "concat-stream@npm:1.6.2"
   dependencies:
@@ -23313,7 +23313,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"mkdirp@npm:0.5, mkdirp@npm:>=0.5 0, mkdirp@npm:^0.5.0, mkdirp@npm:^0.5.1, mkdirp@npm:^0.5.4, mkdirp@npm:~0.5.1":
+"mkdirp@npm:0.5, mkdirp@npm:>=0.5 0, mkdirp@npm:^0.5.0, mkdirp@npm:^0.5.1, mkdirp@npm:~0.5.1":
   version: 0.5.6
   resolution: "mkdirp@npm:0.5.6"
   dependencies:
@@ -23741,18 +23741,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"multer@npm:^1.4.5-lts.1":
-  version: 1.4.5-lts.2
-  resolution: "multer@npm:1.4.5-lts.2"
+"multer@npm:^2.5.0":
+  version: 2.5.0
+  resolution: "multer@npm:2.5.0"
   dependencies:
     append-field: "npm:^1.0.0"
-    busboy: "npm:^1.0.0"
-    concat-stream: "npm:^1.5.2"
-    mkdirp: "npm:^0.5.4"
-    object-assign: "npm:^4.1.1"
-    type-is: "npm:^1.6.4"
-    xtend: "npm:^4.0.0"
-  checksum: 10c0/59c934621bde284e04e25aa35ef79f8a9ed0c2ac4c5bae4c2880670105ec1645480ae57a84ed92323b2a8d8f875ca3189ad8a18fa0ed0bdc6fd26553d9426883
+    busboy: "npm:^1.6.0"
+    type-is: "npm:^1.6.18"
+  checksum: 10c0/a89df3eae74ec2e9bfcbf272c8ce7e7f18597bd855ac193568103d83fbd8cb26d4539025a19df1bd52dc05aa0090745949f0ec90aecf479ca0fdc8a1d80121ee
   languageName: node
   linkType: hard
 
@@ -30298,7 +30294,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"type-is@npm:^1.6.4, type-is@npm:~1.6.18":
+"type-is@npm:^1.6.18, type-is@npm:~1.6.18":
   version: 1.6.18
   resolution: "type-is@npm:1.6.18"
   dependencies:
