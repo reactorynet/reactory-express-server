@@ -166,7 +166,7 @@
     "mic": "^2.1.2",
     "migrate-mongo": "^14.0.7",
     "mocha": "10.2.0",
-    "moment": "^2.24.0",
+    "moment": "^2.31.0",
     "mongodb": "5.8.0",
     "mongodb-extjson": "^1.0.4",
     "mongoose": "7.1.1",
