@@ -5082,13 +5082,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@grpc/grpc-js@npm:1.10.3":
-  version: 1.10.3
-  resolution: "@grpc/grpc-js@npm:1.10.3"
+"@grpc/grpc-js@npm:1.13.6":
+  version: 1.13.6
+  resolution: "@grpc/grpc-js@npm:1.13.6"
   dependencies:
-    "@grpc/proto-loader": "npm:^0.7.10"
+    "@grpc/proto-loader": "npm:^0.7.13"
     "@js-sdsl/ordered-map": "npm:^4.4.2"
-  checksum: 10c0/13b93979a336215459acb3fc94c8fb7ed849d8b5ca0aa836e0dc050439f66f3620ff3e465bb7c8715f38d550bbc764966e128bd179f6c71204fb6d8064ad9fef
+  checksum: 10c0/71ec6593d96244e29bff8d63ccfab919bd9edca43ef5dffa7417f3f8f8a9d9b000940c8c36053e58cf909abfe3124055a3d96b93c69ccdfb23e0c6021c447ffc
   languageName: node
   linkType: hard
 
@@ -5102,7 +5102,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@grpc/proto-loader@npm:^0.7.10":
+"@grpc/proto-loader@npm:^0.7.13":
   version: 0.7.15
   resolution: "@grpc/proto-loader@npm:0.7.15"
   dependencies:
@@ -8103,7 +8103,7 @@ __metadata:
     "@graphql-inspector/cli": "npm:3.1.2"
     "@graphql-tools/schema": "npm:10.0.4"
     "@graphql-tools/utils": "npm:10.3.1"
-    "@grpc/grpc-js": "npm:1.10.3"
+    "@grpc/grpc-js": "npm:1.13.6"
     "@microsoft/microsoft-graph-client": "npm:^3.0.7"
     "@microsoft/microsoft-graph-types": "npm:^2.40.0"
     "@mui/icons-material": "npm:9.5.0"
@@ -8259,10 +8259,10 @@ __metadata:
     isomorphic-fetch: "npm:^3.0.0"
     javascript-state-machine: "npm:^3.0.1"
     jest: "npm:29.5.0"
-    jsdom: "npm:^9.12.0"
     js-yaml: "npm:^4.1.0"
     jsdoc: "npm:^4.0.2"
     jsdoc-ts-utils: "npm:^3.1.0"
+    jsdom: "npm:^9.12.0"
     jsonwebtoken: "npm:^8.1.0"
     jwt-simple: "npm:^0.5.6"
     lodash: "npm:^4.17.15"
