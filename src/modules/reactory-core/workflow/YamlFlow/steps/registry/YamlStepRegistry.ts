@@ -52,6 +52,11 @@ import {
   IWorkflowStepDesignerDefinition,
   IWorkflowStepCatalogEntry,
 } from '../../types/StepDesignerDefinition';
+import {
+  IStepTrustLookup,
+  StepTrustLevel,
+  normaliseStepTrust,
+} from '../../types/StepTrust';
 
 /** Registry metadata extended with the optional designer definition + source. */
 type RegisteredStepMetadata = StepMetadata & {
@@ -63,7 +68,7 @@ type RegisteredStepMetadata = StepMetadata & {
  * Central registry for all YAML workflow step types
  * Manages step registration, creation, and validation
  */
-export class YamlStepRegistry {
+export class YamlStepRegistry implements IStepTrustLookup {
   /** Map of step type to metadata */
   private steps: Map<string, RegisteredStepMetadata> = new Map();
   
@@ -78,7 +83,9 @@ export class YamlStepRegistry {
    * Register a new step type
    * @param stepType - Unique identifier for the step type
    * @param constructor - Constructor function for the step class
-   * @param options - Registration options
+   * @param options - Registration options. `options.trust` says whether the step
+   *   may run in a restricted definition; omitted means `privileged`, so a module
+   *   step stays closed until it is reviewed and registered as `safe`.
    */
   public registerStep(
     stepType: string,
@@ -95,6 +102,7 @@ export class YamlStepRegistry {
       stepType,
       constructor,
       options,
+      trust: normaliseStepTrust(options.trust),
       registeredAt: new Date(),
       definition,
       source,
@@ -115,9 +123,18 @@ export class YamlStepRegistry {
         description: m.options?.description,
         version: m.options?.version,
         source: m.source || 'core',
+        trust: m.trust,
         definition: m.definition,
       }))
       .sort((a, b) => a.stepType.localeCompare(b.stepType));
+  }
+
+  /**
+   * Trust level of a step type. A type that is not registered is privileged, so
+   * nothing unknown can pass a restricted check.
+   */
+  public getStepTrust(stepType: string): StepTrustLevel {
+    return this.steps.get(stepType)?.trust ?? 'privileged';
   }
   
   /**
@@ -304,222 +321,295 @@ export class YamlStepRegistry {
   }
   
   /**
-   * Register all default core step types
+   * Register all default core step types.
+   *
+   * Each registration states its trust level. A step is `safe` only when it works
+   * on the run's own data and nothing else: it cannot reach the file system, a
+   * shell, a database, the network, another workflow instance's data or arbitrary
+   * server code, and it does not evaluate code the author supplied. Everything
+   * else is `privileged` and cannot run in a restricted (user-authored)
+   * definition. The comment above each group gives the reason. Do not mark a step
+   * safe without re-reading its implementation, and for a structural step also
+   * the way YamlFlowBuilder interprets it.
    * @private
    */
   private registerDefaultSteps(): void {
-    // Core workflow steps
+    // ── Safe: work on the run's own data only ────────────────────────────────
+
+    // Writes the resolved message to the instance log and the server log.
     this.registerStep('log', LogStep, {
       description: 'Log messages during workflow execution',
-      version: '1.0.0'
-    });
-    
-    this.registerStep('delay', DelayStep, {
-      description: 'Add delays between workflow steps',
-      version: '1.0.0'
-    });
-    
-    this.registerStep('validation', ValidationStep, {
-      description: 'Validate data against schemas',
-      version: '1.0.0'
-    });
-    
-    this.registerStep('data_transformation', DataTransformationStep, {
-      description: 'Transform and manipulate data',
-      version: '1.0.0'
-    });
-    
-    // External integration steps
-    this.registerStep('api_call', ApiCallStep, {
-      description: 'Make HTTP API calls',
-      version: '1.0.0'
-    });
-    
-    this.registerStep('cli_command', CliCommandStep, {
-      description: 'Execute command line operations',
-      version: '1.0.0'
-    });
-    
-    this.registerStep('file_operation', FileOperationStep, {
-      description: 'Perform file system operations',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'safe',
     });
 
-    // Control flow steps
+    // In-process timer. Note: the duration is not capped.
+    this.registerStep('delay', DelayStep, {
+      description: 'Add delays between workflow steps',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // Checks run data against a schema or rules. Patterns are compiled with
+    // RegExp, never evaluated as code.
+    this.registerStep('validation', ValidationStep, {
+      description: 'Validate data against schemas',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // Fixed operations (filter, map, sort, group, aggregate, merge, extract and a
+    // fixed set of custom functions) over run data; filter conditions are parsed
+    // by a pattern, not evaluated. Results go to run variables.
+    this.registerStep('data_transformation', DataTransformationStep, {
+      description: 'Transform and manipulate data',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // Markers that only log and echo their config.
     this.registerStep('start', StartStep, {
       description: 'Workflow entry point',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'safe',
     });
 
     this.registerStep('end', EndStep, {
       description: 'Workflow exit point',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'safe',
     });
+
+    // Echoes its resolved configuration; it does not run anything.
+    this.registerStep('task', TaskStep, {
+      description: 'Generic task execution',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // Containers: the builder walks their child steps without evaluating any
+    // expression, and every child is checked on its own.
+    this.registerStep('parallel', ParallelStep, {
+      description: 'Execute branches concurrently',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    this.registerStep('join', JoinStep, {
+      description: 'Wait for parallel branches to complete',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // Saga step (workflow-es transactional block with compensation). Structural:
+    // the builder never instantiates the step class for it.
+    this.registerStep('saga', CustomStep, {
+      description: 'Transactional body with compensation on failure',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // Reads and writes the run's own variables. Its `env` source reads the
+    // instance `env`, never process.env.
+    this.registerStep('set_variable', SetVariableStep, {
+      description: 'Set, get or delete workflow-scoped variables',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // To-do lists kept in the run's own variables.
+    this.registerStep('todo', TodoStep, {
+      description: 'Create, update and query workflow to-do items',
+      version: '1.0.0',
+      trust: 'safe',
+    });
+
+    // ── Privileged: author-supplied code ─────────────────────────────────────
+    // The builder evaluates condition, while and for_each `items` expressions
+    // with `new Function`, and so do ConditionStep and WhileStep. Before marking
+    // any of these safe, both must use an evaluator that cannot reach globals.
 
     this.registerStep('condition', ConditionStep, {
       description: 'Conditional branching',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
     this.registerStep('for_each', ForEachStep, {
       description: 'Iterate over a collection',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    // Service integration steps
-    this.registerStep('service_invoke', ServiceInvokeStep, {
-      description: 'Invoke a Reactory service method',
-      version: '1.0.0'
-    });
-
-    // Workflow composition — invoke another workflow
-    this.registerStep('invoke_workflow', InvokeWorkflowStep, {
-      description: 'Start (and optionally await) another workflow',
-      version: '1.0.0'
-    });
-
-    // Task step
-    this.registerStep('task', TaskStep, {
-      description: 'Generic task execution',
-      version: '1.0.0'
-    });
-
-    // Parallel execution step
-    this.registerStep('parallel', ParallelStep, {
-      description: 'Execute branches concurrently',
-      version: '1.0.0'
-    });
-
-    // While loop step
     this.registerStep('while', WhileStep, {
       description: 'Loop with condition evaluation',
-      version: '1.0.0'
-    });
-
-    // Custom catch-all step
-    this.registerStep('custom', CustomStep, {
-      description: 'Custom user-defined step logic',
-      version: '1.0.0'
-    });
-
-    // Join step (parallel branch synchronization)
-    this.registerStep('join', JoinStep, {
-      description: 'Wait for parallel branches to complete',
-      version: '1.0.0'
-    });
-
-    // GraphQL step
-    this.registerStep('graphql', GraphQLStep, {
-      description: 'Execute GraphQL query or mutation',
-      version: '1.0.0'
-    });
-
-    this.registerStep('graphql_mutate', GraphQLMutationStep, {
-      description: 'Executes a GraphqlQL Mutation',
-      version: '1.0.0'
-    });
-
-    this.registerStep('graphql_query', GraphQLQueryStep, {
-      description: 'Execute a graphql Query',
       version: '1.0.0',
-    });    
-
-    // gRPC step
-    this.registerStep('grpc', GRPCStep, {
-      description: 'Execute gRPC service call',
-      version: '1.0.0'
+      trust: 'privileged',
     });
 
-    // User activity step
-    this.registerStep('user_activity', UserActivityStep, {
-      description: 'Pause workflow for user interaction',
-      version: '1.0.0'
+    // Wait for external event step (workflow-es suspend/resume). The event key
+    // is evaluated with `new Function`, and the step receives whatever payload
+    // any publisher sends under that name and key.
+    this.registerStep('wait_event', CustomStep, {
+      description: 'Pause workflow until an external event arrives',
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    // Telemetry step
-    this.registerStep('telemetry', TelemetryStep, {
-      description: 'Emit metrics and trace data',
-      version: '1.0.0'
+    // ── Privileged: shell, file system, scripts ──────────────────────────────
+
+    this.registerStep('cli_command', CliCommandStep, {
+      description: 'Execute command line operations',
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    // Variable management step
-    this.registerStep('set_variable', SetVariableStep, {
-      description: 'Set, get or delete workflow-scoped variables',
-      version: '1.0.0'
+    this.registerStep('file_operation', FileOperationStep, {
+      description: 'Perform file system operations',
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    // Notification step
-    this.registerStep('email', EmailStep, {
-      description: 'Send email via the Reactory email service',
-      version: '1.0.0'
+    this.registerStep('python_script', PythonScriptStep, {
+      description: 'Execute inline Python scripts or external Python files with ETL JSON data integration',
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    // Todo / task tracking step
-    this.registerStep('todo', TodoStep, {
-      description: 'Create, update and query workflow to-do items',
-      version: '1.0.0'
-    });
+    // ── Privileged: databases and stores ─────────────────────────────────────
 
-    // Search step (MeiliSearch)
-    this.registerStep('search', SearchStep, {
-      description: 'Search, index and manage MeiliSearch indexes',
-      version: '1.0.0'
-    });
-
-    // MongoDB data-access steps
     this.registerStep('mongo_query', MongoQueryStep, {
       description: 'Query MongoDB (find / findOne / aggregate / count)',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
     this.registerStep('mongo_write', MongoWriteStep, {
       description: 'Write to MongoDB (insert / update / delete)',
-      version: '1.0.0'
-    });
-
-    // User lookup step
-    this.registerStep('user_lookup', UserLookupStep, {
-      description: 'Look up a Reactory user by id, email or username',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
     // Relational database steps (via core.ReactorySQLService)
     this.registerStep('mysql', MySqlStep, {
       description: 'Execute a MySQL query',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
     this.registerStep('postgres', PostgresSQLStep, {
       description: 'Execute a PostgreSQL query',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
     this.registerStep('mssql', MSSQLStep, {
       description: 'Execute a Microsoft SQL Server query',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    // Saga step (workflow-es transactional block with compensation)
-    this.registerStep('saga', CustomStep, {
-      description: 'Transactional body with compensation on failure',
-      version: '1.0.0'
-    });
-
-    // Wait for external event step (workflow-es suspend/resume)
-    this.registerStep('wait_event', CustomStep, {
-      description: 'Pause workflow until an external event arrives',
-      version: '1.0.0'
-    });
-
-    // ETL steps
+    // Variables shared across instances, stored directly in MongoDB.
     this.registerStep('cross_instance_variable', CrossInstanceVariableStep, {
       description: 'Set, get or delete persistent cross-instance variables (global or workflow scoped)',
-      version: '1.0.0'
+      version: '1.0.0',
+      trust: 'privileged',
     });
 
-    this.registerStep('python_script', PythonScriptStep, {
-      description: 'Execute inline Python scripts or external Python files with ETL JSON data integration',
-      version: '1.0.0'
+    // Any index on the search backend: search, index, create and delete.
+    this.registerStep('search', SearchStep, {
+      description: 'Search, index and manage MeiliSearch indexes',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Reads any user record by id, email or username, with no client check.
+    this.registerStep('user_lookup', UserLookupStep, {
+      description: 'Look up a Reactory user by id, email or username',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Writes Task documents directly, assigns them to any user (resolving an
+    // email across clients) and names the component and props that user's UI
+    // renders.
+    this.registerStep('user_activity', UserActivityStep, {
+      description: 'Pause workflow for user interaction',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // ── Privileged: network, services, other workflows ───────────────────────
+    // service_invoke, api_call and the graphql steps stay privileged until an
+    // allowlist and an outbound address policy exist for them.
+
+    this.registerStep('api_call', ApiCallStep, {
+      description: 'Make HTTP API calls',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Calls any method on any registered service.
+    this.registerStep('service_invoke', ServiceInvokeStep, {
+      description: 'Invoke a Reactory service method',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    this.registerStep('graphql', GraphQLStep, {
+      description: 'Execute GraphQL query or mutation',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    this.registerStep('graphql_mutate', GraphQLMutationStep, {
+      description: 'Executes a GraphqlQL Mutation',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    this.registerStep('graphql_query', GraphQLQueryStep, {
+      description: 'Execute a graphql Query',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    this.registerStep('grpc', GRPCStep, {
+      description: 'Execute gRPC service call',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Sends mail to any address, with an author-chosen sender, and passes
+    // attachments (which may name a local path or a URL) to the mail transport.
+    this.registerStep('email', EmailStep, {
+      description: 'Send email via the Reactory email service',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Writes author-named metrics and labels into the process-wide telemetry
+    // service, which every client shares.
+    this.registerStep('telemetry', TelemetryStep, {
+      description: 'Emit metrics and trace data',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Starts another workflow and can return its instance data. Until starting
+    // a workflow is access-checked as the run identity, this would let a
+    // restricted definition start workflows its author cannot.
+    this.registerStep('invoke_workflow', InvokeWorkflowStep, {
+      description: 'Start (and optionally await) another workflow',
+      version: '1.0.0',
+      trust: 'privileged',
+    });
+
+    // Catch-all whose meaning is defined by whoever handles it.
+    this.registerStep('custom', CustomStep, {
+      description: 'Custom user-defined step logic',
+      version: '1.0.0',
+      trust: 'privileged',
     });
   }
 }

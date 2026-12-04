@@ -163,6 +163,13 @@ export interface IWorkflow {
    * For code-based workflows this is typically the module path.
    */
   location?: string;
+  /**
+   * Role lock: who besides workflow administrators may see and start the
+   * workflow. For YAML workflows `loadYamlWorkflow` fills it from
+   * `metadata.security.roles`. Enforced by `ReactoryWorkflowService` through
+   * `core.WorkflowAccessService`; unset means the platform default applies.
+   */
+  roles?: string[];
   autoStart?: boolean;
   props?: any;
   isActive?: boolean;

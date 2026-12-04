@@ -13,6 +13,7 @@ import UserService from './UserService';
 import WorkflowService from './Workflow/ReactoryWorkflowService';
 import WorkflowArchiveService from './Workflow/WorkflowArchiveService';
 import WorkflowAccessService from '@reactory/server-modules/reactory-core/workflow/access/WorkflowAccessService';
+import UserKeychainService from './Keychain/UserKeychainService';
 import FetchService from './FetchService';
 import PdfService from './PdfService';
 import ReactorySupportService from "./ReactorySupportService";
@@ -54,6 +55,7 @@ const services = [
   WorkflowService,
   WorkflowArchiveService,
   WorkflowAccessService,
+  UserKeychainService,
   FetchService.reactory,
   PdfService.reactory,
   ReactorySupportService,

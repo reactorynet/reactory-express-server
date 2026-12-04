@@ -1,0 +1,58 @@
+"""
+A secret in the signed-in user's keychain for the current client.
+
+Values are write-only: no field of any type returns one. Workflows refer to a
+secret by name, and the server reads its value only while running as the
+secret's owner.
+"""
+type UserSecret {
+  """
+  Unique within the user's keychain for this client. Letters, digits, "_",
+  "-" and ".", starting with a letter, digit or "_"; at most 128 characters.
+  """
+  name: String!
+  description: String
+  createdAt: DateTime
+  """
+  When the value or description was last set.
+  """
+  updatedAt: DateTime
+  """
+  When the server last read the value on the owner's behalf.
+  """
+  lastUsedAt: DateTime
+}
+
+"""
+Creates a secret, or replaces the value of an existing one with the same name.
+"""
+input UserSecretInput {
+  name: String!
+  """
+  At most 16 KiB. Stored encrypted and never returned.
+  """
+  value: String!
+  """
+  Omit to keep the current description; send null or "" to clear it.
+  """
+  description: String
+}
+
+extend type Query {
+  """
+  The signed-in user's secrets for the current client. Names and dates only.
+  """
+  userSecrets: [UserSecret!]! @auth(roles: ["USER"])
+}
+
+extend type Mutation {
+  """
+  Create or replace a secret in the signed-in user's keychain for the current client.
+  """
+  setUserSecret(input: UserSecretInput!): UserSecret! @auth(roles: ["USER"])
+  """
+  Delete a secret from the signed-in user's keychain for the current client.
+  False when there was no secret with that name.
+  """
+  deleteUserSecret(name: String!): Boolean! @auth(roles: ["USER"])
+}
