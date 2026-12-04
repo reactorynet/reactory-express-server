@@ -1,3 +1,7 @@
+# Runner: the job reads the runner label from a repository variable, so a mirror
+# or fork can run this workflow on its own runners. With it unset, the job runs
+# on the same GitHub-hosted runner as before.
+#   CI_RUNNER_DOCKER  jobs that build or run container images (default: ubuntu-latest)
 name: Build smoke test
 
 # Exercises the same path bin/bic.sh drives locally: compile the server,
@@ -35,7 +39,7 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     steps:
       # Hosted runners for private repositories (forks and mirrors) have less disk and
       # memory than the ones for public repositories. Remove preinstalled SDKs this job never
