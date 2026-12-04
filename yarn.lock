@@ -8981,10 +8981,10 @@ __metadata:
     isomorphic-fetch: "npm:^3.0.0"
     javascript-state-machine: "npm:^3.0.1"
     jest: "npm:29.5.0"
-    jsdom: "npm:^9.12.0"
     js-yaml: "npm:^4.1.0"
     jsdoc: "npm:^4.0.2"
     jsdoc-ts-utils: "npm:^3.1.0"
+    jsdom: "npm:^9.12.0"
     jsonwebtoken: "npm:^8.1.0"
     jwt-simple: "npm:^0.5.6"
     lodash: "npm:^4.17.15"
@@ -17520,9 +17520,9 @@ __metadata:
   linkType: hard
 
 "fast-uri@npm:^3.0.1":
-  version: 3.1.5
-  resolution: "fast-uri@npm:3.1.5"
-  checksum: 10c0/2bf60eb800dd610c65e17be436425dcb21c92aff3a87d442a8bccab0b7b071e88cf1a5d7d1ea946370b937e6fc0375c405c0296c10587e57de4f78be4646d1d0
+  version: 3.1.9
+  resolution: "fast-uri@npm:3.1.9"
+  checksum: 10c0/052757540d8c0bbc16bb124a45b8f5cb5d0932f9b89f019221ee41cdb3cafc1db44b2e809d6b888b87922af3e5560a863124454e9d9193e1fc955887357b5add
   languageName: node
   linkType: hard
 
