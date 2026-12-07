@@ -249,6 +249,17 @@ package_version(){
   node -p "require('./package.json').version"
 }
 
+# Puts the server's node_modules/.bin first on PATH, so the tools the server
+# installs as dependencies (env-cmd, babel) are found when a script is run
+# directly rather than through `yarn run`. A CI runner has no global env-cmd.
+# Usage: use_local_node_bin [server root]  (default: $REACTORY_SERVER, then .)
+use_local_node_bin(){
+  local server_root="${1:-${REACTORY_SERVER:-$(pwd)}}"
+  if [[ -d "${server_root}/node_modules/.bin" && ":$PATH:" != *":${server_root}/node_modules/.bin:"* ]]; then
+    export PATH="${server_root}/node_modules/.bin:${PATH}"
+  fi
+}
+
 # function to check if node is installed
 check_node(){
   # use the has_command function to check

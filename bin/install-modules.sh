@@ -36,6 +36,8 @@
 #   bin/install-modules.sh --https                  # force HTTPS clone URLs
 #   bin/install-modules.sh --ssh                    # force SSH clone URLs (default)
 #   bin/install-modules.sh --reset-runtime          # clear plugins/__runtime__ compiled bundles
+#   bin/install-modules.sh --pins pins.json --https --no-yarn --enabled <config>
+#                                                   # CI: exact commits, no questions (see --help)
 # ============================================================================
 set -euo pipefail
 
@@ -197,6 +199,52 @@ clone_or_update() {
 }
 
 # ---------------------------------------------------------------------------
+# Check out a repository at an exact commit (or a branch or tag), shallow.
+# Used by --pins: the same pins give the same tree on every run, unlike a
+# clone of the default branch's tip. An existing checkout is moved to the ref;
+# git refuses if local changes would be overwritten.
+# ---------------------------------------------------------------------------
+checkout_at_ref() {
+  local key="$1"
+  local url="$2"
+  local target_dir="$3"
+  local ref="$4"
+
+  if [[ ! "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+    error "Invalid ref for '$key': '$ref'"
+    return 1
+  fi
+  if [[ -e "$target_dir" && ! -d "$target_dir/.git" ]]; then
+    error "$target_dir exists and is not a git repository"
+    return 1
+  fi
+
+  if [[ ! -d "$target_dir/.git" ]]; then
+    git init -q "$target_dir"
+  fi
+  if git -C "$target_dir" remote get-url origin >/dev/null 2>&1; then
+    git -C "$target_dir" remote set-url origin "$url"
+  else
+    git -C "$target_dir" remote add origin "$url"
+  fi
+
+  info "Fetching $key at $ref from $url..."
+  if ! git -C "$target_dir" fetch -q --depth 1 origin "$ref"; then
+    error "Could not fetch $ref of $key from $url"
+    return 1
+  fi
+  git -C "$target_dir" checkout -q --detach FETCH_HEAD || return 1
+
+  local head
+  head=$(git -C "$target_dir" rev-parse HEAD)
+  if [[ "$ref" =~ ^[0-9a-f]{40}$ && "$head" != "$ref" ]]; then
+    error "$key is at $head, expected $ref"
+    return 1
+  fi
+  success "$key at ${head:0:12}"
+}
+
+# ---------------------------------------------------------------------------
 # Run yarn install inside a directory (if it has a package.json)
 # ---------------------------------------------------------------------------
 run_yarn_install() {
@@ -277,14 +325,19 @@ build_merged_catalogue() {
     return 0
   fi
 
+  # The X's must end the template: BSD mktemp (macOS) does not replace X's
+  # followed by a suffix and would reuse one literal file name.
   local tmp
-  tmp=$(mktemp /tmp/reactory-catalogue-XXXXXX.json)
+  tmp=$(mktemp "${TMPDIR:-/tmp}/reactory-catalogue.XXXXXX") || return 1
 
-  python3 - <<PYEOF
+  python3 - <<PYEOF || return 1
 import json
 
-with open('${available_file}') as f:
-    public = json.load(f)
+import os, sys
+public = []
+if os.path.isfile('${available_file}'):
+    with open('${available_file}') as f:
+        public = json.load(f)
 
 with open('${private_file}') as f:
     private = json.load(f)
@@ -300,7 +353,8 @@ with open('${tmp}', 'w') as f:
 pub_count  = len(public)
 priv_count = len(private)
 total      = len(merged)
-print(f"Merged catalogue: {pub_count} public + {priv_count} private = {total} entries")
+# stdout carries the catalogue path back to the caller, so the summary goes to stderr
+print(f"Merged catalogue: {pub_count} public + {priv_count} private = {total} entries", file=sys.stderr)
 PYEOF
 
   echo "$tmp"
@@ -335,7 +389,7 @@ else:
   fi
 
   # The catalogues pin github.com/reactorynet. REACTORY_GITHUB_ORG (default
-  # reactorynet) redirects every clone to a mirror org such as Zepz-Engineering
+  # reactorynet) redirects every clone to a mirror org
   # so the same available.json works from either organisation.
   local github_org="${REACTORY_GITHUB_ORG:-reactorynet}"
   # The rewrite below interpolates the org into a sed replacement that uses '#'
@@ -345,7 +399,7 @@ else:
   if [[ ! "$github_org" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     error "Invalid REACTORY_GITHUB_ORG: '${github_org}'"
     error "Expected a GitHub organisation name (letters, digits, '.', '_' or '-'),"
-    error "for example reactorynet or Zepz-Engineering."
+    error "for example reactorynet or the name of a mirror organisation."
     return 1
   fi
   git_url="$(sed -E "s#(github\.com[:/])reactorynet/#\1${github_org}/#" <<< "$git_url")"
@@ -547,7 +601,7 @@ main() {
   local clients_installed="$clients_dir/installed.json"
   local has_clients=false
 
-  if [[ -f "$clients_available" ]]; then
+  if [[ -f "$clients_available" || -f "$clients_dir/available-private.json" ]]; then
     has_clients=true
   fi
 
@@ -577,6 +631,9 @@ main() {
   local plugins_only=false
   local clients_only=false
   local reset_runtime=false
+  local pins_file=""
+  local enabled_config=""
+  local run_yarn="y"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -590,6 +647,9 @@ main() {
       --https)          use_ssh="n" ;;
       --ssh)            use_ssh="y" ;;
       --reset-runtime)  reset_runtime=true ;;
+      --pins)           pins_file="${2:-}"; shift ;;
+      --enabled)        enabled_config="${2:-}"; shift ;;
+      --no-yarn)        run_yarn="n" ;;
       -h|--help)
         cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
@@ -605,13 +665,27 @@ Options:
   --ssh                Force SSH clone URLs (default)
   --https              Force HTTPS clone URLs
   --reset-runtime      Clear compiled bundles in plugins/__runtime__/
+  --pins <file>        Install exactly the entries in <file>, each at the commit it names,
+                       without questions (for CI). <file> is JSON:
+                         { "modules": { "<key>": "<commit>" },
+                           "clients": { "<key>": "<commit>" },
+                           "plugins": { "<key>": "<commit>" } }
+                       Keys must be in the catalogues (available.json, or
+                       available-private.json next to it). A commit can also be a
+                       branch or tag name, but only a full SHA is reproducible.
+  --enabled <config>   With --pins: also write src/modules/enabled-<config>.json
+                       (reactory-core, then the pinned modules) and
+                       src/data/clientConfigs/enabled-clients.<config>.json
+                       (reactory, then the pinned client configs)
+  --no-yarn            Do not run yarn install in each checkout (the server's own
+                       yarn install covers the modules, which are workspaces)
   -h, --help           Show this help message
 
 Environment:
   REACTORY_SERVER      Path to the express server root
   REACTORY_DATA        Path to the reactory-data directory
   REACTORY_PLUGINS     Path to the plugins directory (default: \$REACTORY_DATA/plugins)
-  REACTORY_GITHUB_ORG  GitHub org to clone from (default: reactorynet; e.g. Zepz-Engineering)
+  REACTORY_GITHUB_ORG  GitHub org to clone from (default: reactorynet; a mirror org name redirects every clone)
 EOF
         exit 0
         ;;
@@ -669,6 +743,112 @@ EOF
       && rm -f "$clients_catalogue"
   }
   trap cleanup_tmp_catalogues EXIT
+
+  # ------------------------------------------------------------------
+  # Install pinned entries (--pins)
+  # ------------------------------------------------------------------
+  if [[ -n "$pins_file" ]]; then
+    if [[ ! -f "$pins_file" ]]; then
+      error "Pins file not found: $pins_file"
+      exit 1
+    fi
+    if [[ -n "$enabled_config" && ! "$enabled_config" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      error "Invalid --enabled config name: '$enabled_config'"
+      exit 1
+    fi
+
+    local pin_lines
+    pin_lines=$(PINS_FILE="$pins_file" python3 - <<'PYEOF'
+import json, os, sys
+with open(os.environ['PINS_FILE']) as f:
+    pins = json.load(f)
+if not isinstance(pins, dict):
+    sys.exit('the pins file must be a JSON object')
+unknown = set(pins) - {'modules', 'clients', 'plugins'}
+if unknown:
+    sys.exit('unknown sections in the pins file: ' + ', '.join(sorted(unknown)))
+for section in ('modules', 'clients', 'plugins'):
+    entries = pins.get(section, {})
+    if not isinstance(entries, dict):
+        sys.exit(f'"{section}" must map keys to commits')
+    for key, ref in entries.items():
+        if not isinstance(ref, str) or not ref:
+            sys.exit(f'{section}.{key}: the commit must be a non-empty string')
+        print(f'{section}\t{key}\t{ref}')
+PYEOF
+    ) || { error "Invalid pins file: $pins_file"; exit 1; }
+
+    local section key ref dir catalogue
+    local pinned_modules=() pinned_clients=() pinned_plugins=()
+    while IFS=$'\t' read -r section key ref; do
+      [[ -z "$section" ]] && continue
+      case "$section" in
+        modules)
+          if [[ "$key" == "reactory-core" ]]; then
+            error "reactory-core is part of the server repository; do not pin it"
+            exit 1
+          fi
+          dir="$modules_dir"; catalogue="$modules_catalogue"; pinned_modules+=("$key") ;;
+        clients)
+          if [[ "$has_clients" != true ]]; then
+            error "No client config catalogue (available.json or available-private.json in $clients_dir)"
+            exit 1
+          fi
+          dir="$clients_dir"; catalogue="$clients_catalogue"; pinned_clients+=("$key") ;;
+        plugins)
+          if [[ "$has_plugins" != true ]]; then
+            error "No plugin catalogue: set REACTORY_DATA to a reactory-data checkout"
+            exit 1
+          fi
+          dir="$plugins_dir"; catalogue="$plugins_catalogue"; pinned_plugins+=("$key") ;;
+      esac
+      local url
+      url=$(resolve_git_url "$key" "$catalogue" "$use_ssh") || exit 1
+      checkout_at_ref "$key" "$url" "$dir/$key" "$ref" || exit 1
+      if [[ "$run_yarn" == "y" && "$section" != "clients" ]]; then
+        run_yarn_install "$dir/$key" "$key"
+      fi
+    done <<< "$pin_lines"
+
+    if [[ ${#pinned_modules[@]} -gt 0 ]]; then
+      write_installed_json "$modules_dir" "$modules_catalogue" "$modules_installed" "reactory-core"
+    fi
+    if [[ ${#pinned_clients[@]} -gt 0 ]]; then
+      write_installed_json "$clients_dir" "$clients_catalogue" "$clients_installed" "reactory"
+    fi
+    if [[ ${#pinned_plugins[@]} -gt 0 ]]; then
+      write_installed_json "$plugins_dir" "$plugins_catalogue" "$plugins_installed"
+    fi
+
+    if [[ -n "$enabled_config" ]]; then
+      CATALOGUE="$modules_catalogue" OUT="$modules_dir/enabled-${enabled_config}.json" \
+        KEYS="${pinned_modules[*]:-}" python3 - <<'PYEOF' || exit 1
+import json, os, sys
+with open(os.environ['CATALOGUE']) as f:
+    catalogue = {m['key']: m for m in json.load(f)}
+keys = ['reactory-core'] + [k for k in os.environ['KEYS'].split() if k != 'reactory-core']
+missing = [k for k in keys if k not in catalogue]
+if missing:
+    sys.exit('not in the module catalogue: ' + ', '.join(missing))
+with open(os.environ['OUT'], 'w') as f:
+    json.dump([catalogue[k] for k in keys], f, indent=2)
+    f.write('\n')
+PYEOF
+      success "Wrote $modules_dir/enabled-${enabled_config}.json"
+
+      OUT="$clients_dir/enabled-clients.${enabled_config}.json" KEYS="${pinned_clients[*]:-}" python3 - <<'PYEOF' || exit 1
+import json, os
+keys = ['reactory'] + [k for k in os.environ['KEYS'].split() if k != 'reactory']
+with open(os.environ['OUT'], 'w') as f:
+    json.dump(keys, f)
+    f.write('\n')
+PYEOF
+      success "Wrote $clients_dir/enabled-clients.${enabled_config}.json"
+    fi
+
+    success "Pinned installation complete."
+    exit 0
+  fi
 
   # ------------------------------------------------------------------
   # Install a specific module

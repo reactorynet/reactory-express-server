@@ -10,19 +10,39 @@
 #$SECONDS - The number of seconds since the script was started.
 #$RANDOM - Returns a different random number each time is it referred to.
 #$LINENO - Returns the current line number in the Bash script.
+#
+# Environment switches:
+#   INCLUDE_ENV=false     do not copy the resolved .env into the build output (and so into
+#                         the image). Default true, as before. CI builds set it to false:
+#                         an image then gets its settings from its runtime environment.
+#   PACKAGE_DATA_FOLDER   see below; INCLUDE_DATA_WITH_IMAGE, see the archive step.
+#
+# The script stops at the first step that fails, so a broken build cannot produce an
+# archive (and an image) without compiled code.
+set -o pipefail
 export REACTORY_IS_BUILDING='true'
 export REACTORY_CONFIG_ID=${1:-reactory}
 export REACTORY_ENV_ID=${2:-local}
 source ./bin/shared/shell-utils.sh
 check_env_vars
 check_node
+use_local_node_bin "$REACTORY_SERVER"
+
+fail(){
+  echo "❌ Error: $*" >&2
+  exit 1
+}
+
+if ! has_command env-cmd; then
+  fail "env-cmd not found. Run yarn install in $REACTORY_SERVER first."
+fi
 # read package.json to get the version
 BUILD_VERSION=$(node -p "require('./package.json').version")
 export REACTORY_BUILD_KEY="${1:-reactory}.${2:-local}@${BUILD_VERSION}"
 
 WORKING_FOLDER=$(pwd)
 DEFAULT_APPLICATION_ROOT=app
-INCLUDE_ENV=true
+INCLUDE_ENV=${INCLUDE_ENV:-true}
 NODE_PATH=$REACTORY_SERVER/src
 CLEAN_NODE_MODULES=true
 BUILD_OPTIONS=$REACTORY_SERVER/config/$REACTORY_CONFIG_ID/.env.build.$REACTORY_ENV_ID
@@ -43,8 +63,8 @@ if ! command -v jq &> /dev/null; then
   exit 1
 fi
 
-# Generate correct imports for the selected configuration
-sh ./bin/generate.sh $REACTORY_CONFIG_ID $REACTORY_ENV_ID
+# Generate correct imports for the selected configuration (generate.sh is a bash script)
+bash ./bin/generate.sh $REACTORY_CONFIG_ID $REACTORY_ENV_ID || fail "generate.sh failed"
 
 
 # Check if the BUILD_OPTIONS file exists, if it does, source it
@@ -56,6 +76,8 @@ echo "Building Reactory Server $BUILD_VERSION for $REACTORY_CONFIG_ID $REACTORY_
 # Clean the build directory
 echo "♻️ Cleaning $BUILD_PATH"
 rm -rf $BUILD_PATH
+# and the archive of an earlier build, so a failed build cannot leave one behind for build-image.sh
+rm -f "$REACTORY_SERVER/build/server/$REACTORY_CONFIG_ID/$REACTORY_CONFIG_ID-server-${REACTORY_ENV_ID}-${BUILD_VERSION}.tar.gz"
 
 # read the MODULES_ENABLED variable and only copy 
 # the modules we need. We will first just copy everything using
@@ -67,48 +89,45 @@ if [ -f $MODULES_FILE ]; then
   jq -r '.[] | .id' $MODULES_FILE | while read module; do
     if [ -f $REACTORY_SERVER/src/modules/$module/build/pre-build.sh ]; then
       echo "Running pre-build tasks for module $module"
-      sh $REACTORY_SERVER/src/modules/$module/build/pre-build.sh
-      if [ $? -ne 0 ]; then
-        echo "❌ Error: pre-build script failed for module $module"
-        exit 1
-      fi
+      bash $REACTORY_SERVER/src/modules/$module/build/pre-build.sh || fail "pre-build script failed for module $module"
     fi
-  done
+  done || exit 1
 fi
 
 echo "⬇️ Compiling Reactory Server"
 # Compile using npx with babel
 # First we compile our helpers in the bin/ directory
-NODE_PATH=./src npx babel ./bin --presets=@babel/env,@babel/preset-typescript,@babel/preset-flow --extensions ".ts" --out-dir $BUILD_PATH/bin
+NODE_PATH=./src npx babel ./bin --presets=@babel/env,@babel/preset-typescript,@babel/preset-flow --extensions ".ts" --out-dir $BUILD_PATH/bin || fail "compiling bin/ failed"
 # Compile the app/ directory
-NODE_PATH=./src env-cmd -f $ENV_FILE npx babel ./src --presets @babel/env --extensions ".ts,.tsx" --ignore "**/node_modules/**" --out-dir $APP_BUILD_PATH
+NODE_PATH=./src env-cmd -f $ENV_FILE npx babel ./src --presets @babel/env --extensions ".ts,.tsx" --ignore "**/node_modules/**" --out-dir $APP_BUILD_PATH || fail "compiling src/ failed"
+[ -f "$APP_BUILD_PATH/index.js" ] || fail "the compiled server has no $APP_BUILD_PATH/index.js"
 # Copy additional files while preserving directory structure
 echo "🔁 Synchronizing additional files [app, bin, lib]"
-rsync -av --filter='merge ./bin/build.app.rsync' ./src/ $APP_BUILD_PATH --quiet
-rsync -av --filter='merge ./bin/build.bin.rsync' ./bin/ $BIN_BUILD_PATH --quiet
+rsync -av --filter='merge ./bin/build.app.rsync' ./src/ $APP_BUILD_PATH --quiet || fail "copying src/ files failed"
+rsync -av --filter='merge ./bin/build.bin.rsync' ./bin/ $BIN_BUILD_PATH --quiet || fail "copying bin/ files failed"
 # rsync the lib/ directory as it may contain additional libraries that are not available via
 # npm or yarn.
-rsync -av --filter='merge ./bin/build.lib.rsync' ./lib/ $BUILD_PATH/lib --quiet
+rsync -av --filter='merge ./bin/build.lib.rsync' ./lib/ $BUILD_PATH/lib --quiet || fail "copying lib/ files failed"
 
 DATA_RSYNC_INCLUDE=$REACTORY_SERVER/src/config/$REACTORY_CONFIG_ID/build.data.rsync_inc.$REACTORY_ENV_ID
 
 if [ "${PACKAGE_DATA_FOLDER:-false}" = "true" ]; then
   if [ ! -f $DATA_RSYNC_INCLUDE ]; then  
     echo "🔁 Synchronising Reactory Data [build.data.rsync_inc]"
-    rsync -av --filter='dir-merge ./bin/build.data.rsync' $REACTORY_DATA/ $BUILD_PATH/data --quiet
+    rsync -av --filter='dir-merge ./bin/build.data.rsync' $REACTORY_DATA/ $BUILD_PATH/data --quiet || fail "copying the data folder failed"
   else
     echo "🔁 Synchronising Reactory Data [$DATA_RSYNC_INCLUDE]"
-    rsync -av --filter="dir-merge ./bin/build.data.rsync" --include-from="$DATA_RSYNC_INCLUDE" $REACTORY_DATA/ $BUILD_PATH/data --quiet
+    rsync -av --filter="dir-merge ./bin/build.data.rsync" --include-from="$DATA_RSYNC_INCLUDE" $REACTORY_DATA/ $BUILD_PATH/data --quiet || fail "copying the data folder failed"
   fi
 fi
 
 if [ -f $MODULES_FILE ]; then
   echo "Generating temporary rsync filter file for modules"
   TEMP_RSYNC_FILE=./bin/build.modules.rsync
-  node ./bin/utils/build/prep-module-rsync.js $MODULES_FILE $TEMP_RSYNC_FILE
+  node ./bin/utils/build/prep-module-rsync.js $MODULES_FILE $TEMP_RSYNC_FILE || fail "preparing the module filter failed"
   
   echo "Copying modules using rsync"
-  rsync -av --filter='merge ./bin/build.modules.rsync' $APP_BUILD_PATH/modules/ $APP_BUILD_PATH/modules_temp/ --quiet
+  rsync -av --filter='merge ./bin/build.modules.rsync' $APP_BUILD_PATH/modules/ $APP_BUILD_PATH/modules_temp/ --quiet || fail "copying the compiled modules failed"
   # delete the files in modules path
   rm -rf $APP_BUILD_PATH/modules/
   # copy back the modules.
@@ -121,16 +140,16 @@ if [ -f $MODULES_FILE ]; then
   jq -r '.[] | .id' $MODULES_FILE | while read module; do
     if [ -f $REACTORY_SERVER/src/modules/$module/build/post-build.sh ]; then
       echo "Running post-build tasks for module $module"
-      sh $REACTORY_SERVER/src/modules/$module/build/post-build.sh    
+      bash $REACTORY_SERVER/src/modules/$module/build/post-build.sh || fail "post-build script failed for module $module"
     fi
 
     if [ -f $REACTORY_SERVER/src/modules/$module/build/build.rsync ]; then
       echo "Copying files for module $module"
-      rsync -rah --filter="merge $REACTORY_SERVER/src/modules/$module/build/build.rsync" $REACTORY_SERVER/src/modules/$module/ $APP_BUILD_PATH/modules/$module --quiet
+      rsync -rah --filter="merge $REACTORY_SERVER/src/modules/$module/build/build.rsync" $REACTORY_SERVER/src/modules/$module/ $APP_BUILD_PATH/modules/$module --quiet || fail "copying files for module $module failed"
     else
       echo "No rsync file found for module $module, skipping"
     fi
-  done
+  done || exit 1
 
   # Pre-compile form modules and generate rsync filter
   echo "🧩 Pre-compiling form widget modules for enabled modules"
@@ -336,13 +355,13 @@ echo "Creating archive for deployment"
 cd $BUILD_PATH
 if [ "${INCLUDE_DATA_WITH_IMAGE:-true}" = "true" ]; then
   echo "Including data folder in archive"
-  tar -czf ../$REACTORY_CONFIG_ID-server-${REACTORY_ENV_ID}-${BUILD_VERSION}.tar.gz .
+  tar -czf ../$REACTORY_CONFIG_ID-server-${REACTORY_ENV_ID}-${BUILD_VERSION}.tar.gz . || fail "creating the archive failed"
 else
   echo "Excluding data folder from archive"
   if [ -d $BUILD_PATH/data ]; then    
     mv $BUILD_PATH/data /tmp
   fi
-  tar -czf ../$REACTORY_CONFIG_ID-server-${REACTORY_ENV_ID}-${BUILD_VERSION}.tar.gz .  
+  tar -czf ../$REACTORY_CONFIG_ID-server-${REACTORY_ENV_ID}-${BUILD_VERSION}.tar.gz . || fail "creating the archive failed"
   if [ -d /tmp/data ]; then
     mv /tmp/data $BUILD_PATH
   fi

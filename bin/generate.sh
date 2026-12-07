@@ -35,8 +35,10 @@ done
 
 CLIENT_KEY="${POSITIONAL[0]:-reactory}"
 TARGET_ENV="${POSITIONAL[1]:-local}"
-copy_env_file "$CLIENT_KEY" "$TARGET_ENV"
-source_env_file "$CLIENT_KEY" "$TARGET_ENV"
+copy_env_file "$CLIENT_KEY" "$TARGET_ENV" || exit 1
+source_env_file "$CLIENT_KEY" "$TARGET_ENV" || exit 1
+# env-cmd and babel come from the server's own dependencies
+use_local_node_bin
 
 echo "Running Generate Process For: config key: [$CLIENT_KEY] target: [$TARGET_ENV] runtime: $([[ "$USE_BUN" == "true" ]] && echo 'bun' || echo 'node')"
 

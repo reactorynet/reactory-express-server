@@ -120,11 +120,38 @@ jobs:
       - name: Use the sample podman environment
         run: '[ -f config/reactory/.env.podman ] || cp config/reactory/env.podman-sample config/reactory/.env.podman'
 
+      # INCLUDE_ENV=false: an image gets its settings from its runtime environment, so
+      # the resolved .env stays out of the build output, as in a release build.
       - name: Build server
+        env:
+          INCLUDE_ENV: "false"
         run: bin/build.sh reactory podman
 
+      # bin/build.sh stops at the first failed step, but check its output as well: an
+      # archive without app/index.js is an image that cannot start.
+      - name: Check the build output
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAR="build/server/reactory/reactory-server-podman-${VERSION}.tar.gz"
+          test -f "$TAR" || { echo "missing $TAR"; exit 1; }
+          tar -tzf "$TAR" > /tmp/build-contents.txt
+          grep -qx './app/index.js' /tmp/build-contents.txt || { echo "$TAR has no app/index.js"; exit 1; }
+          if grep -qx './.env' /tmp/build-contents.txt; then echo "$TAR contains .env"; exit 1; fi
+          echo "$TAR: $(wc -l < /tmp/build-contents.txt) entries, app/index.js present, no .env"
+
       - name: Build server image
+        env:
+          EXPORT_IMAGE_TAR: "false"
         run: bin/build-image.sh reactory podman
+
+      - name: Check the image has the compiled server
+        run: |
+          set -euo pipefail
+          if command -v podman >/dev/null 2>&1; then RUNTIME=podman; else RUNTIME=docker; fi
+          IMAGE="localhost/reactory/reactory-express-server:$(node -p "require('./package.json').version")"
+          "${RUNTIME}" run --rm "${IMAGE}" sh -c 'test -f app/index.js && test ! -e .env'
+          echo "${IMAGE}: app/index.js present, no .env"
 
       # bin/build-image.sh BUILDS the image but never RUNS it, so a broken entrypoint, a missing
       # file: dependency or an unprovisioned browser is invisible to this workflow.

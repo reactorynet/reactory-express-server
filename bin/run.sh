@@ -97,6 +97,10 @@ elif [[ -n "${REACTORY_SERVER:-}" && -f "${REACTORY_SERVER}/.env" ]]; then
 elif type get_env_file_path &>/dev/null; then
   ENV_FILE="$(get_env_file_path "$REACTORY_CONFIG_ID" "$REACTORY_ENV_ID")"
 fi
+# No file is fine: a container image gets its settings from its environment.
+if [[ -n "$ENV_FILE" && ! -f "$ENV_FILE" ]]; then
+  ENV_FILE=""
+fi
 
 if [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]]; then
   # Check if env file specifies runtime
@@ -168,10 +172,9 @@ if [[ "$USE_BUN" == "true" ]]; then
     BUN_ARGS+=("--env-file=${ENV_FILE}")
   fi
   exec "$JS_RUNTIME" "${BUN_ARGS[@]}" "${RUNTIME_ARGS[@]}" "${APP_DIR}/index.js"
+elif [[ -n "$ENV_FILE" ]]; then
+  exec env-cmd --no-override -f "$ENV_FILE" "$JS_RUNTIME" "${RUNTIME_ARGS[@]}" "${APP_DIR}/index.js"
 else
-  ENV_CMD=(env-cmd --no-override)
-  if [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]]; then
-    ENV_CMD+=(-f "$ENV_FILE")
-  fi
-  exec "${ENV_CMD[@]}" "$JS_RUNTIME" "${RUNTIME_ARGS[@]}" "${APP_DIR}/index.js"
+  # env-cmd without -f insists on ./.env, so start the runtime directly
+  exec "$JS_RUNTIME" "${RUNTIME_ARGS[@]}" "${APP_DIR}/index.js"
 fi
