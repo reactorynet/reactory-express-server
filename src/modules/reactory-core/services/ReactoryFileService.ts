@@ -364,6 +364,20 @@ export class ReactoryFileService
       }
     });
 
+    // Return both collections in a stable, case-insensitive A–Z order. This
+    // keeps the explorer's sibling ordering predictable regardless of the
+    // underlying filesystem's enumeration order. API-level options such as
+    // sortBy/sortOrder are applied by the file service higher up the stack;
+    // the tree explorer always needs alphabetical siblings.
+    const byName = (a: { name?: string; filename?: string; alias?: string }, b: typeof a) => {
+      const aName = a.name ?? a.filename ?? a.alias ?? "";
+      const bName = b.name ?? b.filename ?? b.alias ?? "";
+      return aName.localeCompare(bName, undefined, { sensitivity: "base", numeric: true });
+    };
+
+    folders.sort(byName);
+    files.sort(byName);
+
     return { files, folders };
   }
 
