@@ -16,6 +16,18 @@ import { roles } from "@reactory/server-core/authentication/decorators";
 import safeUrl, { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
 const { APP_DATA_ROOT, CDN_ROOT } = process.env;
 
+// One shared collator: `localeCompare` with an options object builds a new
+// collator on every comparison, which is ~30x slower on large directories.
+const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
+/**
+ * Natural, case-insensitive name order. The code-unit tie-break gives names the
+ * collator treats as equal (`README.md` / `readme.md`) a fixed order instead of
+ * the filesystem's enumeration order.
+ */
+const compareNames = (a: string, b: string): number =>
+  NAME_COLLATOR.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+
 const writeFilePromise = promisify(writeFile);
 
 /** Upper bound on content size accepted by readFileContent / writeFileContent. */
@@ -236,7 +248,8 @@ export class ReactoryFileService
         _rootPath === workspaceFilePath ||
         _rootPath === workspaceDir
       ) {
-        // The workspace root itself: expose the resolved workspace folders.
+        // The workspace root itself: expose the resolved workspace folders, in
+        // the order the workspace file lists them (as VS Code does), unsorted.
         return {
           path: rootPath,
           workspace: options.workspace,
@@ -363,6 +376,12 @@ export class ReactoryFileService
         });
       }
     });
+
+    // Listings are always name-ascending: nothing applies the sortBy/sortOrder
+    // load options to user files, and the explorer needs siblings in a fixed
+    // order rather than the filesystem's enumeration order.
+    folders.sort((a, b) => compareNames(a.name, b.name));
+    files.sort((a, b) => compareNames(a.filename ?? "", b.filename ?? ""));
 
     return { files, folders };
   }
