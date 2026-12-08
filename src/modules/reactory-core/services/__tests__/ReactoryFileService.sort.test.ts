@@ -3,6 +3,15 @@ import fs from 'fs';
 import path from 'path';
 import { ObjectId } from 'mongodb';
 
+// The real logger opens a log file under APP_DATA_ROOT, which here is the temp
+// directory each test deletes, leaving open handles and ENOENT errors behind.
+jest.mock('@reactory/server-core/logging', () => ({
+  debug: jest.fn(),
+  error: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+}));
+
 const makeCtx = (roles: string[] = ['USER']): any => ({
   user: { _id: new ObjectId() },
   partner: { _id: new ObjectId(), key: 'reactory' },
@@ -79,12 +88,12 @@ describe('ReactoryFileService — alphabetical directory listings', () => {
     // Create entries in an order that is deliberately not alphabetical, so
     // the assertion is independent of whatever readdirSync happens to return.
     const folderNames = [
-      'sre-automated-scripts',
-      'ztp-dynamic-backfill',
-      'compliance-gateway',
-      'treasury-protobuf-files',
-      'devops-resource-manager',
-      'devops-tf-aws-cloudwatch',
+      'sierra-scripts',
+      'zulu-backfill',
+      'charlie-gateway',
+      'tango-proto-files',
+      'delta-resource-manager',
+      'delta-tf-cloudwatch',
     ];
     fs.mkdirSync(homeRoot, { recursive: true });
     folderNames.forEach(name => fs.mkdirSync(path.join(homeRoot, name)));
@@ -109,12 +118,12 @@ describe('ReactoryFileService — alphabetical directory listings', () => {
     const result = service.getUserFiles(ctx.user._id, '/');
 
     expect(result.folders.map((f: { name: string }) => f.name)).toEqual([
-      'compliance-gateway',
-      'devops-resource-manager',
-      'devops-tf-aws-cloudwatch',
-      'sre-automated-scripts',
-      'treasury-protobuf-files',
-      'ztp-dynamic-backfill',
+      'charlie-gateway',
+      'delta-resource-manager',
+      'delta-tf-cloudwatch',
+      'sierra-scripts',
+      'tango-proto-files',
+      'zulu-backfill',
     ]);
   });
 
@@ -130,19 +139,54 @@ describe('ReactoryFileService — alphabetical directory listings', () => {
   });
 
   it('sorts children of a nested directory', () => {
-    const nested = path.join(homeRoot, 'Zepz-Engineering');
+    const nested = path.join(homeRoot, 'Team-Engineering');
     fs.mkdirSync(nested, { recursive: true });
-    ['treasury-protobuf-files', 'compliance-gateway', 'ztp-dynamic-backfill'].forEach(name =>
+    ['tango-proto-files', 'charlie-gateway', 'zulu-backfill'].forEach(name =>
       fs.mkdirSync(path.join(nested, name))
     );
 
     const service = new ReactoryFileService({}, ctx);
-    const result = service.getUserFiles(ctx.user._id, '/Zepz-Engineering');
+    const result = service.getUserFiles(ctx.user._id, '/Team-Engineering');
 
     expect(result.folders.map((f: { name: string }) => f.name)).toEqual([
-      'compliance-gateway',
-      'treasury-protobuf-files',
-      'ztp-dynamic-backfill',
+      'charlie-gateway',
+      'tango-proto-files',
+      'zulu-backfill',
+    ]);
+  });
+
+  it('orders names the collator treats as equal by code unit', () => {
+    const nested = path.join(homeRoot, 'accents');
+    fs.mkdirSync(nested, { recursive: true });
+    ['résumé.md', 'resume.md'].forEach(name =>
+      fs.writeFileSync(path.join(nested, name), `# ${name}`)
+    );
+
+    const service = new ReactoryFileService({}, ctx);
+    const result = service.getUserFiles(ctx.user._id, '/accents');
+
+    expect(result.files.map((f: { filename?: string }) => f.filename)).toEqual([
+      'resume.md',
+      'résumé.md',
+    ]);
+  });
+
+  it('keeps workspace root folders in the order the workspace file lists them', () => {
+    ['server', 'client', 'docs'].forEach(name => fs.mkdirSync(path.join(tmpRoot, name)));
+    const workspaceFile = path.join(tmpRoot, 'project.code-workspace');
+    fs.writeFileSync(
+      workspaceFile,
+      JSON.stringify({ folders: [{ path: 'server' }, { path: 'client' }, { path: 'docs' }] }),
+      'utf8'
+    );
+
+    const service = new ReactoryFileService({}, ctx);
+    const result = service.getUserFiles(ctx.user._id, '/', { workspace: workspaceFile });
+
+    expect(result.folders.map((f: { name: string }) => f.name)).toEqual([
+      'server',
+      'client',
+      'docs',
     ]);
   });
 });
