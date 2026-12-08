@@ -606,8 +606,9 @@ UserSchema.methods.removeAuthentication = async function removeAuthentication(pr
   if (provider && this.authentications) {
     const found = find(this.authentications, { provider });
     if (found) {
-      this.authentications.id(found._id).remove();
-      await this.save().then();
+      // Mongoose 7 removed remove() from subdocuments; pull() works on every version.
+      this.authentications.pull(found._id);
+      await this.save();
       return true;
     }
   }
