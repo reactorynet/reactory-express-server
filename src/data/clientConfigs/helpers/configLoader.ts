@@ -14,7 +14,8 @@ export interface ClientConfigLoaderOptions {
 	 */
 	applicationRoot?: string;
 	/**
-	 * Optional enabled clients file name. Defaults to enabled-clients.reactory.json
+	 * Optional enabled clients file name. Defaults to the file CLIENTS_ENABLED names
+	 * (as for the code configs' __index.ts), then enabled-clients.reactory.json
 	 */
 	enabledClientsFile?: string;
 	/**
@@ -60,7 +61,14 @@ const loadYamlFile = (filePath: string) => {
 	return yaml.load(content);
 };
 
-const interpolateEnv = (
+/**
+ * Replaces ${NAME} and ${NAME:fallback} in every string of a parsed YAML value.
+ * An unset or empty variable takes the fallback; ${NAME:} falls back to an empty
+ * string, and ${NAME} with no fallback adds a warning and becomes empty.
+ * Exported so YAML read outside this loader (for example a TypeScript client
+ * config's users.yaml) gets the same substitution.
+ */
+export const interpolateEnv = (
 	value: unknown,
 	env: NodeJS.ProcessEnv,
 	warnings: string[],
@@ -208,11 +216,28 @@ export const loadClientConfigFromYaml = (
 	};
 };
 
+/**
+ * The enabled clients file for this server: the one CLIENTS_ENABLED names (without
+ * or with .json), as configImportFactory reads it for the code configs, so YAML and
+ * code configs come from the same list. Falls back to enabled-clients.reactory.json
+ * when CLIENTS_ENABLED is unset or names a file that does not exist.
+ */
+const enabledClientsFileName = (clientConfigsDir: string, env: NodeJS.ProcessEnv): string => {
+	const named = env.CLIENTS_ENABLED?.trim();
+	if (named) {
+		const fileName = named.endsWith('.json') ? named : `${named}.json`;
+		if (fs.existsSync(path.resolve(clientConfigsDir, fileName))) return fileName;
+		logger.warn(`CLIENTS_ENABLED names ${fileName}, which is not in ${clientConfigsDir}; using ${DEFAULT_ENABLED_CLIENTS_FILE}`);
+	}
+	return DEFAULT_ENABLED_CLIENTS_FILE;
+};
+
 export const loadEnabledClientConfigsFromYaml = (
 	options?: ClientConfigLoaderOptions,
 ): ClientYamlLoadResult[] => {
 	const clientConfigsDir = getClientConfigsDir(options);
-	const enabledFileName = options?.enabledClientsFile || DEFAULT_ENABLED_CLIENTS_FILE;
+	const enabledFileName =
+		options?.enabledClientsFile || enabledClientsFileName(clientConfigsDir, options?.env || process.env);
 	const enabledFilePath = path.resolve(clientConfigsDir, enabledFileName);
 
 	if (!fs.existsSync(enabledFilePath)) {
