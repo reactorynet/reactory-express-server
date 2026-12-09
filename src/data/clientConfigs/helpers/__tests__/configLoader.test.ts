@@ -163,4 +163,53 @@ describe('Client Config YAML Loader', () => {
     const menus = result?.config.menus as Array<{ entries: Array<{ title: string }> }>;
     expect(menus[0].entries[0].title).toBe('nested');
   });
+
+  // What ReactoryClient.onStartup seeds: every client in the enabled list that has a
+  // YAML config, with its authentication/users.yaml substituted, ready for loadUsers.
+  const writeYamlClient = (key: string) => {
+    writeFile(`${key}/config.yaml`, [`key: ${key}`, `name: ${key}`].join('\n'));
+    writeFile(
+      `${key}/authentication/users.yaml`,
+      [
+        `- email: \${SERVICE_EMAIL:service@${key}.test}`,
+        '  firstName: Service',
+        '  lastName: Account',
+        '  password: ${SERVICE_PASSWORD:}',
+        '  roles:',
+        '    - SYSTEM',
+      ].join('\n'),
+    );
+  };
+
+  it('returns the users of every enabled YAML client, with variables substituted', () => {
+    writeFile('enabled-clients.reactory.json', JSON.stringify(['reactory', 'app-a']));
+    writeFile('reactory/index.ts', 'export default {};'); // a code config: not the YAML loader's
+    writeYamlClient('app-a');
+
+    const unset = loadEnabledClientConfigsFromYaml({ clientConfigsDir: tempRoot, env: {} });
+    expect(unset.map((result) => result.config.key)).toEqual(['app-a']);
+    expect(unset[0].config.users).toEqual([
+      { email: 'service@app-a.test', firstName: 'Service', lastName: 'Account', password: '', roles: ['SYSTEM'] },
+    ]);
+
+    const set = loadEnabledClientConfigsFromYaml({
+      clientConfigsDir: tempRoot,
+      env: { SERVICE_EMAIL: 'svc@example.test', SERVICE_PASSWORD: 'from-ssm' },
+    });
+    expect(set[0].config.users).toMatchObject([{ email: 'svc@example.test', password: 'from-ssm' }]);
+  });
+
+  it('reads the enabled list that CLIENTS_ENABLED names, as the code configs do', () => {
+    writeFile('enabled-clients.reactory.json', JSON.stringify(['app-a']));
+    writeFile('enabled-clients.other.json', JSON.stringify(['app-b']));
+    writeYamlClient('app-a');
+    writeYamlClient('app-b');
+    const keys = (env: NodeJS.ProcessEnv) =>
+      loadEnabledClientConfigsFromYaml({ clientConfigsDir: tempRoot, env }).map((result) => result.config.key);
+
+    expect(keys({ CLIENTS_ENABLED: 'enabled-clients.other' })).toEqual(['app-b']);
+    expect(keys({ CLIENTS_ENABLED: 'enabled-clients.other.json' })).toEqual(['app-b']);
+    expect(keys({ CLIENTS_ENABLED: 'enabled-clients.missing' })).toEqual(['app-a']);
+    expect(keys({})).toEqual(['app-a']);
+  });
 });
