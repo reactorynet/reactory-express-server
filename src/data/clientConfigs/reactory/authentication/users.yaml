@@ -1,18 +1,14 @@
-- email: werner.weber@gmail.com
-  username: werner
-  firstName: Werner
-  lastName: Weber
-  password: Password123
-  roles: 
-    - USER
-    - ADMIN
-    - DEVELOPER
+# Extra seed accounts for the reactory client, loaded by users.ts after the
+# application and anonymous accounts. This file is read as plain YAML, without
+# ${VAR} substitution, so it must hold no passwords: an account without one
+# gets a random password from UserService.createUser.
 
+# The knowledge base workflows act as this user (KB_SYSTEM_USER defaults to it)
+# through ctx.forUser. Nothing signs in with it.
 - email: kb@reactory.net
   username: KnowledgeBase
   firstName: KnowledgeBase
   lastName: SystemUser
-  password: KnowledgeBase
   roles:
     - KB_ADMIN
     - KB_WORKFLOW_EXEC
