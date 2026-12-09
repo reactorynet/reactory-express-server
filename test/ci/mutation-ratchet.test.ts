@@ -13,6 +13,7 @@ const {
   compareWithBaseline,
   mergeBaseline,
   totals,
+  parseArgs,
 } = require('../../scripts/ci/mutationRatchet');
 
 const mutants = (...statuses: string[]) => ({ mutants: statuses.map((status, i) => ({ id: String(i), status })) });
@@ -129,6 +130,39 @@ describe('mutation ratchet', () => {
       const summary = summariseReport({ files: { 'src/z.ts': mutants('Killed'), 'src/0.ts': mutants('Killed') } });
 
       expect(Object.keys(mergeBaseline({ summary, previous }).files)).toEqual(['src/0.ts', 'src/a.ts', 'src/b.ts', 'src/z.ts']);
+    });
+  });
+
+  describe('parseArgs', () => {
+    it('passes every Stryker argument through when there is no --module', () => {
+      expect(parseArgs(['--mutate', 'src/utils/hash.ts']).strykerArgs).toEqual(['--mutate', 'src/utils/hash.ts']);
+      expect(parseArgs(['--force']).strykerArgs).toEqual(['--force']);
+    });
+
+    it('takes --module and its name out of the Stryker arguments', () => {
+      expect(parseArgs(['--force', '--module', 'reactory-temporal', '--concurrency', '2'])).toEqual({
+        update: false,
+        run: true,
+        moduleName: 'reactory-temporal',
+        moduleMissing: false,
+        strykerArgs: ['--force', '--concurrency', '2'],
+      });
+    });
+
+    it('reads --no-run and --update and keeps them from Stryker', () => {
+      expect(parseArgs(['--no-run', '--update', '--module', 'x'])).toEqual({
+        update: true,
+        run: false,
+        moduleName: 'x',
+        moduleMissing: false,
+        strykerArgs: [],
+      });
+    });
+
+    it('reports --module without a name', () => {
+      expect(parseArgs(['--module']).moduleMissing).toBe(true);
+      expect(parseArgs(['--module', '--force']).moduleMissing).toBe(true);
+      expect(parseArgs(['--force']).moduleMissing).toBe(false);
     });
   });
 
