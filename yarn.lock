@@ -8974,7 +8974,7 @@ __metadata:
     i18next: "npm:^21.6.5"
     i18next-fs-backend: "npm:^1.1.5"
     ignore: "npm:^5.3.2"
-    image-size: "npm:^0.7.4"
+    image-size: "npm:^2.0.3"
     image-type: "npm:^4.1.0"
     inversify: "npm:^6.0.1"
     ioredis: "npm:^5.6.1"
@@ -19665,12 +19665,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"image-size@npm:^0.7.4":
-  version: 0.7.5
-  resolution: "image-size@npm:0.7.5"
+"image-size@npm:^2.0.3":
+  version: 2.0.3
+  resolution: "image-size@npm:2.0.3"
   bin:
     image-size: bin/image-size.js
-  checksum: 10c0/74e978c525e7d777df145bc66cfc4a4a7aa56de8e5daead3a69b0872082dbe385deb4a3b80799810df9e34b2031467412ae28810f2f65ec2e5fe08b895aa3491
+  checksum: 10c0/bfd1cc9b45c68e329411877e5f2a176a1cad77cff8d28357930bb4c23c94bbadc9c7e59a2ee1c7d05c76aa164f58f63ff249c24480a958245442888420ff6bb2
   languageName: node
   linkType: hard
 
