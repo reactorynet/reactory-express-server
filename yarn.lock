@@ -8981,10 +8981,10 @@ __metadata:
     isomorphic-fetch: "npm:^3.0.0"
     javascript-state-machine: "npm:^3.0.1"
     jest: "npm:29.5.0"
-    jsdom: "npm:^9.12.0"
     js-yaml: "npm:^4.1.0"
     jsdoc: "npm:^4.0.2"
     jsdoc-ts-utils: "npm:^3.1.0"
+    jsdom: "npm:^9.12.0"
     jsonwebtoken: "npm:^8.1.0"
     jwt-simple: "npm:^0.5.6"
     lodash: "npm:^4.17.15"
@@ -9088,6 +9088,9 @@ __metadata:
     ws: "npm:8.18.0"
     zip-folder: "npm:^1.0.0"
     zod: "npm:3.24.2"
+  dependenciesMeta:
+    node-pty:
+      optional: true
   bin:
     reactory: ./bin/reactory
   languageName: unknown
