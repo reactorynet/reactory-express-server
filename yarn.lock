@@ -6461,12 +6461,21 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@mongodb-js/saslprep@npm:^1.1.0, @mongodb-js/saslprep@npm:^1.3.0, @mongodb-js/saslprep@npm:^1.4.11":
+"@mongodb-js/saslprep@npm:^1.3.0, @mongodb-js/saslprep@npm:^1.4.11":
   version: 1.4.13
   resolution: "@mongodb-js/saslprep@npm:1.4.13"
   dependencies:
     sparse-bitfield: "npm:^3.0.3"
   checksum: 10c0/f379e6d35a09bc3495cf88e483dc3349d076261b6101fab46435f8d5cd40b8095dd0d770183bc69536383c4a3a86905abd71ddb77f3bfdf5c27a7bf5b82101ff
+  languageName: node
+  linkType: hard
+
+"@mongodb-js/saslprep@npm:^1.5.0":
+  version: 1.6.5
+  resolution: "@mongodb-js/saslprep@npm:1.6.5"
+  dependencies:
+    sparse-bitfield: "npm:^3.0.3"
+  checksum: 10c0/2ff93fa0d81f84690371d9fa5c0d83692639e7e7509e8a79179bc52bfe8edc4b867ce4ee3b9cf5d53f68cc4d3d63a52c1dcec1c5273bc777f0ee3e06bc1dcff5
   languageName: node
   linkType: hard
 
@@ -8981,10 +8990,10 @@ __metadata:
     isomorphic-fetch: "npm:^3.0.0"
     javascript-state-machine: "npm:^3.0.1"
     jest: "npm:29.5.0"
-    jsdom: "npm:^9.12.0"
     js-yaml: "npm:^4.1.0"
     jsdoc: "npm:^4.0.2"
     jsdoc-ts-utils: "npm:^3.1.0"
+    jsdom: "npm:^9.12.0"
     jsonwebtoken: "npm:^8.1.0"
     jwt-simple: "npm:^0.5.6"
     lodash: "npm:^4.17.15"
@@ -8996,7 +9005,7 @@ __metadata:
     mocha: "npm:10.2.0"
     mock-fs: "npm:^5.2.0"
     moment: "npm:^2.24.0"
-    mongodb: "npm:5.8.0"
+    mongodb: "npm:7.8.0"
     mongodb-extjson: "npm:^1.0.4"
     mongoose: "npm:7.1.1"
     morgan: "npm:^1.10.0"
@@ -13143,7 +13152,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"bson@npm:^5.2.0, bson@npm:^5.4.0":
+"bson@npm:^5.2.0":
   version: 5.5.1
   resolution: "bson@npm:5.5.1"
   checksum: 10c0/00fabdafe98d20609bd76f607cada03ec544b90225103f7ae859fba7674bd96cae56432b0516e30291af0c40634d306f8a45b63b706a034e95fe583c749ef5b3
@@ -13161,6 +13170,13 @@ __metadata:
   version: 7.3.1
   resolution: "bson@npm:7.3.1"
   checksum: 10c0/1fead90b1081704a1844c959320a81669a85aa896eb654913c81ee6f3001c5645cd33f88b37538e3359432129d1b73a98edd8ba2b146e9c82a7f9269f1e73a06
+  languageName: node
+  linkType: hard
+
+"bson@npm:^7.3.2":
+  version: 7.3.4
+  resolution: "bson@npm:7.3.4"
+  checksum: 10c0/8bef34eec1892ca7e5d59c1c44cd807acdc42f5933ff93c47d8f3e3cfb822aeda86c73e01975599934029e06d7393ffb38bea8ed2683920f1c0cad6a5ccaa282
   languageName: node
   linkType: hard
 
@@ -23450,6 +23466,16 @@ __metadata:
   languageName: node
   linkType: hard
 
+"mongodb-connection-string-url@npm:^7.0.2":
+  version: 7.0.3
+  resolution: "mongodb-connection-string-url@npm:7.0.3"
+  dependencies:
+    "@types/whatwg-url": "npm:^13.0.0"
+    whatwg-url: "npm:^15.0.1"
+  checksum: 10c0/8334423013a9f9ce2cc04e7e3ec501de7bc2e88c387b872a10e815ef90a0b2ebe9951692096cc22bb170b3624a1ab3c43614f110a224aefa54002f2f3cae2724
+  languageName: node
+  linkType: hard
+
 "mongodb-core@npm:2.1.20":
   version: 2.1.20
   resolution: "mongodb-core@npm:2.1.20"
@@ -23493,27 +23519,27 @@ __metadata:
   languageName: node
   linkType: hard
 
-"mongodb@npm:5.8.0":
-  version: 5.8.0
-  resolution: "mongodb@npm:5.8.0"
+"mongodb@npm:7.8.0":
+  version: 7.8.0
+  resolution: "mongodb@npm:7.8.0"
   dependencies:
-    "@mongodb-js/saslprep": "npm:^1.1.0"
-    bson: "npm:^5.4.0"
-    mongodb-connection-string-url: "npm:^2.6.0"
-    socks: "npm:^2.7.1"
+    "@mongodb-js/saslprep": "npm:^1.5.0"
+    bson: "npm:^7.3.2"
+    mongodb-connection-string-url: "npm:^7.0.2"
   peerDependencies:
-    "@aws-sdk/credential-providers": ^3.188.0
-    "@mongodb-js/zstd": ^1.0.0
-    kerberos: ^1.0.0 || ^2.0.0
-    mongodb-client-encryption: ">=2.3.0 <3"
-    snappy: ^7.2.2
-  dependenciesMeta:
-    "@mongodb-js/saslprep":
-      optional: true
+    "@aws-sdk/credential-providers": ^3.806.0
+    "@mongodb-js/zstd": ^7.0.0
+    gcp-metadata: ^7.0.1
+    kerberos: ^7.0.0
+    mongodb-client-encryption: ^7.2.0
+    snappy: ^7.3.2
+    socks: ^2.8.6
   peerDependenciesMeta:
     "@aws-sdk/credential-providers":
       optional: true
     "@mongodb-js/zstd":
+      optional: true
+    gcp-metadata:
       optional: true
     kerberos:
       optional: true
@@ -23521,7 +23547,9 @@ __metadata:
       optional: true
     snappy:
       optional: true
-  checksum: 10c0/bb29254dcf79a8a7c4ee5a4086c90bbab3741262f146a30522575af9620e3dc1a2e131e630a7fec75b547a5147fda6720967ad65dbbcd0bb5e1f731a17412688
+    socks:
+      optional: true
+  checksum: 10c0/abdf1e7465717963839c26cc2d785ca73036a8ef84574080e6ac59077182c396a0a310f726dbe432efa05c5d9b72deb4049cf395bbe2976a2d3b58c299462017
   languageName: node
   linkType: hard
 
@@ -29936,6 +29964,15 @@ __metadata:
   languageName: node
   linkType: hard
 
+"tr46@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "tr46@npm:6.0.0"
+  dependencies:
+    punycode: "npm:^2.3.1"
+  checksum: 10c0/83130df2f649228aa91c17754b66248030a3af34911d713b5ea417066fa338aa4bc8668d06bd98aa21a2210f43fc0a3db8b9099e7747fb5830e40e39a6a1058e
+  languageName: node
+  linkType: hard
+
 "tr46@npm:~0.0.3":
   version: 0.0.3
   resolution: "tr46@npm:0.0.3"
@@ -31193,6 +31230,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"webidl-conversions@npm:^8.0.0":
+  version: 8.0.1
+  resolution: "webidl-conversions@npm:8.0.1"
+  checksum: 10c0/3f6f327ca5fa0c065ed8ed0ef3b72f33623376e68f958e9b7bd0df49fdb0b908139ac2338d19fb45bd0e05595bda96cb6d1622222a8b413daa38a17aacc4dd46
+  languageName: node
+  linkType: hard
+
 "whatwg-encoding@npm:^1.0.1":
   version: 1.0.5
   resolution: "whatwg-encoding@npm:1.0.5"
@@ -31249,6 +31293,16 @@ __metadata:
     tr46: "npm:^5.1.0"
     webidl-conversions: "npm:^7.0.0"
   checksum: 10c0/f746fc2f4c906607d09537de1227b13f9494c171141e5427ed7d2c0dd0b6a48b43d8e71abaae57d368d0c06b673fd8ec63550b32ad5ed64990c7b0266c2b4272
+  languageName: node
+  linkType: hard
+
+"whatwg-url@npm:^15.0.1":
+  version: 15.1.0
+  resolution: "whatwg-url@npm:15.1.0"
+  dependencies:
+    tr46: "npm:^6.0.0"
+    webidl-conversions: "npm:^8.0.0"
+  checksum: 10c0/40c49b47044787c87486aaaa5b504da122820661c45ae20ab466c62595ed03c64be7c10c1d180d028949a393cd455db14144966a68359cd37fe6417e3426d128
   languageName: node
   linkType: hard
 
