@@ -561,10 +561,13 @@ main() {
   local server_root
   server_root=$(find_server_root)
 
-  # Run nvm use if .nvmrc is present, to ensure correct Node version for yarn/npm
-  if [[ -f "$server_root/.nvmrc" && -s "$NVM_DIR/nvm.sh" ]]; then
+  # Run nvm use if .nvmrc is present, to ensure correct Node version for yarn/npm.
+  # NVM_DIR is unset where nvm is not installed (CI runners use setup-node), and this
+  # script runs with set -u, so default it the way install.sh does.
+  local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+  if [[ -f "$server_root/.nvmrc" && -s "$nvm_dir/nvm.sh" ]]; then
     # shellcheck source=/dev/null
-    source "$NVM_DIR/nvm.sh"
+    source "$nvm_dir/nvm.sh"
     nvm use --silent
   fi
 
