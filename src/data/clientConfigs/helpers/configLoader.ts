@@ -60,7 +60,14 @@ const loadYamlFile = (filePath: string) => {
 	return yaml.load(content);
 };
 
-const interpolateEnv = (
+/**
+ * Replaces ${NAME} and ${NAME:fallback} in every string of a parsed YAML value.
+ * An unset or empty variable takes the fallback; ${NAME:} falls back to an empty
+ * string, and ${NAME} with no fallback adds a warning and becomes empty.
+ * Exported so YAML read outside this loader (for example a TypeScript client
+ * config's users.yaml) gets the same substitution.
+ */
+export const interpolateEnv = (
 	value: unknown,
 	env: NodeJS.ProcessEnv,
 	warnings: string[],

@@ -2,6 +2,7 @@ import Reactory from "@reactorynet/reactory-core";
 import yaml from 'js-yaml';
 import fs from 'fs';
 import logger from '@reactory/server-core/logging';
+import { interpolateEnv } from '@reactory/server-core/data/clientConfigs/helpers/configLoader';
 
 const {
   REACTORY_APPLICATION_EMAIL = "reactory@reactory.local",
@@ -11,22 +12,30 @@ const {
   REACTORY_APPLICATION_ANONUSER_PASSWORD = "anonymouspassword",
 } = process.env;
 
-const USERS_TO_LOAD: Reactory.Server.IStaticallyLoadedUser[] = [];
-
-const USERS_YAML = `${process.env.APPLICATION_ROOT || 'app'}/data/clientConfigs/reactory/authentication/users.yaml`;
-if (fs.existsSync(USERS_YAML)) {
-  logger.info(`Loading users from YAML file: ${USERS_YAML}`);
+/**
+ * Reads the seed accounts in users.yaml, replacing ${NAME} and ${NAME:fallback}
+ * with environment variables the same way the YAML client configs are loaded.
+ * Returns an empty list if the file is missing or cannot be read.
+ */
+export const loadSeedUsers = (
+  file: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Reactory.Server.IStaticallyLoadedUser[] => {
+  if (!fs.existsSync(file)) return [];
+  logger.info(`Loading users from YAML file: ${file}`);
   try {
-    const yamlContent = fs.readFileSync(USERS_YAML, 'utf8');
-    const yaml_users = yaml.load(yamlContent);
-    if (yaml_users && Array.isArray(yaml_users)) {
-      USERS_TO_LOAD.push(...yaml_users);
-      
-    }
+    const warnings: string[] = [];
+    const users = interpolateEnv(yaml.load(fs.readFileSync(file, 'utf8')), env, warnings);
+    if (warnings.length > 0) logger.warn(`Seed users in ${file}: ${warnings.join('; ')}`);
+    return Array.isArray(users) ? (users as Reactory.Server.IStaticallyLoadedUser[]) : [];
   } catch (error) {
     logger.error(`Error loading users from YAML file: ${error.message}`);
+    return [];
   }
-}
+};
+
+const USERS_YAML = `${process.env.APPLICATION_ROOT || 'app'}/data/clientConfigs/reactory/authentication/users.yaml`;
+const USERS_TO_LOAD = loadSeedUsers(USERS_YAML);
 
 /**
  * The Application account is the account that will be used by the client application to connect to the 

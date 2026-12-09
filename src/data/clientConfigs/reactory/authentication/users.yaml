@@ -1,14 +1,19 @@
 # Extra seed accounts for the reactory client, loaded by users.ts after the
-# application and anonymous accounts. This file is read as plain YAML, without
-# ${VAR} substitution, so it must hold no passwords: an account without one
-# gets a random password from UserService.createUser.
+# application and anonymous accounts. ${NAME} and ${NAME:fallback} are replaced
+# with environment variables, as in the YAML client configs.
+#
+# A service account's password comes from a variable with no fallback
+# (${NAME:}), never from this file: when the variable is not set, the password
+# is empty and UserService.createUser gives the account a random one.
 
-# The knowledge base workflows act as this user (KB_SYSTEM_USER defaults to it)
-# through ctx.forUser. Nothing signs in with it.
-- email: kb@reactory.net
+# The knowledge base workflows act as this user through ctx.forUser; its email
+# is KB_SYSTEM_USER, which the KB module reads too. Nothing needs its password
+# unless KB_SYSTEM_USER_PASSWORD is set for signing in as it.
+- email: ${KB_SYSTEM_USER:kb@reactory.net}
   username: KnowledgeBase
   firstName: KnowledgeBase
   lastName: SystemUser
+  password: ${KB_SYSTEM_USER_PASSWORD:}
   roles:
     - KB_ADMIN
     - KB_WORKFLOW_EXEC
