@@ -32,6 +32,10 @@ on:
       - ".github/workflows/build-smoke-test.yml"
   workflow_dispatch: {}
 
+# Every job only reads this repository; the submodule token is minted separately.
+permissions:
+  contents: read
+
 # Optional GitHub App for the private config/reactory submodule (see "Submodule checkout token").
 # Set the SUBMODULE_APP_CLIENT_ID and SUBMODULE_APP_PRIVATE_KEY secrets to enable it.
 env:

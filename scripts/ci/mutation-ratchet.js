@@ -31,21 +31,16 @@ const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const { summariseReport, compareWithBaseline, mergeBaseline, totals } = require('./mutationRatchet');
+const { summariseReport, compareWithBaseline, mergeBaseline, totals, parseArgs } = require('./mutationRatchet');
 const { loadModuleScope, toModuleKeys } = require('./mutationModule');
 
 const ROOT = path.resolve(__dirname, '../..');
 
-const args = process.argv.slice(2);
-const update = args.includes('--update');
-const run = !args.includes('--no-run');
-const moduleAt = args.indexOf('--module');
-const moduleName = moduleAt === -1 ? null : args[moduleAt + 1];
-if (moduleAt !== -1 && (!moduleName || moduleName.startsWith('-'))) {
+const { update, run, moduleName, moduleMissing, strykerArgs } = parseArgs(process.argv.slice(2));
+if (moduleMissing) {
   console.error('--module needs a module name, e.g. `yarn test:mutation:module reactory-temporal`.');
   process.exit(2);
 }
-const strykerArgs = args.filter((a, i) => a !== '--update' && a !== '--no-run' && i !== moduleAt && i !== moduleAt + 1);
 
 let scope = null;
 if (moduleName) {

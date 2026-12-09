@@ -125,4 +125,23 @@ const mergeBaseline = ({ summary, previous }) => {
   };
 };
 
-module.exports = { summariseReport, compareWithBaseline, mergeBaseline, totals, score, DETECTED, UNDETECTED };
+/**
+ * Splits the CLI's arguments into its own options (--update, --no-run,
+ * --module <name>) and the rest, which go to `stryker run` unchanged and in
+ * order. `moduleName` is null without --module; `moduleMissing` is true when
+ * --module has no name after it.
+ */
+const parseArgs = (args) => {
+  const moduleAt = args.indexOf('--module');
+  const moduleName = moduleAt === -1 ? null : args[moduleAt + 1];
+  const own = new Set(moduleAt === -1 ? [] : [moduleAt, moduleAt + 1]);
+  return {
+    update: args.includes('--update'),
+    run: !args.includes('--no-run'),
+    moduleName: moduleName && !moduleName.startsWith('-') ? moduleName : null,
+    moduleMissing: moduleAt !== -1 && (!moduleName || moduleName.startsWith('-')),
+    strykerArgs: args.filter((a, i) => a !== '--update' && a !== '--no-run' && !own.has(i)),
+  };
+};
+
+module.exports = { summariseReport, compareWithBaseline, mergeBaseline, totals, score, parseArgs, DETECTED, UNDETECTED };
