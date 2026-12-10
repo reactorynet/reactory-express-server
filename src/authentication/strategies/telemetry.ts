@@ -92,7 +92,7 @@ export class AuthTelemetry {
    * @param provider - Authentication provider
    * @param clientKey - Client/partner key
    * @param duration - Time taken in seconds
-   * @param userId - User ID (optional, truncated for privacy)
+   * @param userId - User ID. Not recorded on the metric: a per-user label adds a series for every user.
    */
   static recordSuccess(
     provider: string, 
@@ -104,7 +104,6 @@ export class AuthTelemetry {
       const attributes = {
         provider,
         client: clientKey,
-        user_id: userId ? userId.substring(0, 8) : 'unknown', // Truncate for privacy
       };
 
       this.authSuccessCounter.add(1, attributes);
@@ -241,13 +240,12 @@ export class AuthTelemetry {
 
   /**
    * Record JWT token generation
-   * @param userId - User ID (truncated for privacy)
+   * @param userId - User ID, for the debug log only. Not a metric label: a per-user label adds a series for every user.
    * @param provider - Authentication provider that triggered token generation
    */
   static recordTokenGeneration(userId: string, provider: string = 'unknown'): void {
     try {
       this.jwtTokenCounter.add(1, {
-        user_id: userId.substring(0, 8), // Truncate for privacy
         provider,
       });
 

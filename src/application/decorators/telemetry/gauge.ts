@@ -65,13 +65,12 @@ export function gauge(metricName: string, options: GaugeOptions = {}) {
         }
       }
 
-      // Add partner/user context
+      // Add partner context
       if (context.partner) {
         customAttributes.partnerId = context.partner.id;
       }
-      if (context.user) {
-        customAttributes.userId = context.user.id;
-      }
+      // No user label: a per-user label adds a series for every user. Use attributesExtractor for a
+      // bounded user attribute (a role, a plan) where one is needed.
 
       // Extract value from result
       const value = valueExtractor(result);
