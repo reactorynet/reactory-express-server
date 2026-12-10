@@ -101,14 +101,13 @@ export function metric(metricName: string, options: MetricDecoratorOptions = {})
         }
       }
 
-      // Add partner/user context
+      // Add partner context
       if (context.partner) {
         customAttributes.partnerId = context.partner.id;
         customAttributes.partnerKey = context.partner.key;
       }
-      if (context.user) {
-        customAttributes.userId = context.user.id;
-      }
+      // No user label: a per-user label adds a series for every user. Use attributesExtractor for a
+      // bounded user attribute (a role, a plan) where one is needed.
 
       // Track invocation count
       if (type === 'counter' || type === 'all') {

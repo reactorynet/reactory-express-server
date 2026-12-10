@@ -38,13 +38,29 @@ describe('@metric decorator', () => {
         expect.objectContaining({
           partnerId: 'partner-123',
           partnerKey: 'test-partner',
-          userId: 'user-456',
         }),
         expect.objectContaining({
           description: 'test.operation metric - invocations',
           unit: 'count',
         })
       );
+    });
+
+    it('does not label metrics with the user', async () => {
+      // A per-user label adds a series for every user
+      class TestService {
+        @metric('test.operation', { type: 'counter' })
+        async testMethod(context: any) {
+          return 'success';
+        }
+      }
+
+      await new TestService().testMethod(mockContext);
+
+      expect(telemetryMock.increment).toHaveBeenCalled();
+      for (const call of telemetryMock.increment.mock.calls) {
+        expect(call[2]).not.toHaveProperty('userId');
+      }
     });
 
     it('should track successful completions', async () => {
