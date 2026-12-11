@@ -16,9 +16,8 @@
  *
  * Schedules loaded from files have no owner and no client, so today the second
  * decision allows workflow administrators of the caller's client and holders
- * of a platform role. A stored schedule that carries `ownerId` and `clientId`
- * is described with them, so the owner and the client boundary apply as the
- * rule states.
+ * of a platform role. A database schedule is described with its owner and
+ * client, so the owner and the client boundary apply as the rule states.
  *
  * Nothing here loads anything: the service hands in the registry and the
  * scheduler's entries.
@@ -45,15 +44,22 @@ export function scheduleConfigOf(entry: any): any {
   return entry.config && typeof entry.config === 'object' ? entry.config : entry;
 }
 
-/** A schedule, described as the access service's schedule resource. */
+/**
+ * A schedule, described as the access service's schedule resource.
+ *
+ * A database schedule carries its owner and client on the scheduler entry
+ * (`IScheduledWorkflow.ownerId`, `clientId`, `clientKey`), not in its
+ * configuration; those are read first, then the configuration's own fields.
+ */
 export function scheduleAccessResource(entry: any): IWorkflowScheduleAccessResource {
   const config = scheduleConfigOf(entry) ?? {};
+  const holder = entry && typeof entry === 'object' && entry !== config ? entry : {};
   const id = text(config.id);
   return {
     kind: 'schedule',
     ...(id ? { id } : {}),
-    ownerId: text(config.ownerId),
-    clientId: text(config.clientId),
+    ownerId: text(holder.ownerId) ?? text(config.ownerId),
+    clientId: text(holder.clientId) ?? text(holder.clientKey) ?? text(config.clientId),
   };
 }
 
@@ -63,9 +69,30 @@ export function scheduleWorkflowId(entry: any): string | null {
 }
 
 /**
- * The registry entry a schedule starts: the one the runner picks for the
- * schedule's `workflow.id`, else the one its `nameSpace`, `name` and `version`
- * name. Undefined when neither is registered.
+ * `nameSpace` and `name` from an unversioned id, `nameSpace.name`: the
+ * namespace is everything before the first `.`, as workflow ids are parsed
+ * elsewhere. Null for an id with a version (`@`) or without a `.`.
+ */
+export function unversionedWorkflowIdParts(workflowId: string | null): { nameSpace: string; name: string } | null {
+  if (!workflowId || workflowId.includes('@')) return null;
+  const dot = workflowId.indexOf('.');
+  if (dot <= 0 || dot === workflowId.length - 1) return null;
+  return { nameSpace: workflowId.slice(0, dot), name: workflowId.slice(dot + 1) };
+}
+
+/**
+ * The registry entry a schedule starts, resolved as the scheduler resolves it:
+ *
+ * 1. the schedule's `workflow.id` as the runner matches it: a full
+ *    `nameSpace.name@version`, a bare `name`, or a code workflow's class id;
+ * 2. else `nameSpace` and `name`, from the schedule's fields or, when a field
+ *    is missing, from an unversioned id `nameSpace.name` (the id a database
+ *    schedule without a pinned version carries). That is the schedule's
+ *    `version` when it names one, and the newest registered version when it
+ *    does not.
+ *
+ * Undefined when the workflow is not registered, including a pinned version
+ * that is not: the scheduler does not start such a schedule either.
  */
 export function scheduleTargetWorkflow<T extends IRegisteredWorkflowEntry>(
   registered: T[],
@@ -76,8 +103,9 @@ export function scheduleTargetWorkflow<T extends IRegisteredWorkflowEntry>(
   const workflowId = text(workflow.id);
   const byId = workflowId ? findStartTarget(registered, workflowId) : undefined;
   if (byId) return byId;
-  const nameSpace = text(workflow.nameSpace);
-  const name = text(workflow.name);
+  const fromId = unversionedWorkflowIdParts(workflowId);
+  const nameSpace = text(workflow.nameSpace) ?? fromId?.nameSpace ?? null;
+  const name = text(workflow.name) ?? fromId?.name ?? null;
   if (!nameSpace || !name) return undefined;
   return selectWorkflowByName(registered, nameSpace, name, text(workflow.version) ?? undefined);
 }
