@@ -24,14 +24,6 @@
  * a wait_event must be expired by an event, never by a clock, so a declared
  * timeout fails the definition instead of being silently misinterpreted.
  *
- * Trust tier: `buildYamlWorkflowClass(def, tier)` takes `trusted` (the default)
- * or `restricted`. The tier is bound into every leaf's input closure here, at
- * build time, so the run-time check in YamlStepBody reads what was built and
- * never anything in instance data. In a restricted build, a structural step
- * whose type is not registered as safe is attached as an ordinary leaf instead
- * of being interpreted, so its expressions and child steps are never evaluated
- * and the leaf is refused when it is reached.
- *
  * Expression scope (conditions, foreach items, event keys) — all evaluated
  * against the workflow data (TData):
  *   input / inputs  → workflow inputs
@@ -45,8 +37,6 @@
 import { createHash } from 'crypto';
 import { WorkflowBase, WorkflowBuilder, WorkflowErrorHandling } from '@reactorynet/workflow-es';
 import { YamlStepBody, NoOpStepBody, FinalizeStepBody, WaitForEventStepBody, NamedMarkerStepBody, YamlWorkflowData } from './execution/YamlStepBody';
-import { getYamlStepRegistry } from './execution/YamlFlowRuntime';
-import { WorkflowTrustTier, normaliseWorkflowTier } from './types/StepTrust';
 import {
   assertNoWaitEventTimeouts,
   findWaitEventTimeoutViolations,
@@ -59,8 +49,6 @@ type AnyStep = any;
 interface ScopeOpts {
   itemVariable?: string;
   indexVariable?: string;
-  /** Trust tier of the definition being built; inherited by every nested scope. */
-  tier: WorkflowTrustTier;
 }
 
 /** Step types the builder interprets structurally rather than executing as leaves. */
@@ -264,8 +252,6 @@ function attachLeaf(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
   let sb = chain.then(YamlStepBody, (b: AnyChain) => {
     b.input((s: YamlStepBody) => {
       s.def = step;
-      // Bound at build time; YamlStepBody refuses privileged steps when restricted.
-      s.tier = opts.tier;
       if (opts.itemVariable) s.itemVariable = opts.itemVariable;
       if (opts.indexVariable) s.indexVariable = opts.indexVariable;
     });
@@ -290,12 +276,6 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
   const type = step.type;
 
   if (!STRUCTURAL_TYPES.has(type)) {
-    return attachLeaf(chain, step, opts);
-  }
-
-  // A restricted definition never gets a privileged structural step interpreted:
-  // attached as a leaf, it is refused by YamlStepBody before anything in it runs.
-  if (opts.tier === 'restricted' && getYamlStepRegistry().getStepTrust(type) !== 'safe') {
     return attachLeaf(chain, step, opts);
   }
 
@@ -333,7 +313,6 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
       const childOpts: ScopeOpts = {
         itemVariable: config.itemVariable || 'item',
         indexVariable: config.indexVariable,
-        tier: opts.tier,
       };
       const body = config.steps || [];
       return chain
@@ -437,23 +416,14 @@ function walk(steps: AnyStep[], builder: WorkflowBuilder<YamlWorkflowData>, opts
 /**
  * Build a workflow-es WorkflowBase class from a YAML workflow definition.
  * The returned constructor can be registered with the workflow host.
- *
- * `tier` is the definition's trust tier: `trusted` (the default, and what every
- * module and catalog definition gets) or `restricted` (user-authored). A
- * restricted build refuses privileged steps at run time and keeps templates off
- * the server's process.env; see types/StepTrust.ts.
  */
-export function buildYamlWorkflowClass(
-  def: {
-    nameSpace: string;
-    name: string;
-    version: string;
-    steps: AnyStep[];
-  },
-  tier?: WorkflowTrustTier,
-): { new (): WorkflowBase<YamlWorkflowData> & { trustTier: WorkflowTrustTier } } {
+export function buildYamlWorkflowClass(def: {
+  nameSpace: string;
+  name: string;
+  version: string;
+  steps: AnyStep[];
+}): { new (): WorkflowBase<YamlWorkflowData> } {
   const id = engineWorkflowId(def);
-  const trustTier = normaliseWorkflowTier(tier);
   // M11 — the engine version IS the semantic version. No truncation to a major.
   const version = def.version;
   const steps = def.steps || [];
@@ -478,11 +448,8 @@ export function buildYamlWorkflowClass(
 
     public fingerprintSeed: string = fingerprintSeed;
 
-    /** The tier this class was built with. Informational: leaves carry their own copy. */
-    public trustTier: WorkflowTrustTier = trustTier;
-
     public build(builder: WorkflowBuilder<YamlWorkflowData>): void {
-      const chain = walk(steps, builder, { tier: trustTier });
+      const chain = walk(steps, builder, {});
       // Happy-path finalize: close the instance log manager once the top-level
       // sequence completes. The FAILURE path is handled out-of-graph by the
       // WorkflowRunner's terminal-status sweeper (a top-level saga would have

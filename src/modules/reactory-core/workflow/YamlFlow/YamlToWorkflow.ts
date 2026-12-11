@@ -3,28 +3,9 @@ import { existsSync, mkdirSync, copyFileSync } from 'fs';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { YamlWorkflowDefinition } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/types/WorkflowDefinition';
 import logger from '@reactory/server-core/logging';
-
-/**
- * The roles a YAML definition declares in `metadata.security.roles`: the
- * strings only, trimmed, without blanks or repeats. Empty when it declares none.
- */
-function yamlSecurityRoles(definition: YamlWorkflowDefinition): string[] {
-    const declared = (definition as any)?.metadata?.security?.roles;
-    if (!Array.isArray(declared)) return [];
-    const roles = declared
-        .filter((role: unknown): role is string => typeof role === 'string')
-        .map((role) => role.trim())
-        .filter((role) => role.length > 0);
-    return Array.from(new Set(roles));
-}
-
 /**
  * Convert a parsed YamlWorkflowDefinition to a Reactory.Workflow.IWorkflow
  * registration object for inclusion in the module's workflows array.
- *
- * `roles` carries the definition's `metadata.security.roles`, which the
- * workflow service enforces as a role lock (see
- * `services/Workflow/workflowAccess.ts`). It is omitted when none are declared.
  * 
  * @param definition - The parsed YAML workflow definition.
  * @param absoluteFilePath - The absolute path to the YAML source file on disk.
@@ -32,7 +13,6 @@ function yamlSecurityRoles(definition: YamlWorkflowDefinition): string[] {
  *   copy the file into the $REACTORY_DATA catalog on startup.
  */
 function yamlToWorkflow(definition: YamlWorkflowDefinition, absoluteFilePath: string): Reactory.Workflow.IWorkflow {
-    const roles = yamlSecurityRoles(definition);
     return {
         id: `${definition.nameSpace}.${definition.name}@${definition.version}`,
         nameSpace: definition.nameSpace,
@@ -46,7 +26,6 @@ function yamlToWorkflow(definition: YamlWorkflowDefinition, absoluteFilePath: st
         location: absoluteFilePath,
         autoStart: false,
         props: definition, // Store the full YAML definition for execution engine access
-        ...(roles.length > 0 ? { roles } : {}),
     } as Reactory.Workflow.IWorkflow;
 }
 
@@ -132,4 +111,4 @@ function loadYamlWorkflow(
     }
 }
 
-export { loadYamlWorkflow, yamlSecurityRoles };
+export { loadYamlWorkflow };

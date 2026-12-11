@@ -10,11 +10,6 @@ version: 1.0.0
 description: "Automated post-deployment verification workflow. Authenticates administrator credentials via HTTP Basic Auth /login, queries GraphQL apiStatus, and verifies effective roles, accessible route counts, and CDN assets across multi-tenant clients (reactory, booktutor)."
 tags: [verification, healthcheck, graphql, auth, multi-client, routes]
 metadata:
-  # Role lock, enforced by the workflow service: who may see and start this
-  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; SYSTEM keeps
-  # the system identity working.
-  security:
-    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM]
   timeout: 300000
 
 inputs:

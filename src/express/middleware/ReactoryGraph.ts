@@ -151,8 +151,7 @@ const ReactoryGraphMiddleware = async (app: express.Application, httpServer: htt
             req.body = JSON.parse(fields.operations);
             logger.debug('Parsed GraphQL operation:', {
               query: req.body.query ? 'present' : 'missing',
-              // Names only: variable values can carry credentials.
-              variableKeys: Object.keys(req.body.variables || {})
+              variables: req.body.variables || 'none'
             });
           }
           
@@ -174,9 +173,7 @@ const ReactoryGraphMiddleware = async (app: express.Application, httpServer: htt
           req.files = files;
           next();
         } catch (error) {
-          // Log the error type only: a JSON.parse failure message quotes a
-          // slice of the request payload, which can include variable values.
-          logger.error('Error parsing multipart GraphQL request', { errorName: error?.name });
+          logger.error('Error parsing multipart GraphQL request:', error);
           res.status(400).json({ error: 'Invalid multipart GraphQL request' });
         }
       });

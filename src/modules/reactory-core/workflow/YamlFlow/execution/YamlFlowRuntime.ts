@@ -6,9 +6,7 @@
  * restart — so they cannot capture the original request-scoped Reactory context
  * (it is non-serializable and may no longer exist). Instead, steps rebuild a
  * Reactory context at run time from serializable identity carried in the
- * workflow data. A run with no identity uses the long-lived system context; a
- * run whose identity cannot be resolved fails (see WorkflowIdentity.ts) and is
- * never handed the system context instead.
+ * workflow data, falling back to the long-lived system context.
  *
  * This module is a tiny process-level provider that the WorkflowRunner populates
  * at startup with the shared step registry and the system context. The
@@ -18,14 +16,6 @@
 
 import Reactory from '@reactorynet/reactory-core';
 import { YamlStepRegistry } from '../steps/registry/YamlStepRegistry';
-import {
-  WorkflowIdentityError,
-  hasWorkflowIdentity,
-  namesWorkflowUser,
-  resolveWorkflowClient,
-  resolveWorkflowUser,
-  userIdOf,
-} from './WorkflowIdentity';
 
 /**
  * Lazily resolve the Reactory context factory. Imported on demand (not at module
@@ -40,17 +30,9 @@ function getContextFactory(): (session: any, current?: any) => Promise<Reactory.
 
 /** Serializable identity carried in workflow data so a context can be rebuilt. */
 export interface WorkflowIdentity {
-  /**
-   * User id — the authoritative reference. Stamped at start from the start
-   * context's user, or from a resolved start-time override (a schedule's runAs).
-   */
-  userId?: string;
-  /**
-   * User email. Used to find the user only when `userId` is absent, i.e. for
-   * instances persisted before `userId` was stamped.
-   */
+  /** User email — resolved via context.forUser(email). */
   userEmail?: string;
-  /** Reactory client key (tenant). Must resolve when present. */
+  /** Reactory client key (tenant) — resolved via context.forPartner(key). */
   partnerKey?: string;
 }
 
@@ -64,34 +46,12 @@ const state: YamlFlowRuntimeState = {
   systemContext: null,
 };
 
-/** Default lifetime of a rebuilt context in the cache: five minutes. */
-export const DEFAULT_WORKFLOW_CONTEXT_TTL_MS = 5 * 60 * 1000;
-
 /**
- * How long a rebuilt context may be reused, in ms. Read from
- * `WORKFLOW_CONTEXT_CACHE_TTL_MS` at call time; `0` disables the cache, and an
- * unset or invalid value means the default. This bounds how long a role change,
- * a membership change or a user deletion can go unnoticed by a running workflow.
+ * Cache of rehydrated contexts keyed by identity. Building a context performs
+ * user/partner DB lookups and wires services, so we reuse one per identity for
+ * the process lifetime. Services are process-wide singletons regardless.
  */
-export function getWorkflowContextTtlMs(): number {
-  const raw = process.env.WORKFLOW_CONTEXT_CACHE_TTL_MS;
-  if (raw === undefined || raw.trim() === '') return DEFAULT_WORKFLOW_CONTEXT_TTL_MS;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_WORKFLOW_CONTEXT_TTL_MS;
-}
-
-interface CachedWorkflowContext {
-  context: Promise<Reactory.Server.IReactoryContext>;
-  expiresAt: number;
-}
-
-/**
- * Cache of rebuilt contexts keyed by user id and client key. Building a context
- * performs user and client lookups and wires services, so one is reused per
- * principal until its time-to-live runs out. Services are process-wide
- * singletons regardless. Failures are never cached.
- */
-const contextCache = new Map<string, CachedWorkflowContext>();
+const contextCache = new Map<string, Promise<Reactory.Server.IReactoryContext>>();
 
 /**
  * Called once by the WorkflowRunner during initialization to share its registry
@@ -122,93 +82,52 @@ export function getSystemContext(): Reactory.Server.IReactoryContext | null {
   return state.systemContext;
 }
 
-function contextCacheKey(userId: string | undefined, clientKey: string | undefined): string {
-  return `${userId ?? '-'}|${clientKey ?? '-'}`;
-}
-
-function pruneExpiredContexts(now: number): void {
-  for (const [key, entry] of Array.from(contextCache.entries())) {
-    if (entry.expiresAt <= now) contextCache.delete(key);
-  }
+function identityKey(identity?: WorkflowIdentity): string {
+  return `${identity?.userEmail ?? ''}|${identity?.partnerKey ?? ''}`;
 }
 
 /**
  * Rebuild a Reactory context for a workflow step run.
  *
- * - No identity (nothing names a user or a client): the configured system
- *   context, as before. Platform runs started without a user rely on this.
- * - An identity: the user is loaded by id (by email for instances persisted
- *   before `userId` was stamped) and must exist and not be deleted; a client key,
- *   when present, must resolve. The context is cached per user id and client key
- *   for `getWorkflowContextTtlMs()`.
- *
- * Throws `WorkflowIdentityError` when an identity cannot be resolved. It never
- * substitutes the system context for a failed identity.
+ * Mirrors the pattern used by the KYC/KB code workflows: create a bare context
+ * then apply identity via forUser/forPartner. Results are cached per identity.
+ * Falls back to the configured system context when no identity is supplied or
+ * rehydration fails.
  */
 export async function createWorkflowContext(
   identity?: WorkflowIdentity,
 ): Promise<Reactory.Server.IReactoryContext | undefined> {
-  if (!identity || !hasWorkflowIdentity(identity)) {
+  const hasIdentity = !!(identity?.userEmail || identity?.partnerKey);
+
+  if (!hasIdentity) {
     return state.systemContext ?? undefined;
   }
 
-  const namesUser = namesWorkflowUser(identity);
-  const clientKey = identity.partnerKey || undefined;
-
-  // An identity without a user id (persisted before ids were stamped) is resolved
-  // by email first, so the cache is keyed by user id for every identity.
-  let preloadedUser: Reactory.Models.IUserDocument | null = null;
-  let userId = identity.userId ? String(identity.userId) : undefined;
-  if (namesUser && !userId) {
-    preloadedUser = await resolveWorkflowUser(identity);
-    userId = userIdOf(preloadedUser);
-  }
-
-  const key = contextCacheKey(userId, clientKey);
-  const now = Date.now();
-  const cached = contextCache.get(key);
-  if (cached && cached.expiresAt > now) {
-    return cached.context;
+  const key = identityKey(identity);
+  if (contextCache.has(key)) {
+    return contextCache.get(key);
   }
 
   const build = (async (): Promise<Reactory.Server.IReactoryContext> => {
-    const user = namesUser ? preloadedUser || (await resolveWorkflowUser(identity)) : null;
-    const client = clientKey ? await resolveWorkflowClient(clientKey, identity) : null;
-
-    let ctx: any;
-    try {
-      const contextFactory = getContextFactory();
-      ctx = await contextFactory(null, {});
-    } catch (error) {
-      throw new WorkflowIdentityError(
-        'LOOKUP_FAILED',
-        `Workflow context could not be built: ${error instanceof Error ? error.message : String(error)}`,
-        identity,
-        error,
-      );
+    const contextFactory = getContextFactory();
+    const ctx: any = await contextFactory(null, {});
+    if (identity?.userEmail && typeof ctx.forUser === 'function') {
+      await ctx.forUser(identity.userEmail);
     }
-
-    // Equivalent to forUser()/forPartner(), using the documents already checked
-    // above rather than looking them up again (forUser() is by email only).
-    ctx.user = user;
-    ctx.partner = client;
+    if (identity?.partnerKey && typeof ctx.forPartner === 'function') {
+      await ctx.forPartner(identity.partnerKey);
+    }
     return ctx as Reactory.Server.IReactoryContext;
   })();
 
-  const ttlMs = getWorkflowContextTtlMs();
-  if (ttlMs > 0) {
-    pruneExpiredContexts(now);
-    contextCache.set(key, { context: build, expiresAt: now + ttlMs });
-  }
+  contextCache.set(key, build);
 
   try {
     return await build;
-  } catch (error) {
-    // Never cache a failure, and never fall back to the system context.
-    if (contextCache.get(key)?.context === build) {
-      contextCache.delete(key);
-    }
-    throw error;
+  } catch {
+    // On failure, drop the cache entry and fall back to the system context.
+    contextCache.delete(key);
+    return state.systemContext ?? undefined;
   }
 }
 

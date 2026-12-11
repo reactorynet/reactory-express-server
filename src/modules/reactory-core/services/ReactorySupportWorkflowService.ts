@@ -1425,18 +1425,17 @@ class ReactorySupportWorkflowService {
 
     // ── FAIL CLOSED: the dispatcher itself must be a real user ──────────────
     //
-    // The platform enforces only part of this. `createWorkflowContext()` in
-    // YamlFlowRuntime rebuilds each step's context from `__identity` and FAILS
-    // the step when the identity names a user that is missing or deleted, or a
-    // client key that does not resolve: an unresolvable user no longer becomes
-    // a system-context run.
+    // The platform does NOT enforce this. `createWorkflowContext()` in
+    // YamlFlowRuntime rebuilds each step's context from `__identity.userEmail`
+    // and, on an ABSENT identity **or a rehydration failure**, silently falls
+    // back to `state.systemContext`. So an unresolvable user does not fail the
+    // run — it quietly BECOMES a system-context run, and any AI sessions it
+    // creates land where no human can see them.
     //
-    // An ABSENT identity is still a system-context run, by design: platform
-    // runs started without a user rely on it. A schedule with no `runAs` does
-    // exactly this when `process.env.SYSTEM_USER_EMAIL` is UNSET — the run has
-    // no identity at all, and any AI sessions it creates land where no human
-    // can see them. That case is not an error to the platform, so the only
-    // place it can be caught is here.
+    // A schedule with no `runAs` does exactly this: Scheduler falls back to
+    // `process.env.SYSTEM_USER_EMAIL`, which is currently UNSET — so the run has
+    // no identity at all. That is a silent fail-open, and the only place it can
+    // be caught is here.
     //
     // `runAsEmail` from the dispatcher's own authentication is the authority:
     // no valid user → dispatch NOTHING and say why. Do not infer an owner and do

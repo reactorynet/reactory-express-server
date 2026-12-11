@@ -6,20 +6,6 @@ import {
 } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/WorkflowRunner';
 import { collectAndStripDesigner, reattachDesigner } from './designerMetadata';
 import {
-  WORKFLOW_ACCESS_SERVICE_ID,
-  WorkflowAccessService,
-} from '@reactory/server-modules/reactory-core/workflow/access/WorkflowAccessService';
-import type { WorkflowPermission } from '@reactory/server-modules/reactory-core/workflow/access/types';
-import {
-  findStartTarget,
-  isHiddenWorkflow,
-  selectWorkflowByName,
-  unregisteredWorkflowResource,
-  workflowAccessResource,
-  workflowNotRegisteredError,
-  type IRegisteredWorkflowEntry,
-} from './workflowAccess';
-import {
   WAIT_EVENT_TIMEOUT_CODE,
   findWaitEventTimeoutViolations,
   waitEventTimeoutMessage,
@@ -116,9 +102,6 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   props: any;
   workflowRunner: WorkflowRunner;
 
-  /** Access decisions for the current context; see `getWorkflowAccess`. */
-  private workflowAccess: WorkflowAccessService | null = null;
-
   constructor(props: any, context: Reactory.Server.IReactoryContext) {
     this.props = props;
     this.context = context;    
@@ -153,92 +136,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   }
   
   setExecutionContext(executionContext: Reactory.Server.IReactoryContext): boolean {
-    if (executionContext !== this.context) this.workflowAccess = null;
     this.context = executionContext;
     return true;
-  }
-
-  // ── Access to workflow definitions ───────────────────────────────────────
-  //
-  // Every door to a workflow (GraphQL, the CLI, agent tools, the invoke_workflow
-  // step, other modules) reaches it through this service, so the checks live
-  // here rather than in the resolvers. A workflow the caller may not view is
-  // answered for exactly as an unknown one, so its existence is not revealed.
-  // Schedules start through the runner directly and are not checked here.
-
-  /**
-   * `core.WorkflowAccessService` for this service's context: the registered
-   * service when the context provides it, otherwise a direct instance of the
-   * same class.
-   */
-  private getWorkflowAccess(): WorkflowAccessService {
-    if (!this.workflowAccess) {
-      let provided: any = null;
-      try {
-        provided = typeof this.context?.getService === 'function'
-          ? this.context.getService(WORKFLOW_ACCESS_SERVICE_ID)
-          : null;
-      } catch {
-        provided = null;
-      }
-      this.workflowAccess = provided && typeof provided.filter === 'function' && typeof provided.can === 'function'
-        ? provided as WorkflowAccessService
-        : new WorkflowAccessService({}, this.context);
-    }
-    return this.workflowAccess;
-  }
-
-  /** The registry entries the caller may `permission`, in their original order. */
-  private async permittedWorkflows<T extends IRegisteredWorkflowEntry>(
-    permission: WorkflowPermission,
-    workflows: T[],
-  ): Promise<T[]> {
-    const candidates = (Array.isArray(workflows) ? workflows : []).filter((workflow) => !!workflow && !isHiddenWorkflow(workflow));
-    if (candidates.length === 0) return [];
-    return this.getWorkflowAccess().filter(permission, candidates, (workflow) => workflowAccessResource(workflow));
-  }
-
-  /** Whether the caller may `permission` this registry entry. */
-  private async isPermitted(permission: WorkflowPermission, workflow: IRegisteredWorkflowEntry | null | undefined): Promise<boolean> {
-    if (!workflow || isHiddenWorkflow(workflow)) return false;
-    return this.getWorkflowAccess().can(permission, workflowAccessResource(workflow));
-  }
-
-  /**
-   * `runner.getWorkflowByName` as the caller sees the registry: when the match
-   * is hidden from them, the newest version they may view, or nothing.
-   */
-  private async findViewableWorkflowByName(
-    runner: WorkflowRunner,
-    nameSpace: string,
-    name: string,
-    version?: string,
-  ): Promise<any> {
-    const match = runner?.getWorkflowByName(nameSpace, name, version);
-    if (!match) return undefined;
-    if (await this.isPermitted('view', match as any)) return match;
-    const sameName = (runner.getRegisteredWorkflows() || [])
-      .filter((workflow: any) => workflow?.nameSpace === nameSpace && workflow?.name === name);
-    const viewable = await this.permittedWorkflows('view', sameName as any[]);
-    return selectWorkflowByName(viewable, nameSpace, name, version);
-  }
-
-  /**
-   * Throws unless the caller may start `workflowId`. A caller who may not even
-   * view it gets the error an unknown workflow ends with.
-   */
-  private async assertMayStart(runner: WorkflowRunner, workflowId: string, version: string): Promise<void> {
-    const registered = (runner?.getRegisteredWorkflows() || []) as any[];
-    const target = findStartTarget(registered, workflowId);
-    if (target && isHiddenWorkflow(target)) throw workflowNotRegisteredError(workflowId, version);
-
-    const access = this.getWorkflowAccess();
-    const resource = target ? workflowAccessResource(target) : unregisteredWorkflowResource(workflowId);
-    if (await access.can('execute', resource)) return;
-    if (await access.can('view', resource)) {
-      await access.assert('execute', resource);
-    }
-    throw workflowNotRegisteredError(workflowId, version);
   }
 
   /**
@@ -477,11 +376,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
 
-      // Get registered workflows from WorkflowRunner, keeping only those the
-      // caller may view. Everything below (statistics, filters, pagination
-      // totals) is computed over this list.
-      const registeredWorkflows = await workflowRunner?.getRegisteredWorkflows() as any as RegisteredWorkflow[] || [];
-      const allWorkflows = await this.permittedWorkflows('view', registeredWorkflows as any[]) as any as RegisteredWorkflow[];
+      // Get registered workflows from WorkflowRunner
+      const allWorkflows = await workflowRunner?.getRegisteredWorkflows() as any as RegisteredWorkflow[] || [];
 
       // Statistics are OPT-IN.
       //
@@ -663,9 +559,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async getWorkflowRegistry(): Promise<IWorkflowRegistryResponse> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      const registeredWorkflows = workflowRunner?.getRegisteredWorkflows() as any as  RegisteredWorkflow[] || [];
-      // Only the workflows the caller may view, and stats over those alone.
-      const allWorkflows = await this.permittedWorkflows('view', registeredWorkflows as any[]) as any as RegisteredWorkflow[];
+      const allWorkflows = workflowRunner?.getRegisteredWorkflows() as any as  RegisteredWorkflow[] || [];
       
       const stats = {
         totalWorkflows: allWorkflows.length,
@@ -696,8 +590,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       const workflowRunner = await this.getWorkflowRunner();
       const workflow = workflowRunner?.getWorkflowWithId(id) as any as RegisteredWorkflow;
       
-      // A workflow the caller may not view is reported exactly like an unknown one.
-      if (!workflow || !(await this.isPermitted('view', workflow as any))) {
+      if (!workflow) {
         throw new Error(`Workflow with ID ${id} not found`);
       }
 
@@ -726,9 +619,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async getWorkflow(nameSpace: string, name: string): Promise<RegisteredWorkflow> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      // The newest version the caller may view; one they may not view is
-      // reported exactly like an unknown one.
-      const workflow = await this.findViewableWorkflowByName(workflowRunner, nameSpace, name) as RegisteredWorkflow;
+      const workflow = workflowRunner?.getWorkflowByName(nameSpace, name) as any as RegisteredWorkflow;
       
       if (!workflow) {
         throw new Error(`Workflow ${nameSpace}.${name} not found`);
@@ -899,11 +790,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const runner = await this.getWorkflowRunner();
       if (!runner) return null;
-      // Prefer the exact-version registration when available, fall back to any
-      // matching name. Only registrations the caller may view count: one they
-      // may not view yields NOT_FOUND, the same as an unknown workflow.
-      const exact = version ? await this.findViewableWorkflowByName(runner, nameSpace, name, version) : null;
-      return exact ?? (await this.findViewableWorkflowByName(runner, nameSpace, name)) ?? null;
+      // Prefer the exact-version registration when available, fall back to any matching name
+      const exact = version ? runner.getWorkflowByName(nameSpace, name, version) : null;
+      return exact ?? runner.getWorkflowByName(nameSpace, name) ?? null;
     } catch (err) {
       errors.push({
         stage: 'REGISTRY',
@@ -1268,9 +1157,6 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // Example: "core.CleanCacheWorkflow@1.0.0"
       const atIndex = workflowId.lastIndexOf('@');
       const version = atIndex > -1 ? workflowId.substring(atIndex + 1) : '1.0.0';
-
-      // The caller must be allowed to start the workflow the runner will start.
-      await this.assertMayStart(workflowRunner, workflowId, version);
     
       // Pass the full workflow ID (with namespace) to the runner
       const instanceId = await workflowRunner?.startWorkflow(workflowId, version, input, this.context);
@@ -2451,8 +2337,6 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async startWorkflowLegacy(name: string, data: any): Promise<boolean> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      // Same rule as startWorkflow; a refusal reports false like any failed start.
-      await this.assertMayStart(workflowRunner, name, '1.0.0');
       await workflowRunner?.startWorkflow(name, '1.0.0', data.input || {}, this.context);
       return true;
     } catch (error) {
