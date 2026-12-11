@@ -1,0 +1,122 @@
+# User-owned workflow definitions
+
+Module and catalog workflows are files and are platform-owned. Workflows that users author are documents in MongoDB, in the `reactory_workflow_definitions` collection, and are user-owned. This folder holds both halves:
+
+| File | What it does |
+| --- | --- |
+| `WorkflowDefinitionStore.ts` | The repository: drafts, immutable published versions, namespaces, version numbers, sharing settings, disable, enable, soft delete. Makes no access decisions. |
+| `versions.ts` | Version parsing, comparison and the patch bump. |
+| `UserWorkflowDefinitions.ts` | The runner's side: loads published versions into the registry at start, registers a new version on the server that published it, and keeps every other server in step with a periodic sync pass. |
+| `userWorkflowValidation.ts` | The checks a stored version passes before it is registered. |
+| `userWorkflowEntry.ts` | The fields of a user-owned registry entry, and the helpers that recognise one. |
+| `userWorkflowStart.ts` | What the runner checks before it starts a run of a user-owned definition. |
+
+Saving, publishing and sharing through the workflow service and GraphQL is not here yet; until then no user can create a definition.
+
+## Lifecycle on a server
+
+1. **Start.** `WorkflowRunner.initialize()` scans the catalog, then calls `UserWorkflowDefinitions.loadAtStart()`, then starts the engine worker. Every version that is published, not disabled and not deleted is checked and registered before the worker resumes persisted runs, so a resumed run of a user-owned definition finds it. If the database cannot be read, the runner starts anyway with no user-owned definitions and the sync pass keeps trying.
+2. **Publish on this server.** The code that publishes calls `runner.getUserDefinitions().registerPublished(record)` with the record `store.publish(...)` returned. It takes effect at once.
+3. **Disable, enable, delete or share on this server.** Call `runner.getUserDefinitions().refreshWorkflow(nameSpace, name)` after the store call. It re-reads every version of that workflow and applies it at once.
+4. **Every other server** learns of these changes on its next sync pass (below).
+
+Use `runner.getUserDefinitions().getStore()` for writes: that store is built with this server's reserved namespaces.
+
+## Always restricted
+
+A user-owned definition is built with the `restricted` trust tier. The tier comes from the registry entry's origin (`workflowBuildTier`), never from the document: a stored `trustTier: trusted` changes nothing. Platform entries are built with the builder's default, exactly as before; a test registers every shipped definition through the runner and compares its engine graph and fingerprint with the default build.
+
+Before a version is registered, `validateUserWorkflowDefinition` checks:
+
+1. the document is what the store writes: namespace `user-<ownerId>`, a valid name and version, a client id and key;
+2. the YAML parses and validates, and names the same namespace, name and version as the document;
+3. the three save-time validators of the restricted tier pass: steps (`findStepTrustViolations`), expressions (`findUnsafeExpressions`) and secret references (`findSecretReferenceViolations`).
+
+The rules can tighten after a version was published, so this runs on every load. A version whose id a module or catalog workflow already holds is never registered.
+
+### When a version fails
+
+It is not registered. The reason is logged as a warning and kept on the server:
+
+- `getRejection(nameSpace, name, version)` and `listRejections({ ownerId })` return `{ id, definitionId, nameSpace, name, version, ownerId, clientId, definitionUpdatedAt, at, problems }`.
+- Each problem is `{ code, message, path?, stepId? }`. Codes: `STEP_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`, `EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`, `SECRET_REFERENCE_INVALID`, and `USER_WORKFLOW_NOT_A_STORE_DOCUMENT`, `USER_WORKFLOW_INVALID_DEFINITION`, `USER_WORKFLOW_IDENTITY_MISMATCH`, `USER_WORKFLOW_ID_TAKEN`, `USER_WORKFLOW_BUILD_FAILED`.
+- A document is checked once per `updatedAt`; later passes reuse the result. The record is dropped once the version is no longer published.
+
+The record lives in memory. Every server checks the same document with the same code, so every server holds the same record, and it is rebuilt at each start.
+
+## The registry entry
+
+A user-owned entry carries, besides the usual fields (`nameSpace`, `name`, `version`, `workflowType: 'YAML'`, `props` with the parsed definition, `category: 'user-definition'`):
+
+| Field | Value |
+| --- | --- |
+| `origin` | `'user'` |
+| `ownerId` | owner's user id (hex) |
+| `clientId`, `clientKey` | the definition's single client |
+| `access` | the sharing settings: `visibility`, `roles`, `organizations`, `businessUnits`, `users`, `teams` (owner and client forced from the document) |
+| `trustTier` | `'restricted'`, informational |
+| `definitionId`, `definitionUpdatedAt` | the store document, for the sync |
+| `retired` | `null`, or `{ reason: 'disabled' \| 'deleted', at }` |
+
+It has no `location`, so nothing copies it into the catalog and nothing reads it from disk. `IWorkflow` in `WorkflowRunner.ts` extends `IUserOwnedWorkflowFields`.
+
+## Access
+
+`workflowAccessResource` in `services/Workflow/workflowAccess.ts` describes a user-owned entry from those fields alone: owner, the single client as the hard boundary, private or shared, the locks and the people. Roles in the YAML's `metadata.security` count for nothing, and the platform default never applies. The workflow service's existing checks then give: the owner may do anything; people it is shared with may view, start and schedule it; workflow admins of its client may too; nobody in another client may, admins and the owner included.
+
+A user-owned entry is matched by its full id `user-<ownerId>.<name>@<version>` only. A start by a bare name never reaches it, in the runner or in the service.
+
+The in-process `startWorkflow` bus event refuses user-owned entries (`busStart.ts`).
+
+## Starting a run
+
+`WorkflowRunner.startWorkflow` refuses, before an instance exists:
+
+- a retired entry, with the same "Workflow not registered" error an unknown id gets;
+- a run of a user-owned definition whose identity has no user (`USER_WORKFLOW_NEEDS_USER`). A restricted run can call services and start other workflows, and a run with no user would fall back to the system context;
+- a run in a client other than the definition's (`USER_WORKFLOW_OTHER_CLIENT`);
+- an entry in a `user-` namespace that did not come from the store (`USER_WORKFLOW_MALFORMED`).
+
+These hold for every path into the runner: the service, schedules, REST, `invoke_workflow`.
+
+## Disabled and deleted versions
+
+The engine cannot remove or replace a registered definition. A version disabled or deleted after registration keeps its registry entry, marked `retired`:
+
+- the service treats it as unknown for every caller (`isHiddenWorkflow`);
+- `runner.getWorkflowByName` never returns it; a lookup without a version falls back to the newest version still published;
+- the runner refuses to start it.
+
+Runs already in flight finish. A disabled version that is enabled again is un-marked.
+
+## Reading the source
+
+`ReactoryWorkflowService.getWorkflowYamlDefinition` reads a user-owned definition from the store, for the version the registry entry was built from, and merges the stored designer sidecar. `sourceType` is `USER` and `location` is empty. A version no longer published is `NOT_FOUND`; a store that cannot be read is `IO_ERROR`.
+
+## Reserved namespaces
+
+The store refuses writes to reserved namespaces. The runner supplies them, read on every write: the namespace of every platform entry in the registry (declared by a module or found in the catalog) and every namespace folder under `$REACTORY_DATA/workflows/catalog`. A user's own registered namespace is never reserved.
+
+## Several servers
+
+Each server runs a sync pass every `REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS` milliseconds (default `30000`; `0` turns the pass off, and definitions are then loaded only at start and on the server that publishes). It follows the schedule store's sync (`workflow/Scheduler/`):
+
+- An incremental pass reads every version (never a draft) whose `updatedAt` is later than the newest change it has seen, less two minutes, so clocks up to two minutes apart between servers are tolerated. The collection has an index on `updatedAt` for it.
+- The first pass and every tenth pass are full: they read every runnable version, and look up any registered version that is no longer among them.
+- Passes never overlap, and a failed pass leaves the registry as it was.
+
+Publishing, disabling, enabling, deleting and changing the sharing settings all set `updatedAt`, so each reaches every server.
+
+**The window.** Between a change on one server and the next pass on another, the other server still has its old view. For the default interval that is up to about 30 seconds, plus the time the pass takes; a write stamped by a clock more than two minutes behind waits for the next full pass, up to about five minutes. During the window:
+
+- a start of a newly published version on that server is answered "Workflow not registered";
+- a version disabled or deleted elsewhere can still be started there;
+- in cluster mode (`WORKFLOW_CLUSTER_MODE=true`) a run started on the publishing server can be picked up by another server's worker that has not registered the definition yet; the engine then dead-letters the run ("definition not registered on load"). Section 3.7 of the plan proposes the fix: an asynchronous "load on registry miss" hook in the engine (WP-33). In single-node mode there is no such window.
+
+## Tests
+
+- `__tests__/UserWorkflowDefinitions.test.ts`: the shared scenarios in `__tests__/support/runnerScenarios.ts` on the in-memory model, plus settings, start guards and helpers.
+- `__tests__/UserWorkflowDefinitions.mongo.test.ts`: the same scenarios on MongoDB 7, in a database created for the run and dropped after. Listed in `test/integrationSuites.js`.
+- `workflow/WorkflowRunner/__tests__/WorkflowRunner.userDefinitions.engine.test.ts`: two runners on real engine hosts sharing one store.
+- `workflow/WorkflowRunner/__tests__/WorkflowRunner.shippedDefinitions.test.ts`: every shipped definition through the runner's registration path.
+- `services/Workflow/__tests__/workflowAccess.userDefinitions.test.ts` and `ReactoryWorkflowService.userDefinitionSource.test.ts`.

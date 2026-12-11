@@ -135,6 +135,8 @@ describe('WorkflowDefinition model (WP-30)', () => {
   it('declares the lookup indexes from section 3.3', () => {
     expect(indexFor(WorkflowDefinition, { ownerId: 1, status: 1 })).toBeDefined();
     expect(indexFor(WorkflowDefinition, { clientId: 1, 'access.visibility': 1 })).toBeDefined();
+    // The runner's sync pass (WP-31).
+    expect(indexFor(WorkflowDefinition, { updatedAt: 1 })).toBeDefined();
     for (const list of WORKFLOW_DEFINITION_ACCESS_LISTS) {
       expect(indexFor(WorkflowDefinition, { [`access.${list}`]: 1 })).toBeDefined();
     }

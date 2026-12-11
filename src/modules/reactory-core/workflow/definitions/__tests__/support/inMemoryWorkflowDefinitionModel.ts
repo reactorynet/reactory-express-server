@@ -5,7 +5,7 @@
  * (with `select`, `sort`, `skip`, `limit`, `lean`), `create`,
  * `findOneAndUpdate` and `updateMany` with `$set`. Filters support equality
  * (array fields match on any element, null matches missing), dotted paths,
- * `$ne` and `$in`. Anything else throws, so the fake cannot silently drift
+ * `$ne`, `$in` and `$gt` (dates only). Anything else throws, so the fake cannot silently drift
  * from what the store does.
  *
  * Documents are cast and validated by the real Mongoose model, and the unique
@@ -48,6 +48,8 @@ const matchesValue = (actual: unknown, expected: unknown): boolean => {
           return !matchesValue(actual, operand);
         case '$in':
           return (operand as unknown[]).some((candidate) => matchesValue(actual, candidate));
+        case '$gt':
+          return actual instanceof Date && operand instanceof Date && actual.getTime() > operand.getTime();
         default:
           throw new Error(`In-memory WorkflowDefinition model: unsupported operator ${operator}`);
       }

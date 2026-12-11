@@ -201,6 +201,9 @@ WorkflowDefinitionSchema.index({ ownerId: 1, status: 1 });
 // Client-wide listing and the "shared" scope.
 WorkflowDefinitionSchema.index({ clientId: 1, 'access.visibility': 1 });
 
+// The runner's sync pass (WP-31) reads what changed since its last pass.
+WorkflowDefinitionSchema.index({ updatedAt: 1 });
+
 // "Shared with me" lookups go through one access list at a time.
 for (const list of WORKFLOW_DEFINITION_ACCESS_LISTS) {
   WorkflowDefinitionSchema.index({ [`access.${list}`]: 1 });
