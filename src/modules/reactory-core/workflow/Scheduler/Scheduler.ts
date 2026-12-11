@@ -19,7 +19,13 @@ import {
   ScheduleSource,
   isDatabaseScheduleId,
 } from './ScheduleStore';
-import { checkScheduleMayFire, ScheduleFiringCheck, ScheduleFiringDecision } from './firingChecks';
+import {
+  createScheduleFiringCheck,
+  defaultFiringCheckDependencies,
+  ScheduleFiringCheck,
+  ScheduleFiringDecision,
+} from './firingChecks';
+import { createScheduleDisabledHandler, ScheduleDisabledHandler } from './scheduleNotices';
 
 export { isValidTimezone, invalidTimezoneMessage };
 
@@ -177,8 +183,13 @@ export interface WorkflowSchedulerOptions {
   databaseStore?: IDatabaseScheduleStore | null;
   /** Defaults to `SchedulerLock`. */
   lockModel?: ISchedulerLockModel;
-  /** Defaults to `checkScheduleMayFire` (`firingChecks.ts`). */
+  /** Defaults to `checkScheduleMayFire` (`firingChecks.ts`) with this scheduler's runner. */
   firingCheck?: ScheduleFiringCheck;
+  /**
+   * Called after a firing check made the scheduler disable a schedule. Defaults
+   * to notifying the owner and recording an audit event (`scheduleNotices.ts`).
+   */
+  onScheduleDisabled?: ScheduleDisabledHandler;
   /** Defaults to `REACTORY_SCHEDULE_SYNC_INTERVAL_MS`. */
   syncIntervalMs?: number;
   /** Clock. Slots, run times and sync windows are taken from it. */
@@ -216,6 +227,7 @@ export class WorkflowScheduler {
   private readonly databaseStore: IDatabaseScheduleStore | null;
   private readonly lockModel: ISchedulerLockModel;
   private readonly firingCheck: ScheduleFiringCheck;
+  private readonly onScheduleDisabled: ScheduleDisabledHandler;
   private readonly syncIntervalMs: number;
   private readonly now: () => Date;
   private readonly podId: string;
@@ -234,7 +246,8 @@ export class WorkflowScheduler {
     this.fileStore = options.fileStore || new FileScheduleStore(this.scheduleDirectory);
     this.databaseStore = options.databaseStore === undefined ? new MongoScheduleStore() : options.databaseStore;
     this.lockModel = options.lockModel || SchedulerLockModel;
-    this.firingCheck = options.firingCheck || checkScheduleMayFire;
+    this.firingCheck = options.firingCheck || createScheduleFiringCheck(defaultFiringCheckDependencies(workflowRunner));
+    this.onScheduleDisabled = options.onScheduleDisabled || createScheduleDisabledHandler({ audit: this.auditService as any });
     this.syncIntervalMs = options.syncIntervalMs ?? scheduleSyncIntervalMs();
     this.now = options.now || (() => new Date());
     this.podId = options.podId || POD_IDENTITY;
@@ -677,7 +690,7 @@ export class WorkflowScheduler {
       return;
     }
 
-    // ── Firing-time checks (WP-41 fills them in; see firingChecks.ts) ──
+    // ── Firing-time checks (see firingChecks.ts) ──
     // After the lock, so one pod checks and one pod acts on a refusal; before
     // the run is counted, so a refused firing leaves the counters alone.
     const decision = await this.checkFiring(scheduledWorkflow, slot);
@@ -854,6 +867,9 @@ export class WorkflowScheduler {
           version: config.workflow.version,
         },
         slot,
+        lastRunAt: scheduledWorkflow.lastRun ?? null,
+        maxConcurrent: config.maxConcurrent ?? null,
+        isRunning: scheduledWorkflow.isRunning,
       });
     } catch (error) {
       logger.error(`Schedule ${config.id}: firing check failed; slot ${slot.toISOString()} skipped`, error);
@@ -877,6 +893,18 @@ export class WorkflowScheduler {
         await this.dropSchedule(scheduleId);
       }
       logger.warn(`Schedule ${scheduleId} disabled: ${decision.reason}`);
+      if (stored) {
+        await this.onScheduleDisabled({
+          scheduleId,
+          scheduleName: stored.config.name,
+          ownerId: stored.ownerId ?? null,
+          clientId: stored.clientId ?? null,
+          clientKey: stored.clientKey ?? null,
+          workflowId: stored.config.workflow.id,
+          reason: decision.reason,
+          at: this.now(),
+        }).catch((error) => logger.error(`Schedule ${scheduleId}: the disable notice failed`, error));
+      }
     } catch (error) {
       // Not persisted: stop it here at least, and leave the record as it is.
       scheduledWorkflow.disabledReason = decision.reason;
@@ -1231,17 +1259,48 @@ export class WorkflowScheduler {
   /**
    * Get all schedules for a specific workflow by ID
    * Workflow IDs follow the pattern: "namespace.WorkflowName@version" (e.g., "core.CleanCacheWorkflow@1.0.0")
+   *
+   * A schedule matches when its workflow id is exactly the one given. A
+   * database schedule without a pinned version (workflow id `nameSpace.name`)
+   * runs the newest registered version at each firing, so it also matches the
+   * full id of that version. File schedules match on their id only, as before.
    * @param workflowId - The complete workflow ID to filter by
    * @returns Array of scheduled workflows matching the workflow ID
    */
   public getSchedulesForWorkflow(workflowId: string): IScheduledWorkflow[] {
     const matchingSchedules: IScheduledWorkflow[] = [];
+    const newestByName = new Map<string, string | null>();
+    const newestIdOf = (nameSpace: string, name: string): string | null => {
+      const key = `${nameSpace}.${name}`;
+      if (!newestByName.has(key)) {
+        let newest: any;
+        try {
+          newest = this.workflowRunner?.getWorkflowByName?.(nameSpace, name);
+        } catch {
+          newest = undefined;
+        }
+        newestByName.set(key, newest ? `${newest.nameSpace}.${newest.name}@${newest.version}` : null);
+      }
+      return newestByName.get(key) as string | null;
+    };
 
     for (const [, scheduledWorkflow] of this.schedules) {
       const { workflow } = scheduledWorkflow.config;
       
       // Check workflow ID match
       if (workflow.id === workflowId) {
+        matchingSchedules.push(scheduledWorkflow);
+        continue;
+      }
+
+      if (
+        scheduledWorkflow.source === 'database' &&
+        !workflow.version &&
+        workflow.nameSpace &&
+        workflow.name &&
+        workflowId.startsWith(`${workflow.nameSpace}.${workflow.name}@`) &&
+        newestIdOf(workflow.nameSpace, workflow.name) === workflowId
+      ) {
         matchingSchedules.push(scheduledWorkflow);
       }
     }

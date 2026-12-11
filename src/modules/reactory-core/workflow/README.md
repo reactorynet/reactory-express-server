@@ -549,6 +549,26 @@ graph LR
     WH --> EXEC[Workflow Execution]
 ```
 
+#### Platform and personal schedules
+
+The scheduler runs two kinds of schedule (`Scheduler/`):
+
+| | Platform | Personal |
+| --- | --- | --- |
+| Kept in | a `*-schedule.yaml` file (`FileScheduleStore`) | `reactory_workflow_schedules` (`MongoScheduleStore`), id `db:<id>` |
+| Created by | a workflow administrator (`kind: PLATFORM`, the default for them) | anyone with the `schedule` permission on the workflow (`kind: PERSONAL`, the default for everyone else) |
+| Runs as | `runAs` from the file, else the system account | its owner, in its client; `runAs` is refused |
+| Seen and changed by | workflow administrators | its owner and the workflow administrators of its client |
+| Limits | none | the client setting `workflow.schedules.limits`, unless the owner administers workflows |
+
+Every change goes through `ReactoryWorkflowService`, which authorises it before it reaches the scheduler or the store, so GraphQL, the REST routes and other callers follow the same rules. A database change is written through `MongoScheduleStore` and applied with `scheduler.refreshDatabaseSchedule(id)` on the server that made it; other servers pick it up at their next sync pass. The rules for personal schedules are in `services/Workflow/ownedSchedules.ts`.
+
+At each firing, after the slot lock, `Scheduler/firingChecks.ts` checks a personal schedule: the owner exists and is not deleted, has an enabled membership in the schedule's client, and may still `execute` the workflow; then, for an owner who is not a workflow administrator, the minimum interval and the number of runs of the schedule in progress. A failed owner, membership or permission check disables the schedule with a reason and notifies the owner (`Scheduler/scheduleNotices.ts`); nothing runs and no other identity is used. A limit, a failed lookup, or a workflow not yet registered on the server only skips the slot.
+
+Properties may refer to the owner's secrets as `{ "$secret": "NAME" }` (see Secret references above). The schedule stores the names it uses (`secretRefs`, returned as `secretNames`), each must be in the owner's keychain when the schedule is saved, and the value is read from the keychain only inside the step that uses it.
+
+GraphQL: `WorkflowSchedule` carries `kind`, `source` (`FILE` or `DATABASE`), `owner`, `isMine`, `secretNames` and `disabledReason`; `myWorkflowSchedules` and `myWorkflowSchedule(id)` list the caller's own. Operator documentation: `docs/ENVIRONMENT_CONFIGURATION.md`, section 10.
+
 ### 3. Event-Driven Execution
 
 **Use Case**: Reactive workflows triggered by system events, message queues, or external notifications.

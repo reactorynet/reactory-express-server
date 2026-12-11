@@ -4,22 +4,38 @@
  * The scheduler calls the check after it has won the slot lock (so only one
  * server checks, and only one acts on a refusal) and before it counts the run.
  *
- * WP-40 ships the hook and what happens on a refusal; the check itself allows
- * everything. WP-41 fills in `checkScheduleMayFire` for owned schedules
- * (plan section 3.4):
+ * Platform schedules (files, and database schedules without an owner) are not
+ * checked: they fire exactly as before.
  *
- * - the owner still exists and is not deleted;
- * - the owner still has an enabled membership in the schedule's client;
- * - the owner may still execute the workflow;
- * - the per-user limits (number of schedules, minimum interval, concurrency).
+ * A schedule with an owner (plan section 3.4) fires only when:
  *
- * and, on a refusal, notifies the owner. A refusal with `disable: true` makes
- * the scheduler disable a database schedule with the reason and stop it, on
- * this server at once and on others at their next sync pass. Nothing runs, and
- * there is no fallback to another identity. A file schedule cannot be disabled
- * from here; a refusal only skips that firing.
+ * 1. the owner still exists and is not deleted;
+ * 2. the schedule's client still exists and the owner still has an enabled
+ *    membership in it;
+ * 3. the workflow it starts is registered, and the owner may still `execute`
+ *    it, as the access service decides for the owner in that client;
+ * 4. for an owner who does not administer workflows in the client, the client's
+ *    limits (`scheduleLimits.ts`) allow it: the previous firing was at least the
+ *    minimum interval ago, and fewer runs of this schedule are in progress than
+ *    the concurrency limit.
+ *
+ * A failure of 1, 2 or 3 disables the schedule with the reason (`disable:
+ * true`): nothing runs, there is no fallback to another identity, and the
+ * scheduler notifies the owner (`scheduleNotices.ts`). A lookup that fails
+ * (the database is unreachable), a workflow that is not registered on this
+ * server yet, and a limit only skip this firing.
  */
+import logger from '../../../../logging';
 import type { ScheduleSource } from './ScheduleStore';
+import { loadScheduleOwner, ScheduleOwnerError, type IScheduleOwner } from './scheduleOwner';
+import { readClientScheduleLimits } from './scheduleLimits';
+import { WorkflowAccessService } from '../access/WorkflowAccessService';
+import type { IWorkflowAccessResource, IWorkflowPrincipal } from '../access/types';
+import {
+  isHiddenWorkflow,
+  workflowAccessResource,
+  type IRegisteredWorkflowEntry,
+} from '../../services/Workflow/workflowAccess';
 
 export interface IScheduleFiringCheckInput {
   scheduleId: string;
@@ -31,6 +47,12 @@ export interface IScheduleFiringCheckInput {
   workflow: { nameSpace?: string; name?: string; version?: string };
   /** The slot being fired. */
   slot: Date;
+  /** When the schedule last fired, if ever. */
+  lastRunAt?: Date | null;
+  /** The schedule's own concurrency setting, if any. */
+  maxConcurrent?: number | null;
+  /** Whether this server is still starting the schedule's previous run. */
+  isRunning?: boolean;
 }
 
 export type ScheduleFiringDecision =
@@ -45,5 +67,126 @@ export type ScheduleFiringDecision =
 
 export type ScheduleFiringCheck = (input: IScheduleFiringCheckInput) => Promise<ScheduleFiringDecision>;
 
-/** The firing-time check. WP-41 adds the owner, membership, permission and limit checks here. */
-export const checkScheduleMayFire: ScheduleFiringCheck = async () => ({ allow: true });
+/** What the checks need from the rest of the server. Every member is replaceable in tests. */
+export interface IScheduleFiringCheckDependencies {
+  /** The registered workflow a schedule starts: its pinned version, else the newest. */
+  findWorkflow: (nameSpace: string, name: string, version?: string) => IRegisteredWorkflowEntry | undefined;
+  /** Whether `principal` may `execute` the workflow. */
+  mayExecute: (resource: IWorkflowAccessResource, principal: IWorkflowPrincipal) => Promise<boolean>;
+  /** The owner, their client and their principal there. Throws `ScheduleOwnerError`. */
+  loadOwner: (input: IScheduleFiringCheckInput & { ownerId: string }) => Promise<IScheduleOwner>;
+  /** Runs of this schedule not yet finished. */
+  countActiveRuns: (input: IScheduleFiringCheckInput, workflow: IRegisteredWorkflowEntry) => Promise<number>;
+}
+
+const ALLOW: ScheduleFiringDecision = { allow: true };
+
+const skip = (reason: string): ScheduleFiringDecision => ({ allow: false, reason, disable: false });
+const disable = (reason: string): ScheduleFiringDecision => ({ allow: false, reason, disable: true });
+
+const minuteOf = (date: Date): number => {
+  const copy = new Date(date.getTime());
+  copy.setSeconds(0, 0);
+  return copy.getTime();
+};
+
+/** The checks above, for one firing. */
+export async function checkScheduleMayFire(
+  input: IScheduleFiringCheckInput,
+  dependencies: IScheduleFiringCheckDependencies,
+): Promise<ScheduleFiringDecision> {
+  if (input.source !== 'database' || !input.ownerId) return ALLOW;
+  const ownerId = input.ownerId;
+
+  let owner: IScheduleOwner;
+  try {
+    owner = await dependencies.loadOwner({ ...input, ownerId });
+  } catch (error) {
+    if (error instanceof ScheduleOwnerError && error.code !== 'LOOKUP_FAILED') return disable(error.message);
+    return skip(`The owner could not be checked: ${(error as Error)?.message ?? error}`);
+  }
+
+  const nameSpace = input.workflow.nameSpace || '';
+  const name = input.workflow.name || '';
+  const workflowLabel = `${nameSpace}.${name}${input.workflow.version ? `@${input.workflow.version}` : ''}`;
+  const workflow = dependencies.findWorkflow(nameSpace, name, input.workflow.version || undefined);
+  if (!workflow) return skip(`Workflow ${workflowLabel} is not registered on this server`);
+  const mayExecute = !isHiddenWorkflow(workflow)
+    && await dependencies.mayExecute(workflowAccessResource(workflow), owner.principal);
+  if (!mayExecute) return disable(`The owner may no longer run workflow ${workflowLabel}`);
+
+  if (owner.isWorkflowAdmin) return ALLOW;
+
+  const limits = readClientScheduleLimits(owner.client);
+  if (limits.minIntervalMinutes > 0 && input.lastRunAt) {
+    const sinceLast = minuteOf(input.slot) - minuteOf(new Date(input.lastRunAt));
+    if (sinceLast >= 0 && sinceLast < limits.minIntervalMinutes * 60_000) {
+      return skip(`The previous firing was less than ${limits.minIntervalMinutes} minute(s) ago`);
+    }
+  }
+  const maxConcurrent = Math.min(
+    input.maxConcurrent && input.maxConcurrent > 0 ? input.maxConcurrent : limits.maxConcurrent,
+    limits.maxConcurrent,
+  );
+  const active = await dependencies.countActiveRuns(input, workflow);
+  if (active >= maxConcurrent) {
+    return skip(`${active} run(s) of this schedule are still in progress; the limit is ${maxConcurrent}`);
+  }
+  return ALLOW;
+}
+
+/** Instance statuses that count as in progress: Runnable (0) and Suspended (1). */
+const ACTIVE_STATUSES = [0, 1];
+const ACTIVE_RUN_QUERY_LIMIT = 500;
+
+/** The runner members the default dependencies use. */
+export interface IFiringCheckRunner {
+  getWorkflowByName(nameSpace: string, name: string, version?: string): any;
+}
+
+/**
+ * The runs of a schedule still in progress, from the engine's persistence: the
+ * instances of the workflow in the schedule's client, Runnable or Suspended,
+ * whose origin names the schedule. Without a persistence provider that can be
+ * queried, the scheduler's own in-flight flag is all there is.
+ */
+export function countActiveScheduleRuns(runner: IFiringCheckRunner): IScheduleFiringCheckDependencies['countActiveRuns'] {
+  return async (input, workflow) => {
+    // The runner keeps its provider private; it is read here without changing the runner.
+    const persistence: any = (runner as any)?.persistence;
+    if (!persistence || typeof persistence.queryWorkflowInstances !== 'function') return input.isRunning ? 1 : 0;
+    try {
+      const { instances } = await persistence.queryWorkflowInstances({
+        ...(input.clientKey ? { tenantId: input.clientKey } : {}),
+        workflowDefinitionId: `${workflow.nameSpace}.${workflow.name}@*`,
+        status: ACTIVE_STATUSES,
+        take: ACTIVE_RUN_QUERY_LIMIT,
+      });
+      const ofSchedule = (instances || []).filter((instance: any) => instance?.data?.__origin?.scheduleId === input.scheduleId);
+      return Math.max(ofSchedule.length, input.isRunning ? 1 : 0);
+    } catch (error) {
+      logger.warn(`Schedule ${input.scheduleId}: runs in progress could not be counted (${(error as Error)?.message ?? error})`);
+      return input.isRunning ? 1 : 0;
+    }
+  };
+}
+
+/** The production dependencies, for a runner. */
+export function defaultFiringCheckDependencies(runner: IFiringCheckRunner): IScheduleFiringCheckDependencies {
+  let access: WorkflowAccessService | null = null;
+  return {
+    findWorkflow: (nameSpace, name, version) => runner.getWorkflowByName(nameSpace, name, version),
+    mayExecute: async (resource, principal) => {
+      // The runner's context is only used for the access service's log lines.
+      if (!access) access = new WorkflowAccessService({}, (runner as any)?.context);
+      return access.can('execute', resource, principal);
+    },
+    loadOwner: (input) => loadScheduleOwner(input),
+    countActiveRuns: countActiveScheduleRuns(runner),
+  };
+}
+
+/** The firing check the scheduler uses, bound to its runner (or to other dependencies). */
+export function createScheduleFiringCheck(dependencies: IScheduleFiringCheckDependencies): ScheduleFiringCheck {
+  return (input) => checkScheduleMayFire(input, dependencies);
+}

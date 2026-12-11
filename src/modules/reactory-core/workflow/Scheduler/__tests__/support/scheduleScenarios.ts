@@ -247,6 +247,12 @@ export function describeSchedulerWithStores(title: string, getHarness: () => Sch
 
     const storeFor = () => new MongoScheduleStore({ model: harness.scheduleModel, now: clock.now });
 
+    /** The disable notices schedulers sent (the owner notification and audit are in firingChecks.test.ts). */
+    let disabledNotices: jest.Mock;
+
+    // These scenarios are about the scheduler and the stores, so their firing
+    // check allows everything unless a scenario gives its own; the owner,
+    // membership, permission and limit checks have their own suite.
     const makeScheduler = (
       options: { databaseStore?: IDatabaseScheduleStore | null; firingCheck?: ScheduleFiringCheck; podId?: string } = {},
     ) => {
@@ -254,7 +260,8 @@ export function describeSchedulerWithStores(title: string, getHarness: () => Sch
         fileStore: files,
         databaseStore: options.databaseStore === undefined ? storeFor() : options.databaseStore,
         lockModel: harness.lockModel,
-        firingCheck: options.firingCheck,
+        firingCheck: options.firingCheck || (async () => ({ allow: true as const })),
+        onScheduleDisabled: disabledNotices,
         syncIntervalMs: 0,
         now: clock.now,
         podId: options.podId || `pod-${schedulers.length + 1}`,
@@ -289,6 +296,7 @@ export function describeSchedulerWithStores(title: string, getHarness: () => Sch
       harness = getHarness();
       await harness.reset();
       clock = createClock();
+      disabledNotices = jest.fn(async () => undefined);
       runner = createFakeRunner([
         { nameSpace, name: 'Report', version: '1.0.0' },
         { nameSpace, name: 'Report', version: '1.10.0' },
@@ -590,10 +598,23 @@ export function describeSchedulerWithStores(title: string, getHarness: () => Sch
       expect(held?.task).toBeNull();
       expect(held?.disabledReason).toBe('Owner left the client');
       await expect(scheduler.startSchedule(owned.config.id)).rejects.toThrow(/disabled by the system/);
+      // The owner is told, once, with the reason and nothing from the properties.
+      expect(disabledNotices).toHaveBeenCalledTimes(1);
+      expect(disabledNotices).toHaveBeenCalledWith({
+        scheduleId: owned.config.id,
+        scheduleName: 'Owned',
+        ownerId: owner,
+        clientId: client,
+        clientKey: 'test-client',
+        workflowId: `${nameSpace}.Report`,
+        reason: 'Owner left the client',
+        at: clock.now(),
+      });
 
-      // A refused file schedule is skipped, not disabled.
+      // A refused file schedule is skipped, not disabled, and nobody is notified.
       await fire(scheduler, 'file-a');
       expect(runner.startWorkflow).not.toHaveBeenCalled();
+      expect(disabledNotices).toHaveBeenCalledTimes(1);
       expect(scheduler.getSchedule('file-a')?.task).toBe(fileTask);
       expect(isLive(fileTask)).toBe(true);
     });
