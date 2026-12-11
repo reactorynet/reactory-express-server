@@ -4,6 +4,7 @@
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
+import { RegexBoundError, RegexTester, createBoundedRegexTester, unboundedRegexTester } from '../../policy/BoundedRegex';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
 
 /**
@@ -78,6 +79,13 @@ export interface ValidationStepConfig {
  */
 export class ValidationStep extends BaseYamlStep {
   public readonly stepType = 'validation';
+
+  /**
+   * How patterns are tested. Trusted runs use RegExp directly; a restricted run
+   * gets a tester with length limits, a per-test timeout and a per-step budget
+   * (policy/BoundedRegex.ts), because a slow pattern would stall the server.
+   */
+  private regex: RegexTester = unboundedRegexTester;
   
   /**
    * Execute the validation step
@@ -87,6 +95,7 @@ export class ValidationStep extends BaseYamlStep {
   protected async executeStep(context: StepExecutionContext): Promise<StepExecutionResult> {
     const config = this.config as ValidationStepConfig;
     const failOnError = config.failOnError !== false; // Default to true
+    this.regex = context.trustTier === 'restricted' ? createBoundedRegexTester() : unboundedRegexTester;
     
     // Resolve data templates
     const data = this.resolveDataTemplates(config.data, context);
@@ -263,6 +272,8 @@ export class ValidationStep extends BaseYamlStep {
     try {
       this.validateSchemaProperty(data, schema, '', errors);
     } catch (error) {
+      // A pattern that broke a restricted-run limit fails the step, whatever failOnError says.
+      if (error instanceof RegexBoundError) throw error;
       errors.push(`Schema validation error: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
     
@@ -315,8 +326,7 @@ export class ValidationStep extends BaseYamlStep {
     
     // String pattern
     if (schema.pattern && typeof value === 'string') {
-      const regex = new RegExp(schema.pattern);
-      if (!regex.test(value)) {
+      if (!this.regex.test(schema.pattern, value)) {
         errors.push(`${path || 'root'}: string does not match pattern ${schema.pattern}`);
       }
     }
@@ -373,8 +383,9 @@ export class ValidationStep extends BaseYamlStep {
           const pattern = typeof rule.value === 'string' ? rule.value : String(rule.value ?? '');
           let matches = false;
           try {
-            matches = new RegExp(pattern).test(String(value));
-          } catch {
+            matches = this.regex.test(pattern, String(value));
+          } catch (error) {
+            if (error instanceof RegexBoundError) throw error;
             if (fail(rule, `invalid pattern: ${pattern}`)) return { valid: false, errors };
             break;
           }
@@ -463,8 +474,7 @@ export class ValidationStep extends BaseYamlStep {
       for (const [field, pattern] of Object.entries(rules.patterns)) {
         const value = this.getNestedValue(data, field);
         if (value && typeof value === 'string') {
-          const regex = new RegExp(pattern);
-          if (!regex.test(value)) {
+          if (!this.regex.test(pattern, value)) {
             errors.push(`field '${field}' does not match pattern ${pattern}`);
           }
         }

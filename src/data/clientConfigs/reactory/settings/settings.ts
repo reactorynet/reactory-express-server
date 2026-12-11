@@ -117,6 +117,29 @@ export default [
     },
     roles: ['ADMIN'],
   },
+  // Hosts this client's restricted (user-authored) workflows may reach through
+  // api_call beyond public addresses on default ports. Read by
+  // workflow/YamlFlow/policy/OutboundPolicy.ts; see
+  // docs/ENVIRONMENT_CONFIGURATION.md, "Restricted Workflow Runs".
+  {
+    title: 'Restricted workflow outbound allowlist',
+    name: 'workflow.restricted.outbound',
+    componentFqn: 'core.Setting@1.0.0',
+    formSchema: {
+      type: 'object',
+      title: 'Restricted workflow outbound allowlist',
+      properties: {
+        allowedHosts: {
+          type: 'array',
+          title: 'Allowed hosts',
+          description: 'Host names or addresses, optionally with a port (host:port). Exact match, no wildcards.',
+          items: { type: 'string' },
+        },
+      },
+    },
+    data: { allowedHosts: [] as string[] },
+    roles: ['ADMIN'],
+  },
   // Route exemptions and per-route IP allow-lists. Consumed by the tenant-auth
   // and CORS middleware via src/express/routeAccess.ts.
   RouteAccessSetting,

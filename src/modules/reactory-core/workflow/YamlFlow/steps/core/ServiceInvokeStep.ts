@@ -6,10 +6,18 @@
  *   method:  "methodName"
  *   params:  { ... }              (optional — arguments passed to the method)
  *   outputs: { result: "alias" }  (optional — output mapping)
+ *
+ * In a restricted (user-authored) run, only methods on the allowlist in
+ * policy/ServiceInvokeAllowlist.ts may be called; any other call fails the step
+ * before the service is looked up.
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
+import {
+  ServiceMethodNotAllowedError,
+  isServiceMethodAllowedForRestrictedWorkflows,
+} from '../../policy/ServiceInvokeAllowlist';
 
 export class ServiceInvokeStep extends BaseYamlStep {
   public readonly stepType = 'service_invoke';
@@ -32,6 +40,20 @@ export class ServiceInvokeStep extends BaseYamlStep {
     const resolvedService = this.resolveTemplate(service, context);
     const resolvedMethod = this.resolveTemplate(method, context);
     const resolvedParams = this.resolveParams(params, context);
+
+    if (
+      context.trustTier === 'restricted' &&
+      !isServiceMethodAllowedForRestrictedWorkflows(resolvedService, resolvedMethod)
+    ) {
+      const refusal = new ServiceMethodNotAllowedError(String(resolvedService), String(resolvedMethod));
+      context.logger.error(refusal.message);
+      return {
+        success: false,
+        error: refusal.message,
+        outputs: {},
+        metadata: { service: resolvedService, method: resolvedMethod, code: refusal.code }
+      };
+    }
 
     context.logger.info(`Invoking service ${resolvedService}.${resolvedMethod}`);
 

@@ -5,6 +5,7 @@
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
+import { ENV_RESTRICTED_MAX_DELAY_MS, restrictedMaxDelayMs } from '../../policy/RestrictedLimits';
 
 /**
  * Configuration interface for DelayStep
@@ -38,6 +39,24 @@ export class DelayStep extends BaseYamlStep {
     const config = this.config as DelayStepConfig;
     const duration = this.calculateDuration(config);
     const message = config.message ? this.resolveTemplate(config.message, context) : null;
+
+    // A restricted run holds the timer in this process, so its length is capped.
+    // Over the cap the step fails rather than silently waiting less than asked.
+    if (context.trustTier === 'restricted') {
+      const maxDelay = restrictedMaxDelayMs();
+      if (!(duration <= maxDelay)) {
+        const error =
+          `Delay of ${duration}ms exceeds the ${maxDelay}ms maximum for restricted workflows ` +
+          `(${ENV_RESTRICTED_MAX_DELAY_MS})`;
+        context.logger.error(error);
+        return {
+          success: false,
+          error,
+          outputs: {},
+          metadata: { requestedDelay: duration, maxDelay }
+        };
+      }
+    }
     
     if (message) {
       context.logger.info(`Delaying execution: ${message} (${duration}ms)`);

@@ -225,3 +225,54 @@ A shipped or catalog workflow that declares no roles follows this setting.
 - **Any other value**: `restricted`, with a warning.
 
 A workflow declares roles in its YAML under `metadata.security.roles`, or in its module registration as `roles`. The deployment, cluster sync, archive and purge workflows in `core` ship locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN` and `SYSTEM`, in every version found in the catalog.
+
+---
+
+## 8. Restricted Workflow Runs
+
+A workflow definition is built either `trusted` (module and catalog definitions, and definitions an administrator saved or promoted) or `restricted` (definitions an ordinary user wrote). A restricted run may use only the steps registered as safe, and some of those steps apply extra limits in a restricted run. A trusted run is not affected by anything in this section. The code is in `src/modules/reactory-core/workflow/YamlFlow/policy/`.
+
+### Variables
+
+| Variable | Default | Applies to |
+| --- | --- | --- |
+| `REACTORY_WORKFLOW_OUTBOUND_TIMEOUT_MS` | `30000` | `api_call`: the default and the maximum time for one call, DNS and redirects included. A step's own `timeout` can only lower it. |
+| `REACTORY_WORKFLOW_OUTBOUND_MAX_RESPONSE_BYTES` | `5242880` (5 MiB) | `api_call`: the largest response body accepted. A larger one fails the step. |
+| `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` | `3600000` (1 hour) | `delay`: the longest wait. A longer one fails the step; it is not shortened. |
+| `REACTORY_WORKFLOW_RESTRICTED_REGEX_TIMEOUT_MS` | `100` | `validation`: the longest one pattern test may run. A step's tests share a budget of ten times this value, and at least one second. |
+
+A missing, non-numeric, zero or negative value means the default. Values are read when a step runs, so no restart is needed after a change.
+
+Fixed limits, not configurable: at most 5 redirects per `api_call`; at most 5 retries and 60 seconds between retries for `api_call`; `validation` patterns of at most 1,000 characters, tested against values of at most 100,000 characters.
+
+### Outbound requests (`api_call`)
+
+A restricted `api_call` may use `http` and `https` only, on the default port (80, 443). The host is resolved once and every address in the answer must be public; otherwise the request is refused. The connection goes to the address that was checked, so a second DNS answer cannot redirect it. Redirects are followed one hop at a time and each hop is checked the same way.
+
+Refused for every host: loopback, private (including `100.64.0.0/10` and IPv6 unique-local), link-local, cloud metadata endpoints, unspecified, multicast, and reserved or documentation ranges. IPv4 addresses written inside IPv6 (`::ffff:127.0.0.1`, NAT64, 6to4) are judged by the IPv4 address they contain.
+
+### Client setting `workflow.restricted.outbound`
+
+Hosts a client's restricted workflows may reach beyond the rules above. It is a client setting like any other: stored in the client's `settings`, read with `partner.getSetting`, never created when absent, and absent means an empty list. The `reactory` client ships it with an empty list (`src/data/clientConfigs/reactory/settings/settings.ts`). Settings are part of a client's configuration, and applying the configuration writes them to the stored client, so change the list in the client's configuration rather than only in the database.
+
+```json
+{
+  "name": "workflow.restricted.outbound",
+  "componentFqn": "core.Setting@1.0.0",
+  "data": {
+    "allowedHosts": ["api.internal.example", "reports.internal.example:8443", "10.0.4.12:9000"]
+  },
+  "roles": ["ADMIN"]
+}
+```
+
+- Each entry is a host name or IP address, optionally with a port. IPv6 addresses take brackets when a port is given: `[fd12::1]:8080`.
+- Host names match exactly. There are no wildcards: `example.com` does not cover `api.example.com`.
+- An entry without a port allows any port on that host; an entry with a port allows that port only.
+- A listed host may also resolve to loopback and private addresses. Link-local, metadata, unspecified, multicast and reserved addresses stay refused even for a listed host.
+
+Listing a host lets every user of the client who can author a workflow send requests to it as the server. List only hosts that authenticate their callers themselves.
+
+### Services (`service_invoke`)
+
+A restricted `service_invoke` may call only a service method that the service has opted in from code with `allowServiceMethodForRestrictedWorkflows(serviceId, method)` (`policy/ServiceInvokeAllowlist.ts`). There is no environment variable or setting for this. No method is opted in by default.

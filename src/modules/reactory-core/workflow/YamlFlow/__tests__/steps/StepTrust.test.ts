@@ -59,16 +59,17 @@ const CORE_STEP_TRUST: Record<string, 'safe' | 'privileged'> = {
   search: 'privileged',
   user_lookup: 'privileged',
   user_activity: 'privileged',
-  // Network, services, other workflows.
-  api_call: 'privileged',
-  service_invoke: 'privileged',
+  // Network, services, other workflows. api_call, service_invoke and
+  // invoke_workflow are safe under controls a restricted run applies (WP-21).
+  api_call: 'safe',
+  service_invoke: 'safe',
   graphql: 'privileged',
   graphql_mutate: 'privileged',
   graphql_query: 'privileged',
   grpc: 'privileged',
   email: 'privileged',
   telemetry: 'privileged',
-  invoke_workflow: 'privileged',
+  invoke_workflow: 'safe',
   custom: 'privileged',
 };
 
@@ -92,7 +93,7 @@ describe('step trust on the registry', () => {
   it.each([
     'cli_command', 'python_script', 'file_operation', 'mongo_query', 'mongo_write', 'mysql',
     'postgres', 'mssql', 'grpc', 'cross_instance_variable', 'custom',
-    'service_invoke', 'api_call', 'graphql', 'graphql_query', 'graphql_mutate',
+    'graphql', 'graphql_query', 'graphql_mutate',
   ])('keeps %s privileged', (stepType) => {
     expect(new YamlStepRegistry().getStepTrust(stepType)).toBe('privileged');
   });
