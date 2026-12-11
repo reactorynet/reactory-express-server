@@ -15,6 +15,9 @@
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
+import { mayReadServerEnvironment } from '../../types/StepTrust';
+import { evaluateSafeExpression } from '../../expressions/SafeExpression';
+import { assertForEachWithinLimit } from '../../execution/ExpressionGuard';
 
 export class ForEachStep extends BaseYamlStep {
   public readonly stepType = 'for_each';
@@ -30,7 +33,26 @@ export class ForEachStep extends BaseYamlStep {
 
     // Resolve the items expression
     let items: any[] = [];
-    if (typeof itemsExpr === 'string') {
+    if (!mayReadServerEnvironment(context.trustTier)) {
+      // Restricted: the items expression is interpreted by the safe evaluator with
+      // the names the builder binds for for_each, and the count is bounded. A
+      // refused expression or too many items throws, and the step fails.
+      const resolved = typeof itemsExpr === 'string'
+        ? evaluateSafeExpression(itemsExpr, {
+            input: context.workflowInputs,
+            inputs: context.workflowInputs,
+            variables: context.variables,
+            env: context.env,
+            steps: Object.fromEntries(
+              Object.entries(context.stepResults || {}).map(([id, result]) => [id, (result as any)?.outputs ?? {}]),
+            ),
+            stepResults: context.stepResults,
+            workflow: context.workflow,
+          })
+        : itemsExpr;
+      items = Array.isArray(resolved) ? resolved : [];
+      assertForEachWithinLimit(items, `for_each "${this.id}"`);
+    } else if (typeof itemsExpr === 'string') {
       const resolved = this.resolveTemplate(itemsExpr, context);
       // If resolution returned a string that looks like JSON, parse it
       if (typeof resolved === 'string') {

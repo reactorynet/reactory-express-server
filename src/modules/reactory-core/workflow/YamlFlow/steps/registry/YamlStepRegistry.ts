@@ -424,27 +424,30 @@ export class YamlStepRegistry implements IStepTrustLookup {
       trust: 'safe',
     });
 
-    // ── Privileged: author-supplied code ─────────────────────────────────────
-    // The builder evaluates condition, while and for_each `items` expressions
-    // with `new Function`, and so do ConditionStep and WhileStep. Before marking
-    // any of these safe, both must use an evaluator that cannot reach globals.
+    // ── Branching and loops ──────────────────────────────────────────────────
+    // In a restricted definition the builder, ConditionStep, WhileStep and
+    // ForEachStep evaluate these expressions with the safe evaluator
+    // (expressions/SafeExpression.ts), which interprets an allowlisted
+    // expression over the run's own data and never executes author text, and
+    // both loops are bounded (execution/ExpressionGuard.ts). Trusted
+    // definitions keep `new Function`.
 
     this.registerStep('condition', ConditionStep, {
       description: 'Conditional branching',
       version: '1.0.0',
-      trust: 'privileged',
+      trust: 'safe',
     });
 
     this.registerStep('for_each', ForEachStep, {
       description: 'Iterate over a collection',
       version: '1.0.0',
-      trust: 'privileged',
+      trust: 'safe',
     });
 
     this.registerStep('while', WhileStep, {
       description: 'Loop with condition evaluation',
       version: '1.0.0',
-      trust: 'privileged',
+      trust: 'safe',
     });
 
     // Wait for external event step (workflow-es suspend/resume). The event key

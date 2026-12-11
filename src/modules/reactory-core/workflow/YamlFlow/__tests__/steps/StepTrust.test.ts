@@ -40,10 +40,11 @@ const CORE_STEP_TRUST: Record<string, 'safe' | 'privileged'> = {
   saga: 'safe',
   set_variable: 'safe',
   todo: 'safe',
-  // Author-supplied code (new Function) or another publisher's event payload.
-  condition: 'privileged',
-  for_each: 'privileged',
-  while: 'privileged',
+  // Branching and loops: restricted definitions use the safe evaluator.
+  condition: 'safe',
+  for_each: 'safe',
+  while: 'safe',
+  // Another publisher's event payload.
   wait_event: 'privileged',
   // Shell, file system, scripts.
   cli_command: 'privileged',

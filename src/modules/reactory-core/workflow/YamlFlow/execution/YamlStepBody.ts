@@ -148,7 +148,11 @@ function getOrCreateInstanceManager(
  * Reactory server logger for live operator visibility. Falls back to console
  * when neither is available.
  */
-function makeLogger(context: StepExecutionContext, data: YamlWorkflowData) {
+/**
+ * The logger a step of this instance writes through: the instance log file,
+ * then the server logger. Exported for the builder's restricted expression guard.
+ */
+export function makeLogger(context: StepExecutionContext, data: YamlWorkflowData) {
   const instanceId = (context as any).workflow?.id || data.__workflow?.instanceId;
   const manager = getOrCreateInstanceManager(instanceId, data.__workflow);
   const server = getServerLogger();
