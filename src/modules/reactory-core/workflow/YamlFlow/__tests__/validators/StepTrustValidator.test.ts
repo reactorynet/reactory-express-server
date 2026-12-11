@@ -122,32 +122,37 @@ describe('findStepTrustViolations', () => {
     expect(violations[0]).toMatchObject({ stepId: 'shell', stepType: 'cli_command', reason: 'privileged' });
   });
 
-  // Privileged containers: the container is listed, and so is what it holds.
-  const privilegedContainers: Array<[string, any, string[]]> = [
+  // Branching and loop containers are safe: only the privileged step they hold is listed.
+  const branchingContainers: Array<[string, any, string[]]> = [
     [
       'condition then branch',
       { id: 'check', type: 'condition', config: { condition: 'true', thenSteps: [shell()] } },
-      ['steps[check]', 'steps[check].config.thenSteps[shell]'],
+      ['steps[check].config.thenSteps[shell]'],
     ],
     [
       'condition else branch',
       { id: 'check', type: 'condition', config: { condition: 'true', thenSteps: [note()], elseSteps: [shell()] } },
-      ['steps[check]', 'steps[check].config.elseSteps[shell]'],
+      ['steps[check].config.elseSteps[shell]'],
     ],
     [
       'for_each body',
       { id: 'loop', type: 'for_each', config: { items: [1, 2], steps: [shell()] } },
-      ['steps[loop]', 'steps[loop].config.steps[shell]'],
+      ['steps[loop].config.steps[shell]'],
     ],
     [
       'while body',
       { id: 'spin', type: 'while', config: { condition: 'false', steps: [shell()] } },
-      ['steps[spin]', 'steps[spin].config.steps[shell]'],
+      ['steps[spin].config.steps[shell]'],
     ],
   ];
 
-  it.each(privilegedContainers)('lists both the container and the step nested in a %s', (_label, container, paths) => {
+  it.each(branchingContainers)('lists only the privileged step nested in a %s', (_label, container, paths) => {
     expect(violationsOf([container]).map((v) => v.path)).toEqual(paths);
+  });
+
+  it('still lists wait_event, which stays privileged', () => {
+    const waits = { id: 'wait', type: 'wait_event', config: { eventName: 'go' } };
+    expect(violationsOf([waits]).map((v) => v.path)).toEqual(['steps[wait]']);
   });
 
   it('finds a privileged step several containers deep', () => {
@@ -181,11 +186,11 @@ describe('findStepTrustViolations', () => {
   });
 
   it('lists every privileged step, not just the first', () => {
-    const steps = [shell('one'), note(), { id: 'q', type: 'mongo_query', config: {} }, { id: 's', type: 'service_invoke', config: {} }];
+    const steps = [shell('one'), note(), { id: 'q', type: 'mongo_query', config: {} }, { id: 's', type: 'graphql_query', config: {} }];
     expect(violationsOf(steps).map((v) => `${v.stepId}:${v.stepType}`)).toEqual([
       'one:cli_command',
       'q:mongo_query',
-      's:service_invoke',
+      's:graphql_query',
     ]);
   });
 

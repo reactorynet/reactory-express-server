@@ -117,7 +117,7 @@ describe('every shipped definition, built with the default tier', () => {
 });
 
 describe('a restricted build', () => {
-  it('attaches privileged structural steps as leaves and keeps safe containers structural', () => {
+  it('attaches wait_event as a leaf and interprets every other structural step', () => {
     const def = {
       nameSpace: 'test',
       name: 'restricted-shape',
@@ -139,9 +139,9 @@ describe('a restricted build', () => {
 
     const leaves = leafBindings(engineDefinition(buildYamlWorkflowClass(def, 'restricted')));
     expect(leaves).toEqual([
-      { id: 'gate', type: 'condition', tier: 'restricted' },
-      { id: 'loop', type: 'for_each', tier: 'restricted' },
-      { id: 'spin', type: 'while', tier: 'restricted' },
+      { id: 'then', type: 'log', tier: 'restricted' },
+      { id: 'body', type: 'log', tier: 'restricted' },
+      { id: 'w', type: 'log', tier: 'restricted' },
       { id: 'wait', type: 'wait_event', tier: 'restricted' },
       { id: 'px', type: 'log', tier: 'restricted' },
       { id: 'sx', type: 'cli_command', tier: 'restricted' },

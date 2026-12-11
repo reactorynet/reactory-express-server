@@ -225,3 +225,21 @@ A shipped or catalog workflow that declares no roles follows this setting.
 - **Any other value**: `restricted`, with a warning.
 
 A workflow declares roles in its YAML under `metadata.security.roles`, or in its module registration as `roles`. The deployment, cluster sync, archive and purge workflows in `core` ship locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN` and `SYSTEM`, in every version found in the catalog.
+
+### Loop limits for user-authored workflows (`REACTORY_WORKFLOW_RESTRICTED_MAX_WHILE_ITERATIONS`, `REACTORY_WORKFLOW_RESTRICTED_MAX_FOREACH_ITEMS`)
+
+A workflow an ordinary user wrote is built in the `restricted` tier (see "Step Trust and Workflow Tiers" in `src/modules/reactory-core/workflow/README.md`). Its `while` and `for_each` steps are bounded:
+
+```bash
+# Most iterations of one while loop. Default 1000.
+REACTORY_WORKFLOW_RESTRICTED_MAX_WHILE_ITERATIONS=1000
+# Most items one for_each may iterate over. Default 1000.
+REACTORY_WORKFLOW_RESTRICTED_MAX_FOREACH_ITEMS=1000
+```
+
+- Each value must be a positive whole number. Unset, blank or anything else means the default.
+- A `while` step's own `maxIterations` applies when it is lower than the server limit; a higher one is ignored.
+- The count is per loop: a `while` nested in another loop starts from zero each time the outer loop reaches it.
+- A loop that would pass its limit terminates the run with a recorded reason, such as `Step "poll" (while) failed: while "poll" passed its limit of 1000 iterations`. A `for_each` with too many items is stopped before any item runs.
+- The values are read when a loop is evaluated, so a change applies to runs already in progress after a restart.
+- Trusted workflows (those shipped with the platform and modules, and those a workflow administrator saved or promoted) are not bounded by these settings.

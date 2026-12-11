@@ -347,16 +347,32 @@ private discoverModuleSteps(): void {
 
 ### Step Trust and Workflow Tiers
 
-Every registered step type has a trust level, `safe` or `privileged`, set with the `trust` registration option. A step is `safe` only when it works on the run's own data (inputs, variables, step results, the instance `env`) and cannot reach the file system, a shell, a database, the network, another workflow instance's data or arbitrary server code, and does not evaluate code the author supplied. A step registered without `trust` is `privileged`, so a module's steps stay closed until someone reviews them and registers them with `trust: 'safe'`. The level of each core step, with the reason, is next to its registration in `YamlStepRegistry.registerDefaultSteps()`, and `getStepCatalog()` returns it.
+Every registered step type has a trust level, `safe` or `privileged`, set with the `trust` registration option. A step is `safe` only when it works on the run's own data (inputs, variables, step results, the instance `env`) and cannot reach the file system, a shell, a database, the network, another workflow instance's data or arbitrary server code, and does not evaluate code the author supplied, or when it reaches beyond the run only under controls that a restricted run applies (below). A step registered without `trust` is `privileged`, so a module's steps stay closed until someone reviews them and registers them with `trust: 'safe'`. The level of each core step, with the reason, is next to its registration in `YamlStepRegistry.registerDefaultSteps()`, and `getStepCatalog()` returns it.
 
 Each built YAML definition has a tier, passed as the optional second argument of `buildYamlWorkflowClass(definition, tier)`:
 
 | | `trusted` (default) | `restricted` |
 | --- | --- | --- |
-| Steps | All | Only `safe` steps. A privileged step is refused when reached: the run is terminated with a recorded reason and the step does not execute. A privileged structural step (`condition`, `for_each`, `while`, `wait_event`) is not interpreted, so its expressions and child steps never run. |
+| Steps | All | Only `safe` steps. A privileged step is refused when reached: the run is terminated with a recorded reason and the step does not execute. A privileged structural step (`wait_event`) is not interpreted, so its expressions and child steps never run. |
 | `${env.X}`, `${process.env.X}` | Instance `env`, then the server's `process.env` | Instance `env` only |
+| `condition`, `while`, `for_each` expressions | JavaScript, run with `new Function` | Interpreted by the safe evaluator; see below |
+| `while` iterations, `for_each` items | Not bounded | Bounded; see `docs/ENVIRONMENT_CONFIGURATION.md` |
 
-The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved.
+The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".
+
+#### Expressions in restricted workflows
+
+A restricted definition's `condition`, `while` and `for_each` expressions use the JavaScript expression syntax trusted workflows use, limited to an allowlist. `YamlFlow/expressions/SafeExpression.ts` parses each expression with acorn and interprets the tree; it never executes author text.
+
+- **Names**: `input`, `inputs`, `variables`, `env` (the instance `env`, never `process.env`), `steps`, `step`, `stepResults`, `workflow`, bound as the trusted evaluator at the same place binds them, plus `undefined`.
+- **Values**: string, number, boolean and `null` literals, array literals, property access on plain objects and arrays (own properties only; `a.b`, `a[b]`, `a?.b`), and `length` and indices of strings and arrays.
+- **Operators**: `!`, unary `-` and `+`, `typeof`, `void`; `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `/`, `%`, `**`; `&&`, `||`, `??`; `a ? b : c`.
+- **Calls**: `Number(x)`, `String(x)`, `Boolean(x)`; on strings `includes`, `startsWith`, `endsWith`, `indexOf`, `toLowerCase`, `toUpperCase`, `trim`; on arrays `includes`, `indexOf`.
+- **`${...}` fragments**: `"${steps.check.exists} !== true"` works. Each fragment is parsed as an expression of its own and stands for its value, so no value can change what the expression means.
+- **Refused**: any other name (`process`, `require`, `JSON`, `Math`, ...), any other call, a call through a computed property, functions, assignment, `++`/`--`, `new`, `this`, template literals, object literals, regular expressions, `in`, `instanceof`, `delete`, bitwise operators, comments, and the property names `__proto__`, `constructor` and `prototype` however they are written or computed. Expressions are limited to 1000 characters, 200 parts and 32 levels of nesting.
+- A missing path (`variables.a.b` when `a` is not set) makes the expression `undefined`, as with `new Function`. A refused expression is never read as `false`: the run is terminated with a recorded reason when the step is reached.
+
+`validators/ExpressionSafetyValidator.ts` (`findUnsafeExpressions`) lists every expression in a definition that the evaluator would refuse, with its step id, path and reason, for use when a definition is saved.
 
 ### Built-in Step Types
 

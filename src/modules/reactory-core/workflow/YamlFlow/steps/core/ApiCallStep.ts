@@ -1,11 +1,18 @@
 /**
  * ApiCallStep - Makes HTTP API calls
  * Supports various HTTP methods, headers, authentication, and response processing
+ *
+ * In a restricted (user-authored) run every request goes through the outbound
+ * policy in policy/OutboundPolicy.ts: http and https only, public addresses only
+ * (unless the client allowlist names the host), the connection pinned to the
+ * checked address, redirects re-checked hop by hop, and a timeout and response
+ * size cap. Retries are capped too. Trusted runs use fetch exactly as before.
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
-import safeUrl from '@reactory/server-core/utils/url/safeUrl';
+import { readClientAllowedHosts, restrictedRequest } from '../../policy/OutboundPolicy';
+import { RESTRICTED_API_MAX_RETRIES, RESTRICTED_API_MAX_RETRY_DELAY_MS } from '../../policy/RestrictedLimits';
 /**
  * Configuration interface for ApiCallStep
  */
@@ -88,7 +95,9 @@ export class ApiCallStep extends BaseYamlStep {
     
     const startTime = Date.now();
     let attempt = 0;
-    const maxRetries = resolvedConfig.retry?.maxRetries || 0;
+    const restricted = context.trustTier === 'restricted';
+    const requestedRetries = resolvedConfig.retry?.maxRetries || 0;
+    const maxRetries = restricted ? Math.min(requestedRetries, RESTRICTED_API_MAX_RETRIES) : requestedRetries;
     
     while (attempt <= maxRetries) {
       try {
@@ -132,7 +141,8 @@ export class ApiCallStep extends BaseYamlStep {
         // Check if we should retry
         if (attempt < maxRetries && this.shouldRetry(error, resolvedConfig)) {
           attempt++;
-          const delay = resolvedConfig.retry?.delay || 1000;
+          const requestedDelay = resolvedConfig.retry?.delay || 1000;
+          const delay = restricted ? Math.min(requestedDelay, RESTRICTED_API_MAX_RETRY_DELAY_MS) : requestedDelay;
           context.logger.info(`Retrying API call in ${delay}ms...`);
           await this.delay(delay);
           continue;
@@ -213,6 +223,10 @@ export class ApiCallStep extends BaseYamlStep {
       }
     }
     
+    if (context.trustTier === 'restricted') {
+      return this.makeRestrictedRequest(url, requestOptions, headers, config, context);
+    }
+
     // Set timeout
     if (config.timeout) {
       const controller = new AbortController();
@@ -224,6 +238,37 @@ export class ApiCallStep extends BaseYamlStep {
     return await fetch(url.toString(), requestOptions);
   }
   
+  /**
+   * Make the request under the outbound policy and present the result as a
+   * fetch Response, so response processing is the same for both tiers.
+   */
+  private async makeRestrictedRequest(
+    url: URL,
+    requestOptions: RequestInit,
+    headers: Headers,
+    config: ApiCallStepConfig,
+    context: StepExecutionContext,
+  ): Promise<Response> {
+    const outbound = await restrictedRequest(
+      url.toString(),
+      {
+        method: String(requestOptions.method || 'GET'),
+        headers: Object.fromEntries(headers.entries()),
+        body: typeof requestOptions.body === 'string' ? requestOptions.body : undefined,
+        followRedirects: config.followRedirects !== false,
+        timeoutMs: config.timeout,
+      },
+      { allowedHosts: readClientAllowedHosts(context.reactoryContext) },
+    );
+    // A Response may not carry a body for these statuses.
+    const nullBody = [101, 103, 204, 205, 304].includes(outbound.status) || requestOptions.method === 'HEAD';
+    return new Response(nullBody ? null : outbound.body, {
+      status: outbound.status,
+      statusText: outbound.statusText,
+      headers: outbound.headers,
+    });
+  }
+
   /**
    * Add authentication headers
    * @param headers - Headers object

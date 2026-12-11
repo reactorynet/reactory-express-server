@@ -40,10 +40,11 @@ const CORE_STEP_TRUST: Record<string, 'safe' | 'privileged'> = {
   saga: 'safe',
   set_variable: 'safe',
   todo: 'safe',
-  // Author-supplied code (new Function) or another publisher's event payload.
-  condition: 'privileged',
-  for_each: 'privileged',
-  while: 'privileged',
+  // Branching and loops: restricted definitions use the safe evaluator.
+  condition: 'safe',
+  for_each: 'safe',
+  while: 'safe',
+  // Another publisher's event payload.
   wait_event: 'privileged',
   // Shell, file system, scripts.
   cli_command: 'privileged',
@@ -59,16 +60,17 @@ const CORE_STEP_TRUST: Record<string, 'safe' | 'privileged'> = {
   search: 'privileged',
   user_lookup: 'privileged',
   user_activity: 'privileged',
-  // Network, services, other workflows.
-  api_call: 'privileged',
-  service_invoke: 'privileged',
+  // Network, services, other workflows. api_call, service_invoke and
+  // invoke_workflow are safe under controls a restricted run applies (WP-21).
+  api_call: 'safe',
+  service_invoke: 'safe',
   graphql: 'privileged',
   graphql_mutate: 'privileged',
   graphql_query: 'privileged',
   grpc: 'privileged',
   email: 'privileged',
   telemetry: 'privileged',
-  invoke_workflow: 'privileged',
+  invoke_workflow: 'safe',
   custom: 'privileged',
 };
 
@@ -92,7 +94,7 @@ describe('step trust on the registry', () => {
   it.each([
     'cli_command', 'python_script', 'file_operation', 'mongo_query', 'mongo_write', 'mysql',
     'postgres', 'mssql', 'grpc', 'cross_instance_variable', 'custom',
-    'service_invoke', 'api_call', 'graphql', 'graphql_query', 'graphql_mutate',
+    'graphql', 'graphql_query', 'graphql_mutate',
   ])('keeps %s privileged', (stepType) => {
     expect(new YamlStepRegistry().getStepTrust(stepType)).toBe('privileged');
   });

@@ -48,7 +48,7 @@ export interface StepTrustViolation {
 /** Keys under which a step can hold a list of child steps. */
 const NESTED_STEP_KEYS = ['steps', 'thenSteps', 'elseSteps', 'compensate', 'compensateSteps'];
 
-function asObject(value: unknown): Record<string, any> | null {
+export function asObject(value: unknown): Record<string, any> | null {
   if (typeof value === 'string') {
     try {
       const parsed = JSON.parse(value);
@@ -60,8 +60,11 @@ function asObject(value: unknown): Record<string, any> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : null;
 }
 
-/** Every list of child steps a step holds, with the path to each list. */
-function childStepLists(step: Record<string, any>, stepPath: string): Array<{ list: any[]; path: string }> {
+/**
+ * Every list of child steps a step holds, with the path to each list. Shared
+ * with the expression check (ExpressionSafetyValidator.ts).
+ */
+export function childStepLists(step: Record<string, any>, stepPath: string): Array<{ list: any[]; path: string }> {
   const sources: Array<{ holder: Record<string, any> | null; path: string }> = [
     { holder: step, path: stepPath },
     { holder: asObject(step.config), path: `${stepPath}.config` },
