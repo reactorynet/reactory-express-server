@@ -381,9 +381,12 @@ class WorkflowResolver {
     }
 
     // `/cdn/workflows/...` is NOT in the route-access exemption list, so the
-    // browser's file fetch has to satisfy two gates on its own:
-    //   1. the tenant-auth middleware (a valid client credential), and
-    //   2. the CDN router's passport guard.
+    // browser's file fetch has to satisfy three gates on its own:
+    //   1. the tenant-auth middleware (a valid client credential),
+    //   2. the CDN router's passport guard, and
+    //   3. the CDN's workflow file guards (`serveWorkflowFiles`,
+    //      `serveArchivedWorkflowLog`), which serve a run's log only to a
+    //      signed-in caller who may see that run, the same check as above.
     // A `fetch()` from the PWA cannot attach the headers the GraphQL client
     // normally sends, so the credentials must travel on the URL. Forward the
     // tenant credential the caller already used — the public key is the modern

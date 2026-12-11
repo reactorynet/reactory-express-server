@@ -10,6 +10,11 @@ import {
   isArchivedLogRequest,
   serveArchivedWorkflowLog,
 } from './serveArchivedWorkflowLog';
+import {
+  denyWorkflowsStatic,
+  isWorkflowRunFileRequest,
+  serveWorkflowFiles,
+} from './serveWorkflowFiles';
 
 const router: express.IRouter = express.Router({
   caseSensitive: true,
@@ -18,14 +23,15 @@ const router: express.IRouter = express.Router({
 });
 
 /**
- * Rate limit for archived workflow log downloads.
+ * Rate limit for workflow run files: archived logs, live logs and
+ * browser-automation artifacts.
  *
- * These are the only CDN requests that read, gunzip and send a file on the
- * server's behalf, so they are the only ones that need a ceiling: a client
- * iterating instance ids would otherwise turn a cheap GET into sustained disk +
- * CPU work.
+ * These are the only CDN requests that look up a run and read a file on the
+ * caller's behalf (archived logs are also gunzipped), so they are the only ones
+ * that need a ceiling: a client iterating instance ids would otherwise turn a
+ * cheap GET into sustained database, disk and CPU work.
  *
- * The predicate uses the SAME resolved-path decision as the handler, so an
+ * The predicate uses the SAME resolved-path decisions as the handlers, so an
  * encoded spelling cannot dodge the limiter either. Every other CDN path
  * (themes, fonts, i18n, plugins) is skipped and therefore unaffected.
  */
@@ -34,8 +40,8 @@ const archivedLogLimiter = rateLimit({
   limit: 120,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req: express.Request) => !isArchivedLogRequest(req.path),
-  message: 'Too many archived log requests; retry shortly.',
+  skip: (req: express.Request) => !isArchivedLogRequest(req.path) && !isWorkflowRunFileRequest(req.path),
+  message: 'Too many workflow file requests; retry shortly.',
 });
 
 // [DESKTOP OVERRIDE]: Serve local home folder files if requested via CDN
@@ -63,9 +69,17 @@ router.use('/',
   // authenticated user or refuses; it calls next() for everything else.
   archivedLogLimiter,
   serveArchivedWorkflowLog,
-  // Belt and braces, immediately before static: nothing inside the archive may
-  // ever be served as a static asset, whatever the guard concluded.
+  // The rest of the `workflows` folder (schedules, catalog definitions, live run
+  // logs, browser-automation artifacts, engine state) is not static content
+  // either. Decided on the resolved path like the archive guard: a run's live
+  // log and its artifacts go only to a signed-in caller who may see that run,
+  // and everything else in the folder is a 404 for every caller.
+  serveWorkflowFiles,
+  // Belt and braces, immediately before static: nothing inside the archive, or
+  // anywhere in the `workflows` folder, may ever be served as a static asset,
+  // whatever the guards concluded.
   denyArchivedStatic,
+  denyWorkflowsStatic,
   express.static(process.env.APP_DATA_ROOT));
 
 export default router;

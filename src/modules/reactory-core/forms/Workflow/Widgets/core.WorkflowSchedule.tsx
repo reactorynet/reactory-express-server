@@ -255,8 +255,7 @@ const formDataToCreateInput = (formData: any, workflow: any, properties?: any) =
 /**
  * Converts flat form data to the GraphQL UpdateScheduleInput shape (for update)
  */
-const formDataToUpdateInput = (formData: any, workflow: any, properties?: any) => { 
-  console.log('Form data to update input', formData, properties); 
+const formDataToUpdateInput = (formData: any, workflow: any, properties?: any) => {
   return {
     name: formData.name,
     description: formData.description || undefined,

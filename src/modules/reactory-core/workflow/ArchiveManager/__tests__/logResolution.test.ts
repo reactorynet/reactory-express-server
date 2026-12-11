@@ -32,6 +32,7 @@ import {
   isAuthenticatedUser,
   resolveArchiveDecision,
   serveArchivedWorkflowLog,
+  archivedLogInstanceId,
 } from '../../../../../express/routes/serveArchivedWorkflowLog';
 
 jest.mock('../../../../../logging', () => ({
@@ -281,9 +282,26 @@ describe('serveArchivedWorkflowLog (F3)', () => {
       setTimeout(() => resolve({ state, nextCalled }), 50);
     });
 
-  /** Authenticated by default. Pass `user` explicitly to model a guest. */
-  const run = (requestPath: string, user: any = AUTHENTICATED) =>
-    invoke({ path: requestPath, user });
+  /**
+   * A request context whose workflow service answers whether the caller may see
+   * the run (WP-04). `cdnWorkflowFiles.test.ts` covers that decision with the
+   * real service; here it is a stand-in.
+   */
+  const contextAllowing = (permitted: boolean, seen: string[] = []) => ({
+    getService: () => ({
+      getWorkflowInstanceLogAccess: async (instanceId: string) => {
+        seen.push(instanceId);
+        return { permitted, definitionId: null as string | null };
+      },
+    }),
+  });
+
+  /**
+   * Authenticated, and allowed to see the run, by default. Pass `user`
+   * explicitly to model a guest.
+   */
+  const run = (requestPath: string, user: any = AUTHENTICATED, context: any = contextAllowing(true)) =>
+    invoke({ path: requestPath, user, context });
 
   beforeEach(() => {
     dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-cdn-'));
@@ -452,6 +470,29 @@ describe('serveArchivedWorkflowLog (F3)', () => {
     const { state } = await run(relative, AUTHENTICATED);
     expect(state.status).toBe(200);
     expect(state.body.toString('utf8')).toBe('authenticated log\n');
+  });
+
+  it('404s an authenticated caller who may not see the run, without reading the log', async () => {
+    const relative = '/workflows/archive/core/DemoWorkflow/1.0.0/2026-10/logs/run-3.log.gz';
+    const file = path.join(dataRoot, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, zlib.gzipSync(Buffer.from('not yours\n')));
+
+    const seen: string[] = [];
+    const { state } = await run(relative, AUTHENTICATED, contextAllowing(false, seen));
+    expect(seen).toEqual(['run-3']);
+    expect(state.status).toBe(404);
+    expect(String(state.body)).not.toContain('not yours');
+
+    // No context to ask: refused the same way.
+    const { state: noContext } = await invoke({ path: relative, user: AUTHENTICATED });
+    expect(noContext.status).toBe(404);
+  });
+
+  it('asks about the run a rotated archived segment belongs to', () => {
+    expect(archivedLogInstanceId('/a/logs/run-4.log.gz')).toBe('run-4');
+    expect(archivedLogInstanceId('/a/logs/run-4.2.log.gz')).toBe('run-4');
+    expect(archivedLogInstanceId('/a/logs/6745a1b2c3d4e5f6a7b8c9d0.LOG.GZ')).toBe('6745a1b2c3d4e5f6a7b8c9d0');
   });
 
   it('treats the anonymous user as unauthenticated even without the anon flag', () => {
