@@ -361,12 +361,14 @@ class ReactoryFile {
     const userFilesLoadOptions = {
       limit: 20,
       offset: 0,
-      sortBy: "createdAt",
-      sortOrder: "desc" as const,
       search: "",
       includeFolders: true,
       includeHidden: false,
       ...(params.loadOptions || {}),
+      // getUserFiles always lists by name, ascending; report the order actually
+      // applied rather than echoing a requested one it ignores.
+      sortBy: "name",
+      sortOrder: "asc" as const,
     };
     const userFiles = await fileService.getUserFiles(
       context.user._id.toString(),

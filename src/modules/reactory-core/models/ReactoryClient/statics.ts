@@ -1110,9 +1110,9 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
         results.push(createdUser);
 
         if (telemetry.userCreationCounter) {
+          // No user label: a per-user label adds a series for every user, and an email address does not belong in metrics
           telemetry.userCreationCounter.add(1, {
             clientKey: partner.key,
-            userEmail: email,
           });
         }
       } catch (userError) {
@@ -1122,7 +1122,6 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
           telemetry.userCreationErrorCounter.add(1, {
             clientKey: partner.key,
             errorType: "creation_failed",
-            userEmail: email,
           });
         }
       }

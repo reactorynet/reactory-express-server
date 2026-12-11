@@ -1,3 +1,7 @@
+# Runner: the job reads the runner label from a repository variable, so a mirror
+# or fork can run this workflow on its own runners. With it unset, the job runs
+# on the same GitHub-hosted runner as before.
+#   CI_RUNNER_DOCKER  jobs that build or run container images (default: ubuntu-latest)
 name: Build smoke test
 
 # Exercises the same path bin/bic.sh drives locally: compile the server,
@@ -28,6 +32,10 @@ on:
       - ".github/workflows/build-smoke-test.yml"
   workflow_dispatch: {}
 
+# Every job only reads this repository; the submodule token is minted separately.
+permissions:
+  contents: read
+
 # Optional GitHub App for the private config/reactory submodule (see "Submodule checkout token").
 # Set the SUBMODULE_APP_CLIENT_ID and SUBMODULE_APP_PRIVATE_KEY secrets to enable it.
 env:
@@ -35,8 +43,18 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
     steps:
+      # Hosted runners for private repositories (forks and mirrors) have less disk and
+      # memory than the ones for public repositories. Remove preinstalled SDKs this job never
+      # uses, so the build has room on any of them.
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+
       # GITHUB_TOKEN only reads this repo, so a clone whose config/reactory submodule
       # resolves to a private repo can't check it out with it. When the app secrets
       # are set, mint a read-only token scoped to this repo and the devops submodule;
@@ -63,16 +81,13 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token || github.token }}
           persist-credentials: false
 
-      # Corepack first: setup-node's Yarn cache lookup runs `yarn`, and the
-      # runner's global Yarn 1 refuses this repo's packageManager (yarn@4).
-      - name: Enable Corepack (Yarn 4)
-        run: corepack enable
-
+      # setup-node first: a runner without a preinstalled Node has no `corepack`
+      # until it has run. This job does not use setup-node's Yarn cache.
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
 
-      - name: Enable Corepack for the selected Node
+      - name: Enable Corepack (Yarn 4)
         run: corepack enable
 
       # Core-only: the modules under src/modules are separate repos and absent here, so yarn.lock (written with them) cannot match; resolve afresh.
@@ -109,11 +124,38 @@ jobs:
       - name: Use the sample podman environment
         run: '[ -f config/reactory/.env.podman ] || cp config/reactory/env.podman-sample config/reactory/.env.podman'
 
+      # INCLUDE_ENV=false: an image gets its settings from its runtime environment, so
+      # the resolved .env stays out of the build output, as in a release build.
       - name: Build server
+        env:
+          INCLUDE_ENV: "false"
         run: bin/build.sh reactory podman
 
+      # bin/build.sh stops at the first failed step, but check its output as well: an
+      # archive without app/index.js is an image that cannot start.
+      - name: Check the build output
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAR="build/server/reactory/reactory-server-podman-${VERSION}.tar.gz"
+          test -f "$TAR" || { echo "missing $TAR"; exit 1; }
+          tar -tzf "$TAR" > /tmp/build-contents.txt
+          grep -qx './app/index.js' /tmp/build-contents.txt || { echo "$TAR has no app/index.js"; exit 1; }
+          if grep -qx './.env' /tmp/build-contents.txt; then echo "$TAR contains .env"; exit 1; fi
+          echo "$TAR: $(wc -l < /tmp/build-contents.txt) entries, app/index.js present, no .env"
+
       - name: Build server image
+        env:
+          EXPORT_IMAGE_TAR: "false"
         run: bin/build-image.sh reactory podman
+
+      - name: Check the image has the compiled server
+        run: |
+          set -euo pipefail
+          if command -v podman >/dev/null 2>&1; then RUNTIME=podman; else RUNTIME=docker; fi
+          IMAGE="localhost/reactory/reactory-express-server:$(node -p "require('./package.json').version")"
+          "${RUNTIME}" run --rm "${IMAGE}" sh -c 'test -f app/index.js && test ! -e .env'
+          echo "${IMAGE}: app/index.js present, no .env"
 
       # bin/build-image.sh BUILDS the image but never RUNS it, so a broken entrypoint, a missing
       # file: dependency or an unprovisioned browser is invisible to this workflow.

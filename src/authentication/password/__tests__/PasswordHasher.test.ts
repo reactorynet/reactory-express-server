@@ -91,7 +91,10 @@ describe('PasswordHasher', () => {
     it('fails verification gracefully when hash is tampered', async () => {
       const hashed = await hash(testPassword, 2000);
       const parts = hashed.split('$');
-      parts[4] = 'ff' + parts[4].slice(2); // tamper with hash bytes
+      // Flip every bit of the first hash byte. Overwriting it with a constant did nothing
+      // whenever the random salt produced a hash that already started with that byte.
+      const firstByte = parseInt(parts[4].slice(0, 2), 16) ^ 0xff;
+      parts[4] = firstByte.toString(16).padStart(2, '0') + parts[4].slice(2);
       const tampered = parts.join('$');
 
       const result = await verify(testPassword, tampered);

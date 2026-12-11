@@ -1,6 +1,8 @@
 #!/bin/bash
 # build-image.sh - Build a Reactory Express Server container image.
 # Automatically uses podman if available, falling back to docker.
+# CONTAINER_CMD=docker (or podman) picks one explicitly.
+# EXPORT_IMAGE_TAR=false skips saving the image to a tar file (CI does not need it).
 # Reads the Node.js version from .nvmrc and passes it to the Dockerfile as NODE_VERSION.
 #
 # Usage: bin/build-image.sh [config-id] [env-id] [Dockerfile]
@@ -12,7 +14,12 @@ source ./bin/shared/shell-utils.sh
 check_env_vars
 
 # ── Container runtime detection ───────────────────────────────────────────────
-if has_command podman; then
+if [ -n "${CONTAINER_CMD:-}" ]; then
+  if ! has_command "$CONTAINER_CMD"; then
+    echo "❌ CONTAINER_CMD=$CONTAINER_CMD is not available."
+    exit 1
+  fi
+elif has_command podman; then
   CONTAINER_CMD=podman
 elif has_command docker; then
   CONTAINER_CMD=docker
@@ -107,9 +114,15 @@ fi
 PROGRESS_FLAG="--progress=plain"
 [[ "${VERBOSE_BUILD}" == "false" ]] && PROGRESS_FLAG=""
 
+# podman writes OCI images by default, and the OCI format has no HEALTHCHECK:
+# the Dockerfile's health check would be dropped without a warning.
+FORMAT_FLAG=""
+[[ "$CONTAINER_CMD" == "podman" ]] && FORMAT_FLAG="--format docker"
+
 echo "💿 Building image $IMAGE_TAG"
 $CONTAINER_CMD build \
   $PROGRESS_FLAG \
+  $FORMAT_FLAG \
   --build-arg REACTORY_CONFIG_ID="${REACTORY_CONFIG_ID}" \
   --build-arg REACTORY_ENV_ID="${REACTORY_ENV_ID}" \
   --build-arg BUILD_VERSION="${BUILD_VERSION}" \
@@ -128,12 +141,18 @@ fi
 # ── Verify image is in local store ────────────────────────────────────────────
 # podman-compose requires the image to be findable as localhost/<tag>.
 # Confirm it before proceeding so failures surface here rather than at compose time.
+# `image inspect` works with both podman and docker (`image exists` is podman only).
 LOCAL_TAG="localhost/${IMAGE_TAG}"
-if $CONTAINER_CMD image exists "$LOCAL_TAG" 2>/dev/null || $CONTAINER_CMD image exists "$IMAGE_TAG" 2>/dev/null; then
-  echo "✅ Image registered in local store: $LOCAL_TAG"
+if $CONTAINER_CMD image inspect "$LOCAL_TAG" >/dev/null 2>&1 || $CONTAINER_CMD image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+  echo "✅ Image registered in local store: $IMAGE_TAG"
 else
   echo "❌ Image not found in local store after build — something went wrong"
   exit 1
+fi
+
+if [ "${EXPORT_IMAGE_TAR:-true}" != "true" ]; then
+  echo "ℹ️  EXPORT_IMAGE_TAR=${EXPORT_IMAGE_TAR}: not saving the image to a tar file"
+  exit 0
 fi
 echo "📦 Exporting image $IMAGE_TAG to $TARFILE"
 mkdir -p "$(dirname "$TARFILE")"
