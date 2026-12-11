@@ -256,7 +256,7 @@ A workflow definition is built either `trusted` (module and catalog definitions,
 | --- | --- | --- |
 | `REACTORY_WORKFLOW_OUTBOUND_TIMEOUT_MS` | `30000` | `api_call`: the default and the maximum time for one call, DNS and redirects included. A step's own `timeout` can only lower it. |
 | `REACTORY_WORKFLOW_OUTBOUND_MAX_RESPONSE_BYTES` | `5242880` (5 MiB) | `api_call`: the largest response body accepted. A larger one fails the step. |
-| `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` | `3600000` (1 hour) | `delay`: the longest wait. A longer one fails the step; it is not shortened. |
+| `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` | `2592000000` (30 days) | `delay`: the longest wait. A longer one fails the step; it is not shortened. |
 | `REACTORY_WORKFLOW_RESTRICTED_REGEX_TIMEOUT_MS` | `100` | `validation`: the longest one pattern test may run. A step's tests share a budget of ten times this value, and at least one second. |
 
 A missing, non-numeric, zero or negative value means the default. Values are read when a step runs, so no restart is needed after a change.
@@ -296,3 +296,22 @@ Listing a host lets every user of the client who can author a workflow send requ
 ### Services (`service_invoke`)
 
 A restricted `service_invoke` may call only a service method that the service has opted in from code with `allowServiceMethodForRestrictedWorkflows(serviceId, method)` (`policy/ServiceInvokeAllowlist.ts`). There is no environment variable or setting for this. No method is opted in by default.
+
+---
+
+## 9. Workflow Delays
+
+The `delay` step waits in one of two ways, in trusted and restricted runs alike:
+
+- **Up to the durable threshold**, with a timer in the server process, as it always has. A delay this short keeps its timing to the millisecond, but it is lost if the server stops, and the step then starts its wait again from the beginning.
+- **Above it**, with the workflow engine's durable sleep. The run is suspended, the wake-up time is stored with the instance, and the step finishes on the first engine poll after that time, also after a restart or on another node. A durable delay can be late by up to one poll interval (10 seconds by default).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REACTORY_WORKFLOW_DELAY_DURABLE_THRESHOLD_MS` | `60000` (1 minute) | Delays longer than this sleep in the engine. `0` makes every non-zero delay durable. A missing, non-numeric or negative value means the default. |
+
+The threshold exists because the engine only wakes sleeping runs on its poll tick, so a durable half-second delay would last several seconds.
+
+A timer in the server process cannot wait longer than 2,147,483,647 ms (about 24.8 days). Where the engine cannot suspend a run (the standalone executor used to validate and test definitions), a longer delay fails the step instead of finishing at once.
+
+A run that was in the middle of a delay when this behaviour was deployed was waiting on a timer, so a restart (including the deployment) starts that delay again from the beginning, as before. From then on, a delay above the threshold is stored and survives restarts.

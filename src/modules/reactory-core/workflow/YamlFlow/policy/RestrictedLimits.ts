@@ -7,8 +7,11 @@
  * module. A missing, non-numeric, zero or negative value means the default.
  */
 
-/** Longest a `delay` step may wait in a restricted run: one hour. */
-export const DEFAULT_RESTRICTED_MAX_DELAY_MS = 60 * 60 * 1000;
+/**
+ * Longest a `delay` step may wait in a restricted run: 30 days. A delay that
+ * long sleeps in the engine (see steps/core/DelayStep.ts), not in a timer.
+ */
+export const DEFAULT_RESTRICTED_MAX_DELAY_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Longest one regular expression test may run in a restricted `validation` step. */
 export const DEFAULT_RESTRICTED_REGEX_TIMEOUT_MS = 100;
