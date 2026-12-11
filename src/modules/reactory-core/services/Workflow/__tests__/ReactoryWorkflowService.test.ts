@@ -100,12 +100,23 @@ describe('ReactoryWorkflowService', () => {
     // Reset all mocks
     jest.clearAllMocks();
 
-    // Create mock context
+    // Create mock context: a workflow administrator of one client, who sees
+    // every run of that client (run access itself is covered further down).
     mockContext = {
       log: jest.fn(),
       user: {
-        id: 'test-user-123'
+        id: 'test-user-123',
+        _id: 'test-user-123',
+        email: 'test-user@example.test',
+        memberships: [{
+          clientId: 'c0c0c0c0c0c0c0c0c0c0c0c0', organizationId: null, businessUnitId: null,
+          roles: ['USER', 'WORKFLOW_ADMIN'], enabled: true,
+        }],
       },
+      partner: { _id: 'c0c0c0c0c0c0c0c0c0c0c0c0', key: 'test-client' },
+      getService: (id: string) => (id === WORKFLOW_ACCESS_SERVICE_ID
+        ? new WorkflowAccessService({ findTeamIds: async () => [], findBusinessUnits: async () => [] }, mockContext)
+        : undefined),
       // `archiveWorkflowInstances` carries `@roles(WORKFLOW_ARCHIVE_ROLES)` and
       // the decorator calls `context.hasRole`. Existing tests exercise that
       // method, so the fixture must answer the way a real context does.
@@ -963,7 +974,9 @@ describe('ReactoryWorkflowService', () => {
         'core.TestWorkflow@1.0.0',
         '1.0.0',
         expect.anything(),
-        expect.anything()
+        expect.anything(),
+        undefined,
+        { kind: 'manual' }
       );
     });
   });
@@ -1631,7 +1644,9 @@ describe('ReactoryWorkflowService', () => {
         expect(result).toEqual(mockHistory);
         expect(mockLifecycleManager.getWorkflowHistory).toHaveBeenCalledWith(
           { workflowDefinitionId: 'core.Test@1.0.0' },
-          { page: 1, limit: 10 }
+          { page: 1, limit: 10 },
+          // A workflow administrator: the caller's client, every initiator.
+          { tenantId: 'test-client' }
         );
       });
     });
@@ -1669,7 +1684,7 @@ describe('ReactoryWorkflowService', () => {
         const result = await service.getRecentWorkflowExecutions(10);
 
         expect(result).toEqual(mockRecent);
-        expect(mockLifecycleManager.getRecentWorkflowExecutions).toHaveBeenCalledWith(10);
+        expect(mockLifecycleManager.getRecentWorkflowExecutions).toHaveBeenCalledWith(10, { tenantId: 'test-client' });
       });
 
       it('should use default limit when not provided', async () => {
@@ -1677,7 +1692,7 @@ describe('ReactoryWorkflowService', () => {
 
         await service.getRecentWorkflowExecutions();
 
-        expect(mockLifecycleManager.getRecentWorkflowExecutions).toHaveBeenCalledWith(10);
+        expect(mockLifecycleManager.getRecentWorkflowExecutions).toHaveBeenCalledWith(10, { tenantId: 'test-client' });
       });
     });
   });
@@ -2395,7 +2410,7 @@ describe('ReactoryWorkflowService access to workflow definitions', () => {
 
       expect(instance.id).toBe('instance-1');
       expect(mockRunnerInstance.startWorkflow).toHaveBeenCalledWith(
-        'core.OpenWorkflow@1.0.0', '1.0.0', { input: { a: 1 } }, expect.objectContaining({ user: USER }),
+        'core.OpenWorkflow@1.0.0', '1.0.0', { input: { a: 1 } }, expect.objectContaining({ user: USER }), undefined, { kind: 'manual' },
       );
       await expect(svc.startWorkflow('core.CodeOpen@1.0.0', { input: {} } as any)).resolves.toMatchObject({ id: 'instance-1' });
       await expect(svc.startWorkflowLegacy('OpenWorkflow', { input: {} })).resolves.toBe(true);

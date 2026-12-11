@@ -33,6 +33,10 @@ const INTEGRATION_SUITES = [
     needs: 'a live MongoDB, from WORKFLOW_DEFINITION_STORE_MONGO_URI or else MONGOOSE. It runs the workflow definition store scenarios against the real reactory_workflow_definitions collection, creating its indexes, and deletes only the documents it wrote (by client ids generated for the run).',
   },
   {
+    path: 'src/modules/reactory-core/workflow/LifecycleManager/__tests__/mongoInitiatorQuery.mongo.test.ts',
+    needs: 'a live MongoDB, from WORKFLOW_INSTANCE_SCOPE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-instance-scope-<random>), never the one the URI names, seeds workflow instances through the real workflow-es MongoDB provider, checks the run-list initiator filter and its indexes, and drops that database at the end.',
+  },
+  {
     path: 'src/modules/reactory-core/services/Keychain/__tests__/UserKeychainService.mongo.test.ts',
     needs: 'a live MongoDB, from USER_KEYCHAIN_MONGO_URI or else MONGOOSE. It runs the keychain and rotation scenarios against the real reactory_user_secrets collection, creating its indexes, with keys generated for the run, and deletes only the documents it wrote (by user ids generated for the run). Rotation reads other records but cannot decrypt them, so it never writes them.',
   },

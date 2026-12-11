@@ -206,7 +206,9 @@ describe('WorkflowRunner', () => {
       // M11 — the semantic version reaches the host VERBATIM. The runner used to
       // truncate it to a numeric major (so '1.0.0', '1.2.0' and '1.9.7' all arrived
       // as 1); that shim is gone and minor/patch are now preserved end to end.
-      expect(mockHost.startWorkflow).toHaveBeenCalledWith('test-workflow', '1.0.0', { data: 'test' });
+      // The data also carries the run's identity and origin (runStamp.ts); this
+      // runner's context names no user or client, so the tenant is the engine default.
+      expect(mockHost.startWorkflow).toHaveBeenCalledWith('test-workflow', '1.0.0', expect.objectContaining({ data: 'test' }), undefined);
       expect(result).toEqual(mockResult);
     });
 
@@ -216,7 +218,9 @@ describe('WorkflowRunner', () => {
 
       await workflowRunner.startWorkflow('test-workflow', '1.9.7', { data: 'test' });
 
-      expect(mockHost.startWorkflow).toHaveBeenCalledWith('test-workflow', '1.9.7', { data: 'test' });
+      // The data also carries the run's identity and origin (runStamp.ts); this
+      // runner's context names no user or client, so the tenant is the engine default.
+      expect(mockHost.startWorkflow).toHaveBeenCalledWith('test-workflow', '1.9.7', expect.objectContaining({ data: 'test' }), undefined);
     });
 
     it('should throw error when host not initialized', async () => {

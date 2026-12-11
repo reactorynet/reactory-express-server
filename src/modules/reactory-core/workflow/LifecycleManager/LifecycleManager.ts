@@ -25,6 +25,8 @@ import {
   type IWorkflowSalvageRecord,
 } from '../termination/TerminationReason';
 import { UnresolvedSalvageError } from '../termination/TerminationRecorder';
+import { queryInstancesInScope, type IInstanceListScope } from './instanceScope';
+import { TenantStatsCache } from './tenantStatsCache';
 import {
   WorkflowArchiveService,
   coerceBoolean,
@@ -648,7 +650,8 @@ export class WorkflowLifecycleManager extends EventEmitter {
    */
   public async getWorkflowHistory(
     filter?: IWorkflowHistoryFilter,
-    pagination?: IWorkflowHistoryPagination
+    pagination?: IWorkflowHistoryPagination,
+    scope?: IInstanceListScope | null
   ): Promise<IPaginatedWorkflowHistory> {
     if (!this.persistence) {
       logger.debug('getWorkflowHistory: no persistence provider — returning empty result');
@@ -657,7 +660,9 @@ export class WorkflowLifecycleManager extends EventEmitter {
 
     try {
       const query = buildQuery(filter, pagination);
-      const { instances, total } = await this.persistence.queryWorkflowInstances(query);
+      // A scope limits the list to the caller's client, and to their own runs
+      // when they may see no others (see instanceScope.ts).
+      const { instances, total } = await queryInstancesInScope(this.persistence, query, scope);
 
       const page = pagination?.page ?? 1;
       const limit = pagination?.limit ?? 10;
@@ -750,9 +755,10 @@ export class WorkflowLifecycleManager extends EventEmitter {
    */
   public async getWorkflowHistoryByDefinitionId(
     workflowDefinitionId: string,
-    pagination?: IWorkflowHistoryPagination
+    pagination?: IWorkflowHistoryPagination,
+    scope?: IInstanceListScope | null
   ): Promise<IPaginatedWorkflowHistory> {
-    return this.getWorkflowHistory({ workflowDefinitionId }, pagination);
+    return this.getWorkflowHistory({ workflowDefinitionId }, pagination, scope);
   }
 
   /**
@@ -760,9 +766,10 @@ export class WorkflowLifecycleManager extends EventEmitter {
    */
   public async getWorkflowHistoryByStatus(
     status: WorkflowESStatus | WorkflowESStatus[],
-    pagination?: IWorkflowHistoryPagination
+    pagination?: IWorkflowHistoryPagination,
+    scope?: IInstanceListScope | null
   ): Promise<IPaginatedWorkflowHistory> {
-    return this.getWorkflowHistory({ status }, pagination);
+    return this.getWorkflowHistory({ status }, pagination, scope);
   }
 
   // ── Instance-stats snapshot ────────────────────────────────────────────────
@@ -790,6 +797,8 @@ export class WorkflowLifecycleManager extends EventEmitter {
    * the guard in the `.then` below.
    */
   private statsCacheGeneration: number = 0;
+  /** The same snapshot for one client at a time (`getInstanceStatsSnapshot({ tenantId })`). */
+  private readonly tenantStats = new TenantStatsCache<IInstanceStatsSnapshot>();
 
   /**
    * Snapshot of instance statistics, coalesced and cached.
@@ -800,29 +809,23 @@ export class WorkflowLifecycleManager extends EventEmitter {
    *
    * @param options.maxAgeMs Cache lifetime. Defaults to WORKFLOW_STATS_CACHE_MS
    *   (30000). Pass 0 to bypass the cache read (in-flight coalescing still applies).
+   * @param options.tenantId Count only this client's runs (cached per client).
+   *   Omit for the whole collection.
    */
-  public async getInstanceStatsSnapshot(options?: { maxAgeMs?: number }): Promise<IInstanceStatsSnapshot> {
+  public async getInstanceStatsSnapshot(options?: { maxAgeMs?: number; tenantId?: string }): Promise<IInstanceStatsSnapshot> {
     const configured = Number(process.env.WORKFLOW_STATS_CACHE_MS);
     const defaultMaxAge = Number.isFinite(configured) && configured >= 0 ? configured : 30_000;
     const maxAgeMs = options?.maxAgeMs ?? defaultMaxAge;
-
-    const now = Date.now();
-    if (maxAgeMs > 0 && this.statsSnapshot && (now - this.statsSnapshot.at) < maxAgeMs) {
-      return this.statsSnapshot.value;
-    }
-
-    // Coalesce: a second caller arriving while a scan is running waits for the
-    // same promise instead of starting another aggregation.
-    if (this.statsSnapshotInFlight) {
-      return this.statsSnapshotInFlight;
-    }
+    const tenantId = options?.tenantId || undefined;
 
     const build = async (): Promise<IInstanceStatsSnapshot> => {
       if (!this.persistence) {
         return emptyInstanceStatsSnapshot();
       }
 
-      const stats = await this.persistence.getWorkflowInstanceStats();
+      const stats = tenantId
+        ? await this.persistence.getWorkflowInstanceStats({ tenantId })
+        : await this.persistence.getWorkflowInstanceStats();
 
       // byStatus maps engine WorkflowStatus values:
       // 0=Runnable, 1=Suspended, 2=Complete, 3=Terminated, 4=DeadLettered
@@ -850,6 +853,21 @@ export class WorkflowLifecycleManager extends EventEmitter {
         fetchedAt: new Date(),
       };
     };
+
+    if (tenantId) {
+      return this.tenantStats.get(tenantId, maxAgeMs, build);
+    }
+
+    const now = Date.now();
+    if (maxAgeMs > 0 && this.statsSnapshot && (now - this.statsSnapshot.at) < maxAgeMs) {
+      return this.statsSnapshot.value;
+    }
+
+    // Coalesce: a second caller arriving while a scan is running waits for the
+    // same promise instead of starting another aggregation.
+    if (this.statsSnapshotInFlight) {
+      return this.statsSnapshotInFlight;
+    }
 
     // Capture the generation this scan belongs to. If invalidateInstanceStatsCache()
     // runs while it is in flight (e.g. a retention sweep deleted rows mid-scan), the
@@ -879,6 +897,7 @@ export class WorkflowLifecycleManager extends EventEmitter {
    * pre-delete result when it resolves.
    */
   public invalidateInstanceStatsCache(): void {
+    this.tenantStats.invalidate();
     this.statsSnapshot = null;
     this.statsCacheGeneration += 1;
   }
@@ -886,14 +905,14 @@ export class WorkflowLifecycleManager extends EventEmitter {
   /**
    * Get workflow execution statistics through the active provider.
    */
-  public async getWorkflowExecutionStats(): Promise<IWorkflowExecutionStats> {
+  public async getWorkflowExecutionStats(scope?: { tenantId?: string } | null): Promise<IWorkflowExecutionStats> {
     if (!this.persistence) {
       logger.debug('getWorkflowExecutionStats: no persistence provider — returning zero stats');
       return emptyInstanceStatsSnapshot().stats;
     }
 
     try {
-      const snapshot = await this.getInstanceStatsSnapshot();
+      const snapshot = await this.getInstanceStatsSnapshot(scope?.tenantId ? { tenantId: scope.tenantId } : undefined);
       return snapshot.stats;
     } catch (error) {
       logger.error('Failed to get workflow execution stats', error);
@@ -924,7 +943,8 @@ export class WorkflowLifecycleManager extends EventEmitter {
    */
   public async getWorkflowErrorDetails(
     workflowDefinitionId: string,
-    limit: number = 10
+    limit: number = 10,
+    scope?: IInstanceListScope | null
   ): Promise<Array<{
     instanceId: string;
     createTime: Date;
@@ -945,12 +965,12 @@ export class WorkflowLifecycleManager extends EventEmitter {
     }
 
     try {
-      const { instances } = await this.persistence.queryWorkflowInstances({
+      const { instances } = await queryInstancesInScope(this.persistence, {
         workflowDefinitionId,
         take: limit,
         sortField: 'createTime',
         sortOrder: 'desc',
-      });
+      }, scope);
 
       return instances
         .filter(instance =>
@@ -989,25 +1009,26 @@ export class WorkflowLifecycleManager extends EventEmitter {
    */
   public async searchWorkflowHistory(
     searchTerm: string,
-    pagination?: IWorkflowHistoryPagination
+    pagination?: IWorkflowHistoryPagination,
+    scope?: IInstanceListScope | null
   ): Promise<IPaginatedWorkflowHistory> {
-    return this.getWorkflowHistory({ searchTerm }, pagination);
+    return this.getWorkflowHistory({ searchTerm }, pagination, scope);
   }
 
   /**
    * Get recent workflow executions.
    */
-  public async getRecentWorkflowExecutions(limit: number = 10): Promise<IWorkflowHistoryItem[]> {
+  public async getRecentWorkflowExecutions(limit: number = 10, scope?: IInstanceListScope | null): Promise<IWorkflowHistoryItem[]> {
     if (!this.persistence) {
       return [];
     }
 
     try {
-      const { instances } = await this.persistence.queryWorkflowInstances({
+      const { instances } = await queryInstancesInScope(this.persistence, {
         take: limit,
         sortField: 'createTime',
         sortOrder: 'desc',
-      });
+      }, scope);
 
       return instances.map(transformToHistoryItem);
     } catch (error) {

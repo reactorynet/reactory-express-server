@@ -337,12 +337,15 @@ class WorkflowResolver {
     context: Reactory.Server.IReactoryContext
   ): Promise<string | null> {
     const workflowService = getWorkflowService(context);
-    const instance = await workflowService.getWorkflowHistoryById(params.instanceId);
+    // The service decides whether the caller may have this run's log: a run
+    // they may not see gets no URL, exactly like a run with no log.
+    const logAccess = await workflowService.getWorkflowInstanceLogAccess(params.instanceId);
+    if (!logAccess?.permitted) return null;
     const dataRoot = process.env.REACTORY_DATA || process.env.APP_DATA_ROOT || '';
 
     // workflowDefinitionId format: "namespace.Name@version"; absent once the run
     // has been archived out of the live collection.
-    const defId: string = (instance as any)?.workflowDefinitionId || '';
+    const defId: string = logAccess.definitionId || '';
 
     // One decision, three outcomes: live file, archived file, or genuinely no
     // log. See ArchiveManager/logResolution for why that lives outside this

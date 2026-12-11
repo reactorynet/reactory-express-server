@@ -70,7 +70,10 @@ import {
   WorkflowArchiveFailureError,
   coerceBoolean,
 } from '@reactory/server-modules/reactory-core/workflow/ArchiveManager/WorkflowArchiveService';
-import { IWorkflowInstance, IWorkflowLifecycleStats, WorkflowStatus, WorkflowPriority } from '@reactory/server-modules/reactory-core/workflow/LifecycleManager/LifecycleManager';
+import { IWorkflowInstance, IWorkflowLifecycleStats, WorkflowStatus, WorkflowPriority, emptyInstanceStatsSnapshot } from '@reactory/server-modules/reactory-core/workflow/LifecycleManager/LifecycleManager';
+import { RUN_CONTROL, RUN_READ, WorkflowRunAccess, emptyHistoryPage, runNotFound } from './runAccess';
+import { taskEventTenant } from './taskEventTenant';
+import type { IWorkflowRunOrigin } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/runStamp';
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
 import { IScheduledWorkflow, ISchedulerStats } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
@@ -119,6 +122,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   /** Access decisions for the current context; see `getWorkflowAccess`. */
   private workflowAccess: WorkflowAccessService | null = null;
 
+  /** Access to runs for the current context; see `runAccess`. */
+  private workflowRunAccess: WorkflowRunAccess | null = null;
+
   constructor(props: any, context: Reactory.Server.IReactoryContext) {
     this.props = props;
     this.context = context;    
@@ -153,7 +159,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   }
   
   setExecutionContext(executionContext: Reactory.Server.IReactoryContext): boolean {
-    if (executionContext !== this.context) this.workflowAccess = null;
+    if (executionContext !== this.context) {
+      this.workflowAccess = null;
+      this.workflowRunAccess = null;
+    }
     this.context = executionContext;
     return true;
   }
@@ -186,6 +195,19 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         : new WorkflowAccessService({}, this.context);
     }
     return this.workflowAccess;
+  }
+
+  /**
+   * Access to workflow runs and their history for the current context (see
+   * `runAccess.ts`): a run is for its initiator and for workflow administrators
+   * and operators of its client. A run the caller may not see is answered for
+   * exactly as an unknown one.
+   */
+  private runAccess(): WorkflowRunAccess {
+    if (!this.workflowRunAccess) {
+      this.workflowRunAccess = new WorkflowRunAccess(this.getWorkflowAccess(), this.context);
+    }
+    return this.workflowRunAccess;
   }
 
   /** The registry entries the caller may `permission`, in their original order. */
@@ -503,8 +525,12 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       const lifecycleManager = workflowRunner?.getLifecycleManager();
 
       // ONE provider scan, shared by both halves, coalesced and cached.
+      // Counted over the caller's client only.
+      const statsScope = includeStatistics ? await this.runAccess().listScope() : null;
       const snapshot = includeStatistics
-        ? await lifecycleManager?.getInstanceStatsSnapshot({ maxAgeMs: options?.statsMaxAgeMs })
+        ? (statsScope
+          ? await lifecycleManager?.getInstanceStatsSnapshot({ maxAgeMs: options?.statsMaxAgeMs, tenantId: statsScope.tenantId })
+          : emptyInstanceStatsSnapshot())
         : null;
       const executionStats = snapshot?.stats ?? null;
       // Counts of non-terminated instances with failed execution pointers - these
@@ -1174,6 +1200,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       } else {
         instances = await lifecycleManager?.getAllWorkflowInstances() || [];
       }
+      instances = await this.runAccess().filter(RUN_READ, instances);
       // Apply additional filters
       if (filter) {
         instances = instances.filter((instance: any) => {
@@ -1220,7 +1247,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // In-memory instances (legacy / lifecycle-manager-tracked) win.
       const inMemory = lifecycleManager?.getWorkflowInstance(instanceId);
       if (inMemory) {
-        return inMemory;
+        if (await this.runAccess().can(RUN_READ, inMemory)) return inMemory;
+        throw runNotFound(instanceId);
       }
 
       // Engine instances (every YAML workflow, including ProcessAITicket) are
@@ -1231,7 +1259,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // salvage fields permanently null. Hydrate the persisted instance through
       // the history read path (the one that carries those fields) instead.
       const persisted = await lifecycleManager?.getWorkflowHistoryById(instanceId);
-      if (!persisted) {
+      if (!persisted || !(await this.runAccess().can(RUN_READ, persisted))) {
         throw new Error(`Workflow instance ${instanceId} not found`);
       }
 
@@ -1260,7 +1288,16 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
-  async startWorkflow(workflowId: string, input?: IWorkflowExecutionInput): Promise<IWorkflowInstance> {
+  /**
+   * @param options.origin How the run was started, for server callers that know
+   *   better than `manual` (another workflow passes `{ kind: 'workflow',
+   *   parentInstanceId }`). The run's identity is always this service's context.
+   */
+  async startWorkflow(
+    workflowId: string,
+    input?: IWorkflowExecutionInput,
+    options?: { origin?: IWorkflowRunOrigin },
+  ): Promise<IWorkflowInstance> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
 
@@ -1273,7 +1310,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       await this.assertMayStart(workflowRunner, workflowId, version);
     
       // Pass the full workflow ID (with namespace) to the runner
-      const instanceId = await workflowRunner?.startWorkflow(workflowId, version, input, this.context);
+      const instanceId = await workflowRunner?.startWorkflow(
+        workflowId, version, input, this.context, undefined, options?.origin ?? { kind: 'manual' },
+      );
 
       // Try the lifecycle manager first — populated for YAML workflows.
       const lmInstance = workflowRunner?.getWorkflowInstance(instanceId);
@@ -1305,6 +1344,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async pauseWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
+      await this.runAccess().assertControl(workflowRunner?.getLifecycleManager(), instanceId);
       await workflowRunner?.pauseWorkflowInstance(instanceId);
       
       return {
@@ -1323,6 +1363,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async resumeWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
+      await this.runAccess().assertControl(workflowRunner?.getLifecycleManager(), instanceId);
       await workflowRunner?.resumeWorkflowInstance(instanceId);
       
       return {
@@ -1341,6 +1382,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async cancelWorkflowInstance(instanceId: string, reason?: string): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
+      await this.runAccess().assertControl(workflowRunner?.getLifecycleManager(), instanceId);
       // `reason` is persisted as the instance's termination reason
       // (code: cancelled). Without it a cancelled run was indistinguishable from
       // a crash in the history view. Kept as a one-argument call when no reason is
@@ -1392,6 +1434,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         return { success: false, message: 'worktreePath is required to record salvage' };
       }
       const workflowRunner = await this.getWorkflowRunner();
+      await this.runAccess().assertControl(workflowRunner?.getLifecycleManager(), instanceId);
       const record = await workflowRunner?.recordWorktreeSalvage(instanceId, input);
       if (!record) {
         return { success: false, message: `Could not record salvage for instance ${instanceId}` };
@@ -1425,6 +1468,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   ): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
+      await this.runAccess().assertControl(workflowRunner?.getLifecycleManager(), instanceId);
       const record = await workflowRunner?.acknowledgeWorktreeSalvage(instanceId, input);
       if (!record) {
         return { success: false, message: `No salvage record found for instance ${instanceId}` };
@@ -1468,7 +1512,17 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         return { success: false, message: 'publishWorkflowEvent requires both eventName and eventKey' };
       }
       const workflowRunner = await this.getWorkflowRunner();
-      const effectiveTenant = tenantId || (this.context?.partner as any)?.key || undefined;
+      // A task's own user completing it publishes into the task's run, wherever
+      // that run belongs (see taskEventTenant.ts).
+      const taskTenant = tenantId
+        ? null
+        : await taskEventTenant(this.context, eventName, eventKey, workflowRunner?.getLifecycleManager());
+      const effectiveTenant = tenantId || taskTenant || (this.context?.partner as any)?.key || undefined;
+      // Otherwise an event wakes the steps waiting on it in one tenant: the
+      // caller's own client, unless they hold a platform role.
+      if (!taskTenant && !(await this.runAccess().mayPublishTo(effectiveTenant))) {
+        return { success: false, message: 'Failed to publish event: events can be published only to your own client' };
+      }
       await workflowRunner?.publishEvent(eventName, eventKey, eventData ?? {}, undefined, effectiveTenant);
       return {
         success: true,
@@ -1487,8 +1541,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     stepId?: string
   ): Promise<IWorkflowOperationResult> {
     try {
+      // getWorkflowHistoryById answers null for a run the caller may not see.
       const instance = await this.getWorkflowHistoryById(instanceId);
-      if (!instance) {
+      if (!instance || !(await this.runAccess().can(RUN_CONTROL, instance))) {
         return { success: false, message: `Workflow instance not found: ${instanceId}` };
       }
 
@@ -1559,8 +1614,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
+      const scope = await this.runAccess().listScope();
+      if (!scope) return emptyHistoryPage(pagination);
       
-      return await lifecycleManager.getWorkflowHistory(filter, pagination);
+      return await lifecycleManager.getWorkflowHistory(filter, pagination, scope);
     } catch (error) {
       this.context.log('Error getting workflow history', { error, filter, pagination }, 'error');
       throw error;
@@ -1577,7 +1634,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
       
-      return await lifecycleManager.getWorkflowHistoryById(instanceId);
+      const run = await lifecycleManager.getWorkflowHistoryById(instanceId);
+      // A run the caller may not see is answered for as an unknown one.
+      return run && (await this.runAccess().can(RUN_READ, run)) ? run : null;
     } catch (error) {
       this.context.log('Error getting workflow history by ID', { error, instanceId }, 'error');
       throw error;
@@ -1597,8 +1656,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
+      const scope = await this.runAccess().listScope();
+      if (!scope) return emptyHistoryPage(pagination);
       
-      return await lifecycleManager.getWorkflowHistoryByDefinitionId(workflowDefinitionId, pagination);
+      return await lifecycleManager.getWorkflowHistoryByDefinitionId(workflowDefinitionId, pagination, scope);
     } catch (error) {
       this.context.log('Error getting workflow history by definition ID', { error, workflowDefinitionId }, 'error');
       throw error;
@@ -1618,8 +1679,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
+      const scope = await this.runAccess().listScope();
+      if (!scope) return emptyHistoryPage(pagination);
       
-      return await lifecycleManager.getWorkflowHistoryByStatus(status, pagination);
+      return await lifecycleManager.getWorkflowHistoryByStatus(status, pagination, scope);
     } catch (error) {
       this.context.log('Error getting workflow history by status', { error, status }, 'error');
       throw error;
@@ -1634,8 +1697,11 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
+      // Counted over the caller's client only.
+      const scope = await this.runAccess().listScope();
+      if (!scope) return emptyInstanceStatsSnapshot().stats;
       
-      return await lifecycleManager.getWorkflowExecutionStats();
+      return await lifecycleManager.getWorkflowExecutionStats({ tenantId: scope.tenantId });
     } catch (error) {
       this.context.log('Error getting workflow execution stats', { error }, 'error');
       throw error;
@@ -1655,8 +1721,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
+      const scope = await this.runAccess().listScope();
+      if (!scope) return emptyHistoryPage(pagination);
       
-      return await lifecycleManager.searchWorkflowHistory(searchTerm, pagination);
+      return await lifecycleManager.searchWorkflowHistory(searchTerm, pagination, scope);
     } catch (error) {
       this.context.log('Error searching workflow history', { error, searchTerm }, 'error');
       throw error;
@@ -1672,8 +1740,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const lifecycleManager = workflowRunner?.getLifecycleManager();
+      const scope = await this.runAccess().listScope();
+      if (!scope) return [];
       
-      return await lifecycleManager.getRecentWorkflowExecutions(limit);
+      return await lifecycleManager.getRecentWorkflowExecutions(limit, scope);
     } catch (error) {
       this.context.log('Error getting recent workflow executions', { error, limit }, 'error');
       throw error;
@@ -2394,11 +2464,32 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
+  /**
+   * Whether the caller may have the log of a run, and the run's definition id
+   * (needed to find the live log file). A run in the live collection is checked
+   * like any read. A run that is not there (archived, or unknown) can no longer
+   * be attributed to its initiator here, so only those who see every run of
+   * their client get its log.
+   */
+  async getWorkflowInstanceLogAccess(instanceId: string): Promise<{ permitted: boolean; definitionId: string | null }> {
+    const workflowRunner = await this.getWorkflowRunner();
+    const run = await workflowRunner?.getLifecycleManager()?.getWorkflowHistoryById(instanceId);
+    if (run) {
+      return { permitted: await this.runAccess().can(RUN_READ, run), definitionId: run.workflowDefinitionId || null };
+    }
+    return { permitted: await this.runAccess().seesAllClientRuns(), definitionId: null };
+  }
+
   // Legacy Support
   async getWorkflowStatus(workflowId: string): Promise<IWorkflowStatusResponse> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      const workflow = workflowRunner?.getWorkflowWithId(workflowId);
+      const registered = workflowRunner?.getWorkflowWithId(workflowId);
+      // A workflow the caller may not view is reported exactly like an unknown
+      // one, and only the runs the caller may see are listed.
+      const viewable = !registered || (await this.isPermitted('view', registered as any));
+      if (!viewable) return this.unknownWorkflowStatus(workflowRunner, workflowId);
+      const workflow = registered;
             
       let status: IWorkflowStatusResponse = {
         status: 'INACTIVE',
@@ -2415,7 +2506,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         // threw "Cannot read properties of null (reading 'version')" instead of
         // reporting it as INACTIVE.
         configuration: workflowRunner?.getConfiguration(workflowId, workflow?.version),
-        instances: workflowRunner?.getAllWorkflowInstances().filter((instance: IWorkflowInstance) => instance.workflowId === workflowId),
+        instances: await this.runAccess().filter(
+          RUN_READ,
+          (workflowRunner?.getAllWorkflowInstances() || []).filter((instance: IWorkflowInstance) => instance.workflowId === workflowId),
+        ),
         dependencies: workflow?.dependencies || [],
         schedules: await this.getWorkflowSchedulesForWorkflowId(workflowId) || []
       };
@@ -2448,6 +2542,19 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
+  /** What `getWorkflowStatus` answers for a workflow that is not registered. */
+  private unknownWorkflowStatus(workflowRunner: WorkflowRunner, workflowId: string): IWorkflowStatusResponse {
+    return {
+      status: 'INACTIVE',
+      errors: [],
+      statistics: { totalExecutions: 0, successfulExecutions: 0, failedExecutions: 0, averageExecutionTime: 0 },
+      configuration: workflowRunner?.getConfiguration(workflowId, undefined),
+      instances: [],
+      dependencies: [],
+      schedules: [],
+    } as IWorkflowStatusResponse;
+  }
+
   async startWorkflowLegacy(name: string, data: any): Promise<boolean> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
@@ -2472,8 +2579,17 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       const workflowRunner = await this.getWorkflowRunner();
       const errors: Array<{ message: string; code: string; stack?: string }> = [];
 
-      // 1. Get ErrorHandler in-memory stats (captures startWorkflow-level failures)
-      const errorStats = workflowRunner?.getAllErrorStats();
+      // A workflow the caller may not view has no errors to report, as if unknown.
+      const registered = workflowRunner?.getWorkflowWithId(workflowId);
+      if (registered && !(await this.isPermitted('view', registered as any))) return errors;
+      const runs = this.runAccess();
+      const scope = await runs.listScope();
+      if (!scope) return errors;
+
+      // 1. Get ErrorHandler in-memory stats (captures startWorkflow-level failures).
+      // They are counted across every run of the workflow, so only those who see
+      // every run of their client get them.
+      const errorStats = (await runs.seesAllClientRuns()) ? workflowRunner?.getAllErrorStats() : null;
       if (errorStats) {
         const stats = errorStats.get(workflowId);
         if (stats) {
@@ -2488,7 +2604,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // 2. Get execution history step-level failures from MongoDB
       const lifecycleManager = workflowRunner?.getLifecycleManager();
       if (lifecycleManager) {
-        const errorDetails = await lifecycleManager.getWorkflowErrorDetails(workflowId, 10);
+        const errorDetails = await lifecycleManager.getWorkflowErrorDetails(workflowId, 10, scope);
         for (const detail of errorDetails) {
           for (const step of detail.failedSteps) {
             const errorMessage = step.persistenceData?.message 

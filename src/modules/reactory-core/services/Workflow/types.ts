@@ -573,7 +573,11 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   // Workflow Instances (in-memory)
   getWorkflowInstances(filter?: IInstanceFilterInput, pagination?: IPaginationInput): Promise<IPaginatedInstances>;
   getWorkflowInstance(instanceId: string): Promise<IWorkflowInstance>;
-  startWorkflow(workflowId: string, input?: IWorkflowExecutionInput): Promise<IWorkflowInstance>;
+  startWorkflow(
+    workflowId: string,
+    input?: IWorkflowExecutionInput,
+    options?: { origin?: import('@reactory/server-modules/reactory-core/workflow/WorkflowRunner/runStamp').IWorkflowRunOrigin },
+  ): Promise<IWorkflowInstance>;
   pauseWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult>;
   resumeWorkflowInstance(instanceId: string): Promise<IWorkflowOperationResult>;
   /**
@@ -641,6 +645,8 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
     pagination?: IWorkflowHistoryPagination
   ): Promise<IPaginatedWorkflowHistory>;
   getWorkflowHistoryById(instanceId: string): Promise<IWorkflowHistoryItem | null>;
+  /** Whether the caller may have the run's log, and its definition id when the run is live. */
+  getWorkflowInstanceLogAccess(instanceId: string): Promise<{ permitted: boolean; definitionId: string | null }>;
   getWorkflowHistoryByDefinitionId(
     workflowDefinitionId: string,
     pagination?: IWorkflowHistoryPagination
