@@ -121,28 +121,6 @@ export class SecurityManager extends EventEmitter {
   }
 
   /**
-   * Retired: always denies.
-   *
-   * Who may see, start and control a workflow is decided by
-   * `core.WorkflowAccessService@1.0.0`, which `ReactoryWorkflowService` asks
-   * on every door (GraphQL, REST, CLI). This method never had a caller and
-   * decided from sample data; it is kept, denying, only because
-   * `WorkflowRunner.checkWorkflowPermission` still delegates to it.
-   */
-  public async checkWorkflowPermission(
-    userId: string,
-    workflowId: string,
-    version: string,
-    action: string = 'execute'
-  ): Promise<boolean> {
-    logger.warn(
-      `SecurityManager.checkWorkflowPermission is retired and denies (${action} ${workflowId}@${version}); ` +
-      'use core.WorkflowAccessService through ReactoryWorkflowService'
-    );
-    return false;
-  }
-
-  /**
    * Validate and sanitize input data
    */
   public validateInput(data: any, schema?: Record<string, any>): IInputValidationResult {
@@ -431,7 +409,7 @@ export class SecurityManager extends EventEmitter {
       authenticatedRequests: this.auditLog.filter(log => log.success).length,
       unauthorizedAttempts: this.auditLog.filter(log => !log.success).length,
       permissionDenials: this.auditLog.filter(log => log.details.result === 'denied').length,
-      // Workflow permissions are no longer kept here (see checkWorkflowPermission).
+      // Workflow permissions are decided by core.WorkflowAccessService, not here.
       activePermissions: [],
       securityEvents: this.securityEvents,     
     };

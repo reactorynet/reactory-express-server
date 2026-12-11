@@ -5,11 +5,16 @@
  * reads or starts a registered workflow. This file describes a registry entry
  * as the resource that service evaluates. It loads nothing from the database.
  *
- * Every workflow in the registry today is platform-owned: it has no owner, and
- * its origin is `module` (declared by a module) or `catalog` (found in the
- * catalog, saved by the designer, or registered by a tool).
+ * A platform-owned workflow has no owner, and its origin is `module`
+ * (declared by a module) or `catalog` (found in the catalog, saved by the
+ * designer, or registered by a tool). A user-owned workflow (origin `user`)
+ * was loaded by the runner from the definition store (WP-31); its access
+ * description comes from the fields the runner put on its registry entry:
+ * the owner, its single client as the hard boundary, private or shared, and
+ * the locks and people it is shared with. Nothing in its YAML adds to that,
+ * and the platform default never applies to it.
  *
- * Its role lock is the union of:
+ * A platform workflow's role lock is the union of:
  * - the registration's `roles`;
  * - the YAML's `metadata.security.roles`;
  * - the shipped lock for privileged platform workflows (`shippedWorkflowRoles`):
@@ -31,17 +36,24 @@
  *
  * When the dev workflows are turned off (`REACTORY_DEV_WORKFLOWS`), every
  * workflow in the `reactory-dev` namespace is hidden: the service answers as
- * if it were not registered, for every caller.
+ * if it were not registered, for every caller. So is a user-owned version
+ * that was disabled or deleted after the runner registered it.
  */
 import { readFileSync, statSync } from 'fs';
 import yaml from 'js-yaml';
 import { yamlSecurityRoles } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/YamlToWorkflow';
 import { compareDefinitionVersions } from '@reactory/server-modules/reactory-core/workflow/definitions/versions';
 import { devWorkflowsEnabled, isDevWorkflowNameSpace } from '@reactory/server-modules/reactory-core/workflows/dev/devWorkflowsFlag';
-import type { IWorkflowAccessResource, WorkflowOrigin } from '@reactory/server-modules/reactory-core/workflow/access/types';
+import type { IWorkflowAccess, IWorkflowAccessResource, WorkflowOrigin } from '@reactory/server-modules/reactory-core/workflow/access/types';
+import {
+  isRetiredWorkflowEntry,
+  isUserOwnedWorkflowEntry,
+  looksUserOwnedWorkflowEntry,
+  type IUserOwnedWorkflowFields,
+} from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowEntry';
 
 /** The fields of a registry entry that access depends on. */
-export interface IRegisteredWorkflowEntry {
+export interface IRegisteredWorkflowEntry extends IUserOwnedWorkflowFields {
   nameSpace: string;
   name: string;
   version: string;
@@ -89,9 +101,14 @@ const MODULE_CATEGORY = 'workflow';
 export const registeredWorkflowId = (workflow: Pick<IRegisteredWorkflowEntry, 'nameSpace' | 'name' | 'version'>): string =>
   `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
 
-/** `module` for a module-declared workflow, `catalog` for everything else in the registry. */
-export const workflowOriginOf = (workflow: Pick<IRegisteredWorkflowEntry, 'category'>): WorkflowOrigin =>
-  (workflow?.category === MODULE_CATEGORY ? 'module' : 'catalog');
+/**
+ * `user` for a definition the runner loaded from the definition store,
+ * `module` for a module-declared workflow, `catalog` for everything else.
+ */
+export const workflowOriginOf = (workflow: Pick<IRegisteredWorkflowEntry, 'category' | 'origin'>): WorkflowOrigin => {
+  if (isUserOwnedWorkflowEntry(workflow as any)) return 'user';
+  return workflow?.category === MODULE_CATEGORY ? 'module' : 'catalog';
+};
 
 /** The roles every version of a privileged shipped workflow carries at least. */
 export const shippedWorkflowRoles = (nameSpace: string, name: string): readonly string[] => {
@@ -166,6 +183,10 @@ export interface IRegisteredWorkflowSecurity {
 
 /** The role lock of a registry entry. */
 export const registeredWorkflowSecurity = (workflow: IRegisteredWorkflowEntry): IRegisteredWorkflowSecurity => {
+  // A user-owned entry is described by its access block alone.
+  if (isUserOwnedWorkflowEntry(workflow as any)) {
+    return { known: true, roles: roleList(workflow.access?.roles) };
+  }
   const roles = new Set<string>([
     ...roleList(workflow.roles),
     ...shippedWorkflowRoles(workflow.nameSpace, workflow.name),
@@ -185,8 +206,47 @@ export const registeredWorkflowSecurity = (workflow: IRegisteredWorkflowEntry): 
 };
 
 /**
+ * A client key that no client has. Stands in for the client of a user-owned
+ * entry that names none, so the client boundary refuses everyone rather than
+ * disappearing.
+ */
+const NO_CLIENT = '\u0000no-client';
+
+const idList = (value: unknown): string[] => (Array.isArray(value)
+  ? value
+    .filter((item) => item !== undefined && item !== null)
+    .map((item) => String(item).trim())
+    .filter((item) => item.length > 0)
+  : []);
+
+/**
+ * The access block of a user-owned entry: the owner and client come from the
+ * entry's own fields (which the runner set from the stored document's owner
+ * and client), the visibility, locks and people from its `access` field.
+ * Anything else the stored block says, such as another owner or more
+ * clients, is ignored.
+ */
+export const userWorkflowAccess = (workflow: IRegisteredWorkflowEntry): IWorkflowAccess => {
+  const stored: Partial<IWorkflowAccess> = workflow.access && typeof workflow.access === 'object' ? workflow.access : {};
+  const client = [workflow.clientKey, workflow.clientId]
+    .map((value) => (value === undefined || value === null ? '' : String(value).trim()))
+    .find((value) => value.length > 0);
+  return {
+    ownerId: workflow.ownerId ? String(workflow.ownerId) : null,
+    clients: [client || NO_CLIENT],
+    visibility: stored.visibility === 'shared' ? 'shared' : 'private',
+    roles: roleList(stored.roles),
+    organizations: idList(stored.organizations),
+    businessUnits: idList(stored.businessUnits),
+    users: idList(stored.users),
+    teams: idList(stored.teams),
+  };
+};
+
+/**
  * The resource `core.WorkflowAccessService` evaluates for a registry entry.
  *
+ * - User-owned: the entry's access block (`userWorkflowAccess`).
  * - Roles unknown: limited to workflow administrators.
  * - Roles set: a role lock.
  * - No roles: no access block, so the platform default applies.
@@ -194,6 +254,9 @@ export const registeredWorkflowSecurity = (workflow: IRegisteredWorkflowEntry): 
 export const workflowAccessResource = (workflow: IRegisteredWorkflowEntry): IWorkflowAccessResource => {
   const id = registeredWorkflowId(workflow);
   const origin = workflowOriginOf(workflow);
+  if (origin === 'user') {
+    return { kind: 'workflow', id, origin, access: userWorkflowAccess(workflow) };
+  }
   const security = registeredWorkflowSecurity(workflow);
   if (!security.known) {
     return { kind: 'workflow', id, origin, access: { visibility: 'private' } };
@@ -216,25 +279,47 @@ export const unregisteredWorkflowResource = (workflowId: string): IWorkflowAcces
   access: { visibility: 'private' },
 });
 
-/** Whether the entry is hidden from every caller: a dev workflow while they are turned off. */
-export const isHiddenWorkflow = (workflow: Pick<IRegisteredWorkflowEntry, 'nameSpace'> | null | undefined): boolean =>
-  !!workflow && isDevWorkflowNameSpace(workflow.nameSpace) && !devWorkflowsEnabled();
+/**
+ * Whether the entry is hidden from every caller: a dev workflow while they are
+ * turned off, or a user-owned version that was disabled or deleted.
+ */
+export const isHiddenWorkflow = (
+  workflow: (Pick<IRegisteredWorkflowEntry, 'nameSpace'> & Partial<IRegisteredWorkflowEntry>) | null | undefined,
+): boolean => {
+  if (!workflow) return false;
+  if (isRetiredWorkflowEntry(workflow)) return true;
+  return isDevWorkflowNameSpace(workflow.nameSpace) && !devWorkflowsEnabled();
+};
+
+/**
+ * Whether a start of `workflowId` means this entry, as `WorkflowRunner.startWorkflow`
+ * matches: by `nameSpace.name@version`, or by bare `name`. A user-owned entry
+ * is matched by its full id only, so a bare name never reaches a user's
+ * workflow (two users may pick the same name, and a platform workflow may
+ * share it).
+ */
+export const matchesStartId = (workflow: IRegisteredWorkflowEntry | null | undefined, workflowId: string): boolean => {
+  if (!workflow) return false;
+  if (registeredWorkflowId(workflow) === workflowId) return true;
+  return workflow.name === workflowId && !looksUserOwnedWorkflowEntry(workflow as any);
+};
 
 /**
  * The registry entry `WorkflowRunner.startWorkflow` will start for `workflowId`:
- * the first whose `nameSpace.name@version` or bare `name` equals it, as the
- * runner matches. Failing that, a code workflow whose class id equals it,
- * which the engine starts by that id.
+ * the first that `matchesStartId`, as the runner matches. Failing that, a
+ * code workflow whose class id equals it, which the engine starts by that id.
  */
 export const findStartTarget = <T extends IRegisteredWorkflowEntry>(workflows: T[], workflowId: string): T | undefined => {
   const list = Array.isArray(workflows) ? workflows : [];
-  return list.find((workflow) => registeredWorkflowId(workflow) === workflowId || workflow.name === workflowId)
+  return list.find((workflow) => matchesStartId(workflow, workflowId))
     ?? list.find((workflow) => !!workflow?.component && workflow.component.id === workflowId);
 };
 
 /**
  * The entry for `nameSpace.name`: the exact version when one is given,
  * otherwise the newest, as `WorkflowRunner.getWorkflowByName` picks it.
+ * A retired (disabled or deleted) user-owned version is never picked, so a
+ * lookup by name falls back to the newest version still published.
  */
 export const selectWorkflowByName = <T extends IRegisteredWorkflowEntry>(
   workflows: T[],
@@ -243,7 +328,7 @@ export const selectWorkflowByName = <T extends IRegisteredWorkflowEntry>(
   version?: string,
 ): T | undefined => {
   const matches = (Array.isArray(workflows) ? workflows : [])
-    .filter((workflow) => workflow.nameSpace === nameSpace && workflow.name === name);
+    .filter((workflow) => workflow.nameSpace === nameSpace && workflow.name === name && !isRetiredWorkflowEntry(workflow as any));
   if (matches.length === 0) return undefined;
   if (version) return matches.find((workflow) => workflow.version === version);
   return matches.reduce((newest, candidate) =>

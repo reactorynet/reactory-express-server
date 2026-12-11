@@ -53,6 +53,17 @@ import { resolveIdentityOverride, userIdOf } from '../YamlFlow/execution/Workflo
 import { finalizeInstanceIfTerminal } from '../YamlFlow/execution/YamlStepBody';
 import { buildRunIdentity, resolveCodeRunOverride, resolveRunOrigin, runTenantId, stampRunData, RUN_ORIGIN_KEY, type IWorkflowRunOrigin } from './runStamp';
 import { busStartTarget } from './busStart';
+import { matchesStartId, workflowNotRegisteredError } from '../../services/Workflow/workflowAccess';
+import {
+  UserWorkflowDefinitions,
+  type UserWorkflowDefinitionsOptions,
+} from '../definitions/UserWorkflowDefinitions';
+import {
+  isRetiredWorkflowEntry,
+  workflowBuildTier,
+  type IUserOwnedWorkflowFields,
+} from '../definitions/userWorkflowEntry';
+import { assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
 import {
   WorkflowInstanceLifecycleRecorder,
   type ISalvageRecordInput,
@@ -146,7 +157,12 @@ export const compareWorkflowVersions = (a: string, b: string): number => {
  */
 export type WorkflowType = 'YAML' | 'CODE';
 
-export interface IWorkflow {
+/**
+ * A registry entry. A user-owned definition loaded from the definition store
+ * also carries the fields of `IUserOwnedWorkflowFields` (origin `user`, owner,
+ * client, sharing settings, retirement); see `workflow/definitions/`.
+ */
+export interface IWorkflow extends IUserOwnedWorkflowFields {
   nameSpace: string;
   name: string;
   version: string;
@@ -191,6 +207,11 @@ export interface IWorkflowState {
 
 export interface IWorkflowRunnerProps {
   workflows?: IWorkflow[];
+  /**
+   * User-owned definitions from the definition store (WP-31). Options for
+   * `UserWorkflowDefinitions`; `null` turns them off.
+   */
+  userDefinitions?: UserWorkflowDefinitionsOptions | null;
 }
 
 export interface IWorkflowStartResult {
@@ -300,6 +321,8 @@ export class WorkflowRunner {
   private readonly securityManager: SecurityManager;   
   private readonly context: Reactory.Server.IReactoryContext;
   private stepRegistry: YamlStepRegistry;
+  /** User-owned definitions from the definition store; null when turned off. */
+  private readonly userDefinitions: UserWorkflowDefinitions | null;
   /** Engine ids of YAML workflows already registered with the host (idempotency guard). */
   private readonly registeredYamlIds: Set<string> = new Set();
   /** Engine instance ids of running YAML workflows awaiting log finalization. */
@@ -367,6 +390,9 @@ export class WorkflowRunner {
     this.initialize = this.initialize.bind(this);
     this.startWorkflow = this.startWorkflow.bind(this);
     this.registerWorkflow = this.registerWorkflow.bind(this);
+    this.userDefinitions = props?.userDefinitions === null
+      ? null
+      : new UserWorkflowDefinitions(this, props?.userDefinitions || {});
     this.validateWorkflow = this.validateWorkflow.bind(this);
     this.onStateChanged = this.onStateChanged.bind(this);
     this.setState = this.setState.bind(this);
@@ -434,12 +460,20 @@ export class WorkflowRunner {
       // the (not-yet-started) host.
       await this.discoverCatalogWorkflows();
 
+      // Published user-owned definitions from the definition store, built as
+      // restricted (workflow/definitions/). After the catalog, so module and
+      // catalog ids are known, and before the worker starts.
+      await this.userDefinitions?.loadAtStart();
+
       // Every definition is now registered on the host — it is finally safe to
       // start the worker, which resumes any persisted runnable instances without
       // racing definition registration.
       await host.start();
       this._isInitialized = true;
       this._isStarting = false;
+
+      // Learn of definitions published, disabled or deleted on other servers.
+      this.userDefinitions?.start();
 
       // Set up AMQ event handlers
       await this.setupAmqEventHandlers();
@@ -1037,6 +1071,9 @@ export class WorkflowRunner {
         await this.securityManager.stop();
       }
 
+      // Stop the user-owned definition sync
+      this.userDefinitions?.stop();
+
       // Stop scheduler
       if (this.scheduler) {
         await this.scheduler.stop();
@@ -1201,11 +1238,12 @@ export class WorkflowRunner {
     identity?: WorkflowIdentity,
     origin?: IWorkflowRunOrigin,
   ): Promise<any> {
-    // Check if this is a YAML workflow
-    const workflow = this.state.workflows.find(w => {
-      const workflowId = `${w.nameSpace}.${w.name}@${w.version}`;
-      return workflowId === id || w.name === id;
-    });
+    // Check if this is a YAML workflow. A user-owned entry matches its full
+    // id only, and a disabled or deleted one cannot be started.
+    const workflow = this.state.workflows.find(w => matchesStartId(w, id));
+    if (workflow && isRetiredWorkflowEntry(workflow)) {
+      throw workflowNotRegisteredError(id, version);
+    }
 
     if (workflow?.workflowType === 'YAML') {
       return this.startYamlWorkflow(workflow, data, context, identity, origin);
@@ -1305,7 +1343,8 @@ export class WorkflowRunner {
     if (this.registeredYamlIds.has(engineId)) {
       return;
     }
-    const WorkflowClass = buildYamlWorkflowClass(definition);
+    // User-owned definitions build restricted; everything else as before.
+    const WorkflowClass = buildYamlWorkflowClass(definition, workflowBuildTier(workflow));
     host.registerWorkflow(WorkflowClass as any);
     this.registeredYamlIds.add(engineId);
     logger.debug(`Bridged YAML workflow ${engineId} onto the workflow-es host`);
@@ -1392,6 +1431,8 @@ export class WorkflowRunner {
         : data;
     const tdata = this.buildYamlWorkflowData(definition, payload, ctx, resolvedOverride);
     tdata[RUN_ORIGIN_KEY] = resolveRunOrigin(origin, { context, data });
+    // A user-owned definition runs as a user, in its own client.
+    assertUserWorkflowRunIdentity(workflow, tdata.__identity);
     // The engine tenant is the client the run belongs to (see runStamp.ts).
     const tenantId = runTenantId(tdata.__identity);
 
@@ -1924,7 +1965,21 @@ export class WorkflowRunner {
    * an old definition looks healthy: no error, just the wrong behaviour.
    */
   public getWorkflowByName(nameSpace: string, name: string, version?: string): IWorkflow | undefined {
-    return selectWorkflowByName(this.state.workflows, nameSpace, name, version);
+    // A disabled or deleted user-owned version is never the answer.
+    const candidates = this.state.workflows.filter((workflow) => !isRetiredWorkflowEntry(workflow));
+    return selectWorkflowByName(candidates, nameSpace, name, version);
+  }
+
+  /**
+   * User-owned definitions from the definition store: register a newly
+   * published version on this server (`registerPublished`), re-apply a
+   * workflow after a disable, enable, delete or access change
+   * (`refreshWorkflow`), the store with this server's reserved namespaces
+   * (`getStore`), and the versions that failed their checks
+   * (`listRejections`). Null when turned off.
+   */
+  public getUserDefinitions(): UserWorkflowDefinitions | null {
+    return this.userDefinitions;
   }
 
   /**
@@ -2289,16 +2344,8 @@ export class WorkflowRunner {
     return this.configurationManager.exportConfigurations(format);
   }
 
-  // Security Management Methods
-  public async checkWorkflowPermission(
-    userId: string,
-    workflowId: string,
-    version: string,
-    action: string = 'execute'
-  ): Promise<boolean> {
-    return this.securityManager.checkWorkflowPermission(userId, workflowId, version, action);
-  }
-
+  // Security Management Methods. Who may see and start a workflow is decided
+  // by core.WorkflowAccessService through ReactoryWorkflowService.
   public validateInput(data: any, schema?: Record<string, any>): IInputValidationResult {
     return this.securityManager.validateInput(data, schema);
   }
