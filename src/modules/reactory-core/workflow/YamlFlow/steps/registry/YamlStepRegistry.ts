@@ -103,6 +103,7 @@ export class YamlStepRegistry implements IStepTrustLookup {
       constructor,
       options,
       trust: normaliseStepTrust(options.trust),
+      acceptsSecrets: options.acceptsSecrets === true,
       registeredAt: new Date(),
       definition,
       source,
@@ -124,6 +125,7 @@ export class YamlStepRegistry implements IStepTrustLookup {
         version: m.options?.version,
         source: m.source || 'core',
         trust: m.trust,
+        acceptsSecrets: m.acceptsSecrets,
         definition: m.definition,
       }))
       .sort((a, b) => a.stepType.localeCompare(b.stepType));
@@ -135,6 +137,14 @@ export class YamlStepRegistry implements IStepTrustLookup {
    */
   public getStepTrust(stepType: string): StepTrustLevel {
     return this.steps.get(stepType)?.trust ?? 'privileged';
+  }
+
+  /**
+   * Whether a step type may refer to keychain secrets. False for a type that is
+   * not registered, and for every type not registered with `acceptsSecrets: true`.
+   */
+  public acceptsSecrets(stepType: string): boolean {
+    return this.steps.get(stepType)?.acceptsSecrets === true;
   }
   
   /**
@@ -546,6 +556,12 @@ export class YamlStepRegistry implements IStepTrustLookup {
     });
 
     // ── Network, services, other workflows ───────────────────────────────────
+    //
+    // api_call, service_invoke and the graphql steps accept secrets
+    // (`acceptsSecrets`): they exist to send a value to another system, which is
+    // what a secret is for. No other core step does; a reference in one is
+    // refused at run time and by the save-time check
+    // (validators/SecretReferenceValidator.ts).
 
     // Safe: in a restricted run every request goes through the outbound policy
     // (policy/OutboundPolicy.ts): public addresses and default ports only unless
@@ -555,6 +571,7 @@ export class YamlStepRegistry implements IStepTrustLookup {
       description: 'Make HTTP API calls',
       version: '1.0.0',
       trust: 'safe',
+      acceptsSecrets: true,
     });
 
     // Safe: a restricted run may call only the methods services have opted in
@@ -563,6 +580,7 @@ export class YamlStepRegistry implements IStepTrustLookup {
       description: 'Invoke a Reactory service method',
       version: '1.0.0',
       trust: 'safe',
+      acceptsSecrets: true,
     });
 
     // The graphql steps stay privileged. graphql_query and graphql_mutate post
@@ -575,18 +593,21 @@ export class YamlStepRegistry implements IStepTrustLookup {
       description: 'Execute GraphQL query or mutation',
       version: '1.0.0',
       trust: 'privileged',
+      acceptsSecrets: true,
     });
 
     this.registerStep('graphql_mutate', GraphQLMutationStep, {
       description: 'Executes a GraphqlQL Mutation',
       version: '1.0.0',
       trust: 'privileged',
+      acceptsSecrets: true,
     });
 
     this.registerStep('graphql_query', GraphQLQueryStep, {
       description: 'Execute a graphql Query',
       version: '1.0.0',
       trust: 'privileged',
+      acceptsSecrets: true,
     });
 
     this.registerStep('grpc', GRPCStep, {

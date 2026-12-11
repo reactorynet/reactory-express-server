@@ -280,6 +280,9 @@ describe('steps opened to restricted definitions, on the engine', () => {
       expect(startContext.id).toBe('rebuilt-context');
       expect(startContext.user).toBe(USER);
       expect(startContext.partner).toBe(CLIENT);
+      // Recorded as started by this run (WP-12), not as a manual start.
+      const origin = (fakeRunner.startWorkflow.mock.calls[0] as any[])[5];
+      expect(origin).toEqual({ kind: 'workflow', parentInstanceId: instance.id });
     });
   });
 

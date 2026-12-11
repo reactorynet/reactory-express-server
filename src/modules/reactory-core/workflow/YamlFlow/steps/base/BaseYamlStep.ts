@@ -10,6 +10,7 @@ import {
   ValidationResult 
 } from '../interfaces/IYamlStep';
 import { mayReadServerEnvironment } from '../../types/StepTrust';
+import { readStepSecret, revealSecretMarkers } from '../../secrets/StepSecrets';
 
 /**
  * Abstract base class for all YAML workflow steps
@@ -224,6 +225,15 @@ export abstract class BaseYamlStep implements IYamlStep {
     if (trimmed === 'null') return null;
     if (!isNaN(Number(trimmed)) && trimmed !== '') return Number(trimmed);
 
+    // A keychain secret (`secrets.NAME`; the name may contain dots). The engine
+    // adapter resolved it before the step ran; a step that was not given it (a
+    // step type that does not accept secrets, or a run outside the engine)
+    // fails here rather than sending the reference text on.
+    const secretMatch = trimmed.match(/^secrets\.(.+)$/);
+    if (secretMatch) {
+      return readStepSecret(context, secretMatch[1]);
+    }
+
     // Resolve from environment variables (process.env.VAR or env.VAR). Both forms
     // read the instance env first; only a trusted run falls back to the server's
     // process.env. A restricted run sees the instance env and nothing else.
@@ -255,7 +265,9 @@ export abstract class BaseYamlStep implements IYamlStep {
             return undefined;
           }
         }
-        return current;
+        // An input that is, or holds, a `{ "$secret": "NAME" }` marker resolves
+        // to the secret it names. The run's inputs keep the marker.
+        return revealSecretMarkers(current, context);
       }
 
       // Resolve from steps

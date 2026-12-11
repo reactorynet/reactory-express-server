@@ -204,7 +204,7 @@ export class ApiCallStep extends BaseYamlStep {
     
     // Add authentication headers
     if (config.auth) {
-      this.addAuthHeaders(headers, config.auth);
+      this.addAuthHeaders(headers, config.auth, context);
     }
     
     // Prepare request options
@@ -274,7 +274,7 @@ export class ApiCallStep extends BaseYamlStep {
    * @param headers - Headers object
    * @param auth - Auth configuration
    */
-  private addAuthHeaders(headers: Headers, auth: ApiCallStepConfig['auth']): void {
+  private addAuthHeaders(headers: Headers, auth: ApiCallStepConfig['auth'], context?: StepExecutionContext): void {
     if (!auth) return;
     
     switch (auth.type) {
@@ -287,6 +287,9 @@ export class ApiCallStep extends BaseYamlStep {
       case 'basic':
         if (auth.username && auth.password) {
           const credentials = btoa(`${auth.username}:${auth.password}`);
+          // When either half came from a secret, the encoded pair is as
+          // sensitive as the secret: have the adapter redact it as well.
+          context?.secrets?.protect(credentials, 'basic-credentials');
           headers.set('Authorization', `Basic ${credentials}`);
         }
         break;

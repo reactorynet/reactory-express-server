@@ -6,7 +6,24 @@
 import Reactory from '@reactorynet/reactory-core';
 
 // Core workflow definition types
-export type YamlWorkflowDefinition = Reactory.Workflow.IYamlWorkflowDefinition;
+/**
+ * A keychain secret a definition needs. The definition refers to it as
+ * `${secrets.NAME}`; each user who runs or schedules the workflow supplies their
+ * own value under that name. A declaration never holds a value.
+ */
+export interface WorkflowSecretDeclaration {
+  /** The secret's name in the user's keychain (letters, digits, `_`, `-`, `.`). */
+  name: string;
+  /** What the secret is for, shown when a user is asked to supply it. */
+  description?: string;
+  /** Whether the workflow cannot run without it. Omitted means required. */
+  required?: boolean;
+}
+
+export type YamlWorkflowDefinition = Reactory.Workflow.IYamlWorkflowDefinition & {
+  /** Secrets the definition refers to (see WorkflowSecretDeclaration). */
+  secrets?: WorkflowSecretDeclaration[];
+};
 export type WorkflowMetadata = Reactory.Workflow.IWorkflowMetadata;
 export type WorkflowStep = Reactory.Workflow.IYamlWorkflowStep;
 export type StepType = Reactory.Workflow.StepType;

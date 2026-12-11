@@ -116,6 +116,13 @@
         }
       ]
     },
+    "secrets": {
+      "type": "array",
+      "description": "Keychain secrets the workflow refers to as ${secrets.NAME}. Each user who runs or schedules the workflow supplies their own value under the same name.",
+      "items": {
+        "$ref": "#/definitions/SecretDeclaration"
+      }
+    },
     "steps": {
       "type": "array",
       "minItems": 1,
@@ -126,6 +133,31 @@
     }
   },
   "definitions": {
+    "SecretDeclaration": {
+      "type": "object",
+      "description": "A keychain secret the workflow needs. The declaration never holds a value.",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+          "description": "The secret's name in the user's keychain; the workflow refers to it as ${secrets.NAME}"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "What the secret is for, shown when a user is asked to supply it"
+        },
+        "required": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether the workflow cannot run without it"
+        }
+      }
+    },
     "WorkflowStep": {
       "type": "object",
       "required": [
