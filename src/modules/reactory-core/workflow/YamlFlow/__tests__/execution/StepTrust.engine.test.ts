@@ -7,8 +7,10 @@
  *   1. a privileged step in a restricted definition is refused when reached: the
  *      run is terminated with a recorded reason, and the step never executes,
  *      wherever it is nested;
- *   2. a privileged structural step (condition, for_each, while, wait_event) is
- *      refused without its expression ever being evaluated or its children run;
+ *   2. a privileged structural step (wait_event) is refused without its
+ *      expression ever being evaluated or its children run, and condition,
+ *      for_each and while use the safe evaluator, which refuses an expression
+ *      with side effects before evaluating anything;
  *   3. the refusal is not retried and cannot be skipped with continueOnError;
  *   4. the tier comes from the build, never from instance data;
  *   5. a restricted run cannot read the server's process.env through templates,
@@ -293,22 +295,35 @@ describe('trust tiers on the engine', () => {
     });
   });
 
-  describe('a privileged structural step in a restricted definition', () => {
+  describe('a structural step in a restricted definition', () => {
     // Each expression would set a global if it were evaluated.
     const EVALUATED = '${(globalThis.__wp20Evaluated = true)}';
-    const structural: Array<[string, any]> = [
-      ['condition', { id: 'gate', type: 'condition', config: { condition: EVALUATED, thenSteps: [safe('child')], elseSteps: [safe('other')] } }],
-      ['for_each', { id: 'gate', type: 'for_each', config: { items: '${(globalThis.__wp20Evaluated = true, [1, 2])}', steps: [safe('child')] } }],
-      ['while', { id: 'gate', type: 'while', config: { condition: '${(globalThis.__wp20Evaluated = true, false)}', steps: [safe('child')] } }],
-      ['wait_event', { id: 'gate', type: 'wait_event', config: { eventName: 'go', eventKey: '${(globalThis.__wp20Evaluated = true, "k")}' } }],
+    const structural: Array<[string, any, string]> = [
+      ['condition', { id: 'gate', type: 'condition', config: { condition: EVALUATED, thenSteps: [safe('child')], elseSteps: [safe('other')] } }, 'assignment is not allowed'],
+      ['for_each', { id: 'gate', type: 'for_each', config: { items: '${(globalThis.__wp20Evaluated = true, [1, 2])}', steps: [safe('child')] } }, 'the comma operator is not allowed'],
+      ['while', { id: 'gate', type: 'while', config: { condition: '${(globalThis.__wp20Evaluated = true, false)}', steps: [safe('child')] } }, 'the comma operator is not allowed'],
     ];
 
-    it.each(structural)('refuses %s without evaluating its expression or running its children', async (type, step) => {
+    it('refuses wait_event, which stays privileged, without evaluating its key', async () => {
+      const step = { id: 'gate', type: 'wait_event', config: { eventName: 'go', eventKey: '${(globalThis.__wp20Evaluated = true, "k")}' } };
+      const def = definition('structural-wait_event', [safe('before'), { ...step, dependsOn: ['before'] }]);
+      const id = await start(def, 'restricted');
+      const instance = await runToEnd(persistence, id);
+
+      expectRefused(instance, 'gate', 'wait_event');
+      expect((globalThis as any).__wp20Evaluated).toBeUndefined();
+      expect(runs).toEqual(['before']);
+    });
+
+    it.each(structural)('interprets %s with the safe evaluator, which refuses the expression without evaluating it', async (type, step, detail) => {
       const def = definition(`structural-${type}`, [safe('before'), { ...step, dependsOn: ['before'] }]);
       const id = await start(def, 'restricted');
       const instance = await runToEnd(persistence, id);
 
-      expectRefused(instance, 'gate', type);
+      expect(instance.status).toBe(TERMINATED);
+      const termination = (instance.data as any).__reactory.termination;
+      expect(termination).toMatchObject({ code: 'cancelled', source: 'step' });
+      expect(termination.message).toBe(`Step "gate" (${type}) failed: Expression refused: ${detail}`);
       expect((globalThis as any).__wp20Evaluated).toBeUndefined();
       expect(runs).toEqual(['before']);
     });

@@ -28,9 +28,14 @@
  * or `restricted`. The tier is bound into every leaf's input closure here, at
  * build time, so the run-time check in YamlStepBody reads what was built and
  * never anything in instance data. In a restricted build, a structural step
- * whose type is not registered as safe is attached as an ordinary leaf instead
- * of being interpreted, so its expressions and child steps are never evaluated
- * and the leaf is refused when it is reached.
+ * whose type is not registered as safe (`wait_event`) is attached as an
+ * ordinary leaf instead of being interpreted, so its expressions and child
+ * steps are never evaluated and the leaf is refused when it is reached.
+ * `condition`, `for_each` and `while` are interpreted in both tiers, but a
+ * restricted build evaluates their expressions with the safe evaluator
+ * (expressions/SafeExpression.ts), never with `new Function`, and bounds both
+ * loops (execution/ExpressionGuard.ts). A refused expression or a loop past its
+ * ceiling terminates the run with a recorded reason.
  *
  * Expression scope (conditions, foreach items, event keys) — all evaluated
  * against the workflow data (TData):
@@ -47,6 +52,20 @@ import { WorkflowBase, WorkflowBuilder, WorkflowErrorHandling } from '@reactoryn
 import { YamlStepBody, NoOpStepBody, FinalizeStepBody, WaitForEventStepBody, NamedMarkerStepBody, YamlWorkflowData } from './execution/YamlStepBody';
 import { getYamlStepRegistry } from './execution/YamlFlowRuntime';
 import { WorkflowTrustTier, normaliseWorkflowTier } from './types/StepTrust';
+import {
+  CompiledSafeExpression,
+  SafeExpressionError,
+  SafeExpressionScope,
+  compileSafeExpression,
+  evaluateSafeExpression,
+} from './expressions/SafeExpression';
+import {
+  assertForEachWithinLimit,
+  countWhileIteration,
+  failRunForExpression,
+  restrictedWhileCeiling,
+} from './execution/ExpressionGuard';
+import { makeLogger } from './execution/YamlStepBody';
 import {
   assertNoWaitEventTimeouts,
   findWaitEventTimeoutViolations,
@@ -189,6 +208,90 @@ function evalBoolean(expr: any, data: YamlWorkflowData): boolean {
   return Boolean(evalExpression(expr, data));
 }
 
+/**
+ * Bindings for an expression in a restricted definition: the same names
+ * `evalExpression` binds, to the same values. `step` is not bound here, as it
+ * is not bound there.
+ */
+export function builderExpressionScope(data: YamlWorkflowData): SafeExpressionScope {
+  return {
+    input: data.inputs,
+    inputs: data.inputs,
+    variables: data.variables,
+    env: data.env,
+    steps: stepsAccessor(data),
+    stepResults: data.stepResults,
+    workflow: data.__workflow,
+  };
+}
+
+/**
+ * A restricted definition's expression, compiled once at build time. Returns
+ * the evaluator for the expression's value: non-strings evaluate to themselves
+ * and blank text to undefined, as in `evalExpression`. A refused expression
+ * still builds; its evaluator throws the refusal when the step is reached, so
+ * the run fails closed there.
+ */
+function restrictedExpression(expr: any): (data: YamlWorkflowData) => any {
+  if (expr == null) return () => undefined;
+  if (typeof expr !== 'string') return () => expr;
+  if (expr.trim().length === 0) return () => undefined;
+  let compiled: CompiledSafeExpression | SafeExpressionError;
+  try {
+    compiled = compileSafeExpression(expr);
+  } catch (err) {
+    if (!(err instanceof SafeExpressionError)) throw err;
+    compiled = err;
+  }
+  return (data: YamlWorkflowData) => {
+    if (compiled instanceof SafeExpressionError) {
+      throw new SafeExpressionError(compiled.reason, compiled.detail);
+    }
+    return evaluateSafeExpression(compiled, builderExpressionScope(data));
+  };
+}
+
+/**
+ * Evaluate a workflow-author expression the way a definition of the given tier
+ * does: `new Function` when trusted, the safe evaluator when restricted. Used
+ * by tests that compare the two.
+ */
+export function evaluateYamlExpression(expr: any, data: YamlWorkflowData, tier: WorkflowTrustTier = 'trusted'): any {
+  return normaliseWorkflowTier(tier) === 'restricted' ? restrictedExpression(expr)(data) : evalExpression(expr, data);
+}
+
+/** Placeholder for a fluent combinator whose value a restricted input sets instead. */
+const SET_BY_RESTRICTED_INPUT = (): any => undefined;
+
+/**
+ * Add the input that does a restricted structural step's work. It runs after
+ * the combinator's own (placeholder) input, with the engine context, and only
+ * when the container starts or re-checks (no persistence data); otherwise the
+ * container ignores the value anyway. A refusal or a passed loop ceiling
+ * terminates the run; see execution/ExpressionGuard.ts.
+ */
+function restrictedInput(
+  stepBuilder: AnyChain,
+  step: AnyStep,
+  assign: (body: any, data: YamlWorkflowData, context: any) => void,
+): AnyChain {
+  stepBuilder.step.inputs.push((body: any, data: YamlWorkflowData, context: any) => {
+    if (context?.persistenceData) return;
+    try {
+      assign(body, data, context);
+    } catch (err) {
+      let logger: { error: (message: string, meta?: any) => void } | null = null;
+      try {
+        logger = makeLogger(context, data);
+      } catch {
+        logger = null;
+      }
+      throw failRunForExpression({ step, error: err, instance: context?.workflow, data, logger });
+    }
+  });
+  return stepBuilder;
+}
+
 /** Resolve an expression to an array (for foreach). Non-arrays yield []. */
 function resolveArray(expr: any, data: YamlWorkflowData): any[] {
   if (Array.isArray(expr)) return expr;
@@ -298,6 +401,7 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
   if (opts.tier === 'restricted' && getYamlStepRegistry().getStepTrust(type) !== 'safe') {
     return attachLeaf(chain, step, opts);
   }
+  const restricted = opts.tier === 'restricted';
 
   const config = stepConfig(step);
   // Stamp the container node's entry pointer with the YAML step id so the
@@ -317,6 +421,20 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
       const cond = config.condition;
       const thenSteps = config.thenSteps || [];
       const elseSteps = config.elseSteps || [];
+      if (restricted) {
+        const value = restrictedExpression(cond);
+        const thenIf = restrictedInput(chain.if(SET_BY_RESTRICTED_INPUT), step, (body, data) => {
+          body.condition = Boolean(value(data));
+        });
+        let rc = thenIf.do((then: WorkflowBuilder<YamlWorkflowData>) => walk(thenSteps, then, opts));
+        if (elseSteps.length > 0) {
+          const elseIf = restrictedInput(rc.if(SET_BY_RESTRICTED_INPUT), step, (body, data) => {
+            body.condition = !value(data);
+          });
+          rc = elseIf.do((then: WorkflowBuilder<YamlWorkflowData>) => walk(elseSteps, then, opts));
+        }
+        return rc;
+      }
       let c = chain
         .if((data: YamlWorkflowData) => evalBoolean(cond, data))
         .do((then: WorkflowBuilder<YamlWorkflowData>) => walk(thenSteps, then, opts));
@@ -336,6 +454,17 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
         tier: opts.tier,
       };
       const body = config.steps || [];
+      if (restricted) {
+        const value = restrictedExpression(itemsExpr);
+        const label = `for_each "${step.id}"`;
+        const loop = restrictedInput(chain.foreach(SET_BY_RESTRICTED_INPUT), step, (b, data) => {
+          const resolved = Array.isArray(itemsExpr) ? itemsExpr : value(data);
+          const items = Array.isArray(resolved) ? resolved : [];
+          assertForEachWithinLimit(items, label);
+          b.collection = items;
+        });
+        return loop.do((then: WorkflowBuilder<YamlWorkflowData>) => walk(body, then, childOpts));
+      }
       return chain
         .foreach((data: YamlWorkflowData) => resolveArray(itemsExpr, data))
         .do((then: WorkflowBuilder<YamlWorkflowData>) => walk(body, then, childOpts));
@@ -344,6 +473,18 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
     case 'while': {
       const cond = config.condition;
       const body = config.steps || [];
+      if (restricted) {
+        const value = restrictedExpression(cond);
+        const label = `while "${step.id}"`;
+        const loop = restrictedInput(chain.while(SET_BY_RESTRICTED_INPUT), step, (b, data, context) => {
+          const continuing = Boolean(value(data));
+          // One counter per loop pointer, so a loop nested in another starts from zero each time.
+          const loopKey = String(context?.pointer?.id ?? step.id);
+          countWhileIteration(data, loopKey, continuing, restrictedWhileCeiling(config.maxIterations), label);
+          b.condition = continuing;
+        });
+        return loop.do((then: WorkflowBuilder<YamlWorkflowData>) => walk(body, then, opts));
+      }
       return chain
         .while((data: YamlWorkflowData) => evalBoolean(cond, data))
         .do((then: WorkflowBuilder<YamlWorkflowData>) => walk(body, then, opts));
