@@ -52,6 +52,7 @@ import { configureYamlFlowRuntime, type WorkflowIdentity } from '../YamlFlow/exe
 import { resolveIdentityOverride, userIdOf } from '../YamlFlow/execution/WorkflowIdentity';
 import { finalizeInstanceIfTerminal } from '../YamlFlow/execution/YamlStepBody';
 import { buildRunIdentity, resolveCodeRunOverride, resolveRunOrigin, runTenantId, stampRunData, RUN_ORIGIN_KEY, type IWorkflowRunOrigin } from './runStamp';
+import { busStartTarget } from './busStart';
 import {
   WorkflowInstanceLifecycleRecorder,
   type ISalvageRecordInput,
@@ -567,6 +568,11 @@ export class WorkflowRunner {
         try {
           logger.debug('Reactory workflow starting via amq', payload);
           const { id, version, data, src } = payload;
+          // A bus start has no identity: platform-owned workflows only (busStart.ts).
+          if (!busStartTarget(this.state.workflows, id)) {
+            logger.warn(`Refused a bus start of ${id}: not a registered platform-owned workflow`);
+            return;
+          }
           const startResult = await this.startWorkflow(id, version, data, undefined, undefined, { kind: 'bus' });
           logger.debug(`Workflow ${id} has been started`, startResult);
           amq.raiseWorkFlowEvent(`reactory.workflow.started:${src}`, startResult);
