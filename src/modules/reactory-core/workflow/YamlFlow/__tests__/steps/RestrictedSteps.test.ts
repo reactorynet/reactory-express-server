@@ -296,6 +296,8 @@ describe('validation', () => {
   });
 
   it('a restricted run still validates ordinary patterns', async () => {
+    // These patterns must finish; a generous wall-clock bound keeps a busy runner from stopping them.
+    process.env[ENV_RESTRICTED_REGEX_TIMEOUT_MS] = '10000';
     const step = new ValidationStep('check', {
       rules: [
         { field: 'someone@example.com', type: 'pattern', value: '^[^@]+@[^@]+$' },

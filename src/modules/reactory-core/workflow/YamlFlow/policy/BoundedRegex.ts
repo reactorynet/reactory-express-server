@@ -26,6 +26,7 @@
  */
 
 import * as vm from 'vm';
+import { performance } from 'perf_hooks';
 import {
   RESTRICTED_REGEX_MAX_INPUT_LENGTH,
   RESTRICTED_REGEX_MAX_PATTERN_LENGTH,
@@ -67,9 +68,17 @@ export const unboundedRegexTester: RegexTester = {
  * A tester for one restricted step: each test is limited in time, and all tests
  * made through it share one budget.
  */
-export function createBoundedRegexTester(options: { timeoutMs?: number; budgetMs?: number } = {}): RegexTester {
+export function createBoundedRegexTester(
+  options: {
+    timeoutMs?: number;
+    budgetMs?: number;
+    /** Milliseconds, monotonic. For tests; defaults to `performance.now`. */
+    now?: () => number;
+  } = {},
+): RegexTester {
   const timeoutMs = options.timeoutMs ?? restrictedRegexTimeoutMs();
   let budgetLeft = options.budgetMs ?? restrictedRegexStepBudgetMs();
+  const now = options.now ?? (() => performance.now());
 
   return {
     test(pattern: string, input: string, flags = ''): boolean {
@@ -89,16 +98,19 @@ export function createBoundedRegexTester(options: { timeoutMs?: number; budgetMs
         throw new RegexBoundError('the step has used its time budget for pattern matching');
       }
 
-      const limit = Math.max(1, Math.min(timeoutMs, budgetLeft));
+      // vm needs a whole number of milliseconds.
+      const limit = Math.max(1, Math.floor(Math.min(timeoutMs, budgetLeft)));
       const context = getSandbox() as any;
       context.__pattern = source;
       context.__flags = String(flags);
       context.__input = text;
-      const started = Date.now();
+      const started = now();
+      let stopped = false;
       try {
         return TEST_SCRIPT.runInContext(context, { timeout: limit }) === true;
       } catch (err: any) {
         if (err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+          stopped = true;
           throw new RegexBoundError(
             `the pattern ${truncate(source)} did not finish within ${limit}ms and was stopped`,
           );
@@ -108,7 +120,12 @@ export function createBoundedRegexTester(options: { timeoutMs?: number; budgetMs
         const message = err && typeof err.message === 'string' ? err.message : String(err);
         throw new SyntaxError(message);
       } finally {
-        budgetLeft -= Date.now() - started;
+        // A stopped pattern used its whole allowance. The measured time can come
+        // out a little below the timeout (the watchdog and the clock are read at
+        // slightly different moments), and charging that would let one more slow
+        // pattern through than the budget allows.
+        const elapsed = Math.max(0, now() - started);
+        budgetLeft -= stopped ? Math.max(elapsed, limit) : elapsed;
         context.__pattern = undefined;
         context.__flags = undefined;
         context.__input = undefined;
