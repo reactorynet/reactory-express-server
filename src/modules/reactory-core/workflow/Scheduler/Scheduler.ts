@@ -1,14 +1,27 @@
-import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import yaml from 'js-yaml';
 import cron from 'node-cron';
-import moment from 'moment';
 import logger from '../../../../logging';
 import { WorkflowRunner } from '../WorkflowRunner/WorkflowRunner';
-import { IWorkflow } from '../WorkflowRunner/WorkflowRunner';
+import type { IWorkflowRunOrigin } from '../WorkflowRunner/runStamp';
+import type { WorkflowIdentity } from '../YamlFlow/execution/YamlFlowRuntime';
 import { ReactoryAuditService } from '@reactory/server-modules/reactory-core/services/ReactoryAuditService';
 import { SchedulerLockModel } from './SchedulerLock.model';
+import { isValidTimezone, invalidTimezoneMessage } from './timezone';
+import { FileScheduleStore } from './FileScheduleStore';
+import { MongoScheduleStore, scheduleWorkflowId } from './MongoScheduleStore';
+import {
+  DATABASE_SCHEDULE_ID_PREFIX,
+  IDatabaseScheduleStore,
+  IFileScheduleStore,
+  IScheduleStore,
+  IStoredSchedule,
+  ScheduleSource,
+  isDatabaseScheduleId,
+} from './ScheduleStore';
+import { checkScheduleMayFire, ScheduleFiringCheck, ScheduleFiringDecision } from './firingChecks';
+
+export { isValidTimezone, invalidTimezoneMessage };
 
 /**
  * Stable identity string for this pod/process. Set REACTORY_POD_ID in the
@@ -27,112 +40,40 @@ const POD_IDENTITY: string =
 const LOCK_TTL_MS: number =
   Number.parseInt(process.env.REACTORY_SCHEDULE_LOCK_TTL_MS || '600000', 10);
 
+/** Default time between two passes of the database schedule sync. */
+export const DEFAULT_SCHEDULE_SYNC_INTERVAL_MS = 30_000;
+
+/**
+ * Each incremental sync pass re-reads this far behind the newest change it has
+ * seen. Changes are stamped with the writing server's clock, so this is how
+ * much clock difference between servers the incremental pass tolerates; the
+ * full pass below catches anything older.
+ */
+export const SCHEDULE_SYNC_OVERLAP_MS = 120_000;
+
+/**
+ * Every this many passes, the sync reads every live database schedule instead
+ * of only recent changes, and drops any it holds that are gone (for example
+ * removed directly in the database rather than through the store).
+ */
+export const SCHEDULE_SYNC_FULL_PASS_EVERY = 10;
+
+/**
+ * Milliseconds between database schedule sync passes, from
+ * `REACTORY_SCHEDULE_SYNC_INTERVAL_MS`. `0` turns the periodic pass off (the
+ * schedules are still loaded at start). A missing, non-numeric or negative
+ * value means the default.
+ */
+export function scheduleSyncIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.REACTORY_SCHEDULE_SYNC_INTERVAL_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SCHEDULE_SYNC_INTERVAL_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return DEFAULT_SCHEDULE_SYNC_INTERVAL_MS;
+  return Math.floor(value);
+}
+
 // Import cron-parser using require to avoid TypeScript import issues
 const CronParser = require('cron-parser');
-
-/**
- * The shape `Intl.DateTimeFormat#resolvedOptions().timeZone` returns when the input
- * was a fixed UTC offset rather than an IANA zone name: `+02:00`, `-05:30`.
- *
- * A resolved IANA name never looks like this — `'Etc/GMT+2'` stays `'Etc/GMT+2'`,
- * `'GMT+0'` resolves to `'UTC'` — so matching the RESOLVED value distinguishes
- * "is this an IANA zone name" from "is this an offset" without maintaining a list
- * of offset spellings.
- */
-const RESOLVED_FIXED_OFFSET = /^[+-]\d{2}:\d{2}$/;
-
-/**
- * Validates a timezone against the runtime's IANA database.
- *
- * The product contract — established by #69 (1be7794b) and asserted by
- * `Scheduler.test.ts › timezone validation` — is that schedule timezones are IANA
- * zone names only. The UI stores the timezone as free text, so offsets have to be
- * rejected at the point the operator sets the schedule, with a message that names
- * an IANA equivalent.
- *
- * WHY A BARE `Intl` PROBE IS NOT ENOUGH
- *
- * On Node.js 20 (ICU 77) `Intl.DateTimeFormat` rejected every fixed offset, so the
- * probe alone enforced the contract: `'UTC+2'`, `'+02:00'` and `'+02'` all threw a
- * `RangeError` and `isValidTimezone` returned false.
- *
- * ICU 78 — bundled with Node.js 22 and Node.js 24 — accepts fixed-offset zones, so
- * the probe no longer proves the value is an IANA name. It also accepts U+2212 MINUS
- * SIGN, so `'\u221202:00'` becomes a valid offset on 22/24 but not on 20; that
- * spelling reaches us when an operator pastes a value from a word processor or a web
- * page into the free-text field.
- *
- * WHY NOT A PATTERN
- *
- * A denylist regex has to enumerate every offset spelling ICU might accept, and it
- * inevitably over-reaches. The first attempt at this guard matched `(UTC|GMT)\s*[+-]`
- * and so rejected `'GMT+0'` and `'GMT-0'` — valid IANA link names that both `Intl` and
- * `node-cron` resolve to `UTC`. That is a regression, not a tightening: `startSchedule`
- * re-validates every enabled schedule at boot and only logs the failure, so an existing
- * schedule using `GMT+0` would have silently stopped running after the upgrade.
- *
- * WHAT THIS DOES INSTEAD
- *
- * It asks `Intl` what it actually resolved to. For a genuine IANA zone the resolved
- * name is a zone name (`'Africa/Johannesburg'`, `'Etc/GMT+2'`, `'UTC'`); for a fixed
- * offset — in any spelling ICU 78 accepts, including U+2212 — it is the normalised
- * `±HH:MM` form. That is a stable contract rather than a list to maintain, and on
- * Node 20 it is a no-op because `Intl` still throws for offsets.
- *
- * WHY REJECTING UP FRONT STILL MATTERS — CONTRACT DRIFT, NOT A DEAD SCHEDULE
- *
- * `node-cron` 4.6.0 delegates its zone check to `Intl`, so its behaviour tracks the
- * runtime exactly. Measured on both:
- *
- *   Node 20.19.4 (ICU 77): cron.schedule('+02:00') THROWS, Intl throws
- *   Node 24.22.3 (ICU 78): cron.schedule('+02:00') SUCCEEDS, Intl accepts
- *
- * So on Node 22/24, without this guard, an offset schedule would actually be created
- * and would run — which is worse than it sounds. It would run with FIXED-OFFSET
- * semantics, so it would not follow DST: an operator who typed `UTC+2` for a Berlin
- * schedule gets a job that is correct in winter and an hour wrong all summer, with
- * nothing anywhere saying so. And because the same schedule document behaves
- * differently depending on which Node version the pod happens to run, the deployment
- * becomes the variable.
- *
- * Rejecting offsets up front keeps the operator-facing contract, the error message and
- * the runtime behaviour identical on Node 20, 22 and 24.
- */
-export function isValidTimezone(timeZone: string): boolean {
-  if (typeof timeZone !== 'string') {
-    return false;
-  }
-
-  // Reject surrounding whitespace outright rather than trimming it away.
-  //
-  // The value that gets VALIDATED has to be the value that gets USED: callers store
-  // `config.schedule.timezone` as typed and pass that same string to `cron.schedule`
-  // and `CronParser`. Intl and node-cron both reject a padded name on every runtime,
-  // so validating a trimmed copy would accept `' Europe/Berlin'` here and then throw
-  // inside `startSchedule` — the dead-schedule path this guard exists to close.
-  // Comparing against the trimmed form makes that impossible without depending on
-  // any particular ICU version.
-  if (timeZone.length === 0 || timeZone !== timeZone.trim()) {
-    return false;
-  }
-
-  try {
-    const resolved = new Intl.DateTimeFormat('en-US', { timeZone })
-      .resolvedOptions().timeZone;
-    return !RESOLVED_FIXED_OFFSET.test(resolved);
-  } catch {
-    return false;
-  }
-}
-
-/** Message used whenever a caller supplies a non-IANA timezone. */
-export function invalidTimezoneMessage(timeZone: string): string {
-  return (
-    `Invalid timezone '${timeZone}'. Schedules require an IANA timezone name ` +
-    `(for example 'Africa/Johannesburg' for UTC+2, or 'Europe/Berlin'), not a ` +
-    `UTC offset.`
-  );
-}
 
 export interface IScheduleConfig {
   id: string;
@@ -185,6 +126,21 @@ export interface IScheduledWorkflow {
   runCount: number;
   errorCount: number;
   isRunning: boolean;
+  /** Which store the schedule came from. Decides where changes and counters go. */
+  source: ScheduleSource;
+  /** Database schedules: the owner's user id (hex), or null for an unowned one. */
+  ownerId?: string | null;
+  /** Database schedules: the client the schedule belongs to. */
+  clientId?: string | null;
+  clientKey?: string | null;
+  /** Database schedules: names of the secrets the properties refer to. */
+  secretRefs?: string[];
+  /** Database schedules: why the system disabled it. */
+  disabledReason?: string | null;
+  /** Database schedules: the configuration revision this server applied. */
+  revision?: number;
+  lastInstanceId?: string | null;
+  lastError?: { message: string; at: Date } | null;
 }
 
 export interface ISchedulerStats {
@@ -194,6 +150,53 @@ export interface ISchedulerStats {
   totalErrors: number;
   lastRun?: Date;
 }
+
+/** What one database sync pass did. */
+export interface IScheduleSyncResult {
+  full: boolean;
+  added: string[];
+  updated: string[];
+  removed: string[];
+}
+
+/** The slot lock's model, as the scheduler uses it. */
+export interface ISchedulerLockModel {
+  create(doc: {
+    scheduleId: string;
+    slotTime: Date;
+    instanceId: string;
+    acquiredAt: Date;
+    expiresAt: Date;
+  }): Promise<unknown>;
+}
+
+export interface WorkflowSchedulerOptions {
+  /** Platform schedules. Defaults to the YAML folder under `$APP_DATA_ROOT`. */
+  fileStore?: IFileScheduleStore;
+  /** Database schedules. Defaults to the `WorkflowSchedule` collection; `null` turns them off. */
+  databaseStore?: IDatabaseScheduleStore | null;
+  /** Defaults to `SchedulerLock`. */
+  lockModel?: ISchedulerLockModel;
+  /** Defaults to `checkScheduleMayFire` (`firingChecks.ts`). */
+  firingCheck?: ScheduleFiringCheck;
+  /** Defaults to `REACTORY_SCHEDULE_SYNC_INTERVAL_MS`. */
+  syncIntervalMs?: number;
+  /** Clock. Slots, run times and sync windows are taken from it. */
+  now?: () => Date;
+  /** Recorded on the slot locks this scheduler takes. Defaults to `REACTORY_POD_ID`, else host and PID. */
+  podId?: string;
+}
+
+/** The start of one scheduled run. */
+interface IScheduledStart {
+  workflowId: string;
+  version: string | undefined;
+  identity: WorkflowIdentity | undefined;
+  origin: IWorkflowRunOrigin;
+}
+
+const errorMessage = (error: unknown): string =>
+  (error as Error)?.message ? String((error as Error).message) : String(error);
 
 export class WorkflowScheduler {
   private workflowRunner: WorkflowRunner;
@@ -206,14 +209,35 @@ export class WorkflowScheduler {
   };
   private _isInitialized: boolean = false;
   private scheduleDirectory: string;
-  private watcher: fs.FSWatcher | null = null;
+  private stopWatching: (() => void) | null = null;
   private reloadDebounceTimer: NodeJS.Timeout | null = null;
   private auditService: ReactoryAuditService;
+  private readonly fileStore: IFileScheduleStore;
+  private readonly databaseStore: IDatabaseScheduleStore | null;
+  private readonly lockModel: ISchedulerLockModel;
+  private readonly firingCheck: ScheduleFiringCheck;
+  private readonly syncIntervalMs: number;
+  private readonly now: () => Date;
+  private readonly podId: string;
+  private syncTimer: NodeJS.Timeout | null = null;
+  private syncInFlight: Promise<IScheduleSyncResult> | null = null;
+  /** Newest configuration change seen in the database. */
+  private syncWatermark: Date | null = null;
+  /** Whether a full database pass has succeeded since start. */
+  private databaseLoaded = false;
+  private syncPasses = 0;
 
-  constructor(workflowRunner: WorkflowRunner) {
+  constructor(workflowRunner: WorkflowRunner, options: WorkflowSchedulerOptions = {}) {
     this.workflowRunner = workflowRunner;
     this.scheduleDirectory = path.join(process.env.APP_DATA_ROOT || './data', 'workflows', 'schedules');
     this.auditService = new ReactoryAuditService({}, workflowRunner.context);
+    this.fileStore = options.fileStore || new FileScheduleStore(this.scheduleDirectory);
+    this.databaseStore = options.databaseStore === undefined ? new MongoScheduleStore() : options.databaseStore;
+    this.lockModel = options.lockModel || SchedulerLockModel;
+    this.firingCheck = options.firingCheck || checkScheduleMayFire;
+    this.syncIntervalMs = options.syncIntervalMs ?? scheduleSyncIntervalMs();
+    this.now = options.now || (() => new Date());
+    this.podId = options.podId || POD_IDENTITY;
   }
 
   /**
@@ -227,20 +251,27 @@ export class WorkflowScheduler {
 
     try {
       logger.info('Initializing WorkflowScheduler');
-      
+
       // Ensure the schedule directory exists
-      await this.ensureScheduleDirectory();
-      
+      await this.fileStore.prepare();
+
       // Setup the schedule directory watcher
       this.setupScheduleDirectoryWatcher();
-      
+
       // Load all schedule configurations
       await this.loadSchedules();
-      
+
       // Start all enabled schedules
-      await this.startSchedules();
-      
+      await this.startSchedules('file');
+
+      // Database schedules. A database that cannot be reached does not stop
+      // the file schedules: the sync pass keeps trying.
+      await this.syncDatabaseSchedules({ full: true }).catch((error) =>
+        logger.warn(`Database schedules not loaded at start; the sync pass will retry (${errorMessage(error)})`),
+      );
+
       this._isInitialized = true;
+      this.scheduleNextSync();
       logger.info(`WorkflowScheduler initialized with ${this.schedules.size} schedules`);
     } catch (error) {
       logger.error('Failed to initialize WorkflowScheduler', error);
@@ -248,43 +279,12 @@ export class WorkflowScheduler {
     }
   }
 
-  /**
-   * Ensure the schedule directory exists
-   */
-  private async ensureScheduleDirectory(): Promise<void> {
-    try {
-      if (!fs.existsSync(this.scheduleDirectory)) {
-        fs.mkdirSync(this.scheduleDirectory, { recursive: true });
-        logger.debug(`Created schedule directory: ${this.scheduleDirectory}`);
-      }
-    } catch (error) {
-      logger.error(`Failed to create schedule directory: ${this.scheduleDirectory}`, error);
-      throw error;
-    }    
-  }
-
   private setupScheduleDirectoryWatcher(): void {
-    if (this.watcher) {
-      this.watcher.close();
-      this.watcher = null;
+    if (this.stopWatching) {
+      this.stopWatching();
+      this.stopWatching = null;
     }
-
-    try {
-      // add a watch on the schedule directory for new files or file changes
-      this.watcher = fs.watch(this.scheduleDirectory, (eventType, filename) => {
-        if (filename && (filename.endsWith('.yaml') || filename.endsWith('.yml'))) {
-          logger.info(`Schedule file event: ${eventType} on ${filename}`);
-          this.debouncedReload();
-        }
-      });
-
-      this.watcher.on('error', (error) => {
-        logger.error('Schedule directory watcher error', error);
-      });
-      
-    } catch (error) {
-      logger.error('Failed to setup schedule directory watcher', error);
-    }
+    this.stopWatching = this.fileStore.watch(() => this.debouncedReload());
   }
 
   private debouncedReload(): void {
@@ -296,26 +296,19 @@ export class WorkflowScheduler {
       this.reloadSchedules().catch(err => logger.error('Error reloading schedules from watcher', err));
     }, 1000); // 1 second debounce
   }
+
   /**
-   * Load all schedule configurations from YAML files
+   * Load all file schedule configurations
    */
   private async loadSchedules(): Promise<void> {
     try {
-      const files = await this.getScheduleFiles();
-      
-      for (const file of files) {
-        try {
-          const config = await this.loadScheduleFromFile(file);
-          if (config) {
-            this.addSchedule(config);
-          }
-        } catch (error) {
-          logger.error(`Failed to load schedule from file: ${file}`, error);
-          // Continue loading other files
-        }
+      const stored = await this.fileStore.loadAll();
+      let loaded = 0;
+      for (const schedule of stored) {
+        if (this.addSchedule(schedule)) loaded++;
       }
-      
-      logger.info(`Loaded ${this.schedules.size} schedule configurations`);
+
+      logger.info(`Loaded ${loaded} schedule configurations`);
     } catch (error) {
       logger.error('Failed to load schedules', error);
       throw error;
@@ -323,69 +316,21 @@ export class WorkflowScheduler {
   }
 
   /**
-   * Get all schedule YAML files
+   * Add a schedule to the scheduler. Returns whether it was added.
    */
-  private async getScheduleFiles(): Promise<string[]> {
+  private addSchedule(stored: IStoredSchedule): boolean {
+    const { config } = stored;
     try {
-      if (!fs.existsSync(this.scheduleDirectory)) {
-        return [];
+      const holder = this.schedules.get(config.id);
+      if (holder && holder.source !== stored.source) {
+        logger.error(`Schedule id ${config.id} is already held by the ${holder.source} store; not added`);
+        return false;
       }
 
-      const files = fs.readdirSync(this.scheduleDirectory);
-      return files
-        .filter(file => file.endsWith('-schedule.yaml') || file.endsWith('-schedule.yml'))
-        .map(file => path.join(this.scheduleDirectory, file));
-    } catch (error) {
-      logger.error('Failed to read schedule directory', error);
-      return [];
-    }
-  }
-
-  /**
-   * Load a single schedule configuration from file
-   */
-  private async loadScheduleFromFile(filePath: string): Promise<IScheduleConfig | null> {
-    try {
-      const content = fs.readFileSync(filePath, 'utf8');
-      const config = yaml.load(content) as IScheduleConfig;
-      
-      // Validate the configuration
-      if (!this.validateScheduleConfig(config)) {
-        logger.warn(`Invalid schedule configuration in file: ${filePath}`);
-        return null;
-      }
-      
-      return config;
-    } catch (error) {
-      logger.error(`Failed to load schedule from file: ${filePath}`, error);
-      return null;
-    }
-  }
-
-  /**
-   * Validate a schedule configuration
-   */
-  private validateScheduleConfig(config: any): config is IScheduleConfig {
-    return !!(
-      config &&
-      config.id &&
-      config.name &&
-      config.workflow &&
-      config.workflow.id &&      
-      config.schedule &&
-      config.schedule.cron
-    );
-  }
-
-  /**
-   * Add a schedule to the scheduler
-   */
-  private addSchedule(config: IScheduleConfig): void {
-    try {
       // Validate cron expression
       if (!cron.validate(config.schedule.cron)) {
         logger.error(`Invalid cron expression for schedule ${config.id}: ${config.schedule.cron}`);
-        return;
+        return false;
       }
 
       const scheduledWorkflow: IScheduledWorkflow = {
@@ -394,53 +339,48 @@ export class WorkflowScheduler {
         runCount: 0,
         errorCount: 0,
         isRunning: false,
+        source: stored.source,
       };
+      if (stored.source === 'database') {
+        this.copyDatabaseFields(scheduledWorkflow, stored);
+      }
 
       this.schedules.set(config.id, scheduledWorkflow);
       logger.debug(`Added schedule: ${config.id} (${config.name})`);
+      return true;
     } catch (error) {
       logger.error(`Failed to add schedule ${config.id}`, error);
+      return false;
     }
   }
 
-  /**
-   * Generate a sanitized filename for a schedule config
-   */
-  private getScheduleFileName(scheduleId: string): string {
-    const sanitized = scheduleId.replace(/[^a-zA-Z0-9_.-]/g, '-').toLowerCase();
-    return sanitized.endsWith('schedule') ? `${sanitized}.yaml` : `${sanitized}-schedule.yaml`;
+  /** Copy what the database holds about a schedule onto the scheduler's entry. */
+  private copyDatabaseFields(target: IScheduledWorkflow, stored: IStoredSchedule): void {
+    target.config = stored.config;
+    target.ownerId = stored.ownerId ?? null;
+    target.clientId = stored.clientId ?? null;
+    target.clientKey = stored.clientKey ?? null;
+    target.secretRefs = [...(stored.secretRefs || [])];
+    target.disabledReason = stored.disabledReason ?? null;
+    target.revision = stored.revision;
+    this.copyCounters(target, stored);
+  }
+
+  private copyCounters(target: IScheduledWorkflow, stored: IStoredSchedule): void {
+    const counters = stored.counters;
+    if (!counters) return;
+    target.runCount = counters.runCount;
+    target.errorCount = counters.errorCount;
+    target.lastRun = counters.lastRunAt || undefined;
+    target.lastInstanceId = counters.lastInstanceId ?? null;
+    target.lastError = counters.lastError ?? null;
   }
 
   /**
-   * Save a schedule configuration to a YAML file on disk.
-   * If a file already exists for this schedule ID, it will be overwritten.
-   * @param config - The schedule configuration to save
-   */
-  private saveScheduleToFile(config: IScheduleConfig): void {
-    const fileName = this.getScheduleFileName(config.id);
-    const filePath = path.join(this.scheduleDirectory, fileName);
-    const yamlContent = yaml.dump(config, { indent: 2, lineWidth: 120, noRefs: true });
-    fs.writeFileSync(filePath, yamlContent, 'utf8');
-    logger.info(`Saved schedule config to file: ${filePath}`);
-  }
-
-  /**
-   * Delete a schedule configuration YAML file from disk.
-   * @param scheduleId - The schedule ID whose file should be deleted
-   */
-  private deleteScheduleFile(scheduleId: string): void {
-    const fileName = this.getScheduleFileName(scheduleId);
-    const filePath = path.join(this.scheduleDirectory, fileName);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-      logger.info(`Deleted schedule file: ${filePath}`);
-    } else {
-      logger.warn(`Schedule file not found for deletion: ${filePath}`);
-    }
-  }
-
-  /**
-   * Create a new schedule, persist it to YAML, add to in-memory map, and optionally start it.
+   * Create a new file schedule, persist it to YAML, add to in-memory map, and optionally start it.
+   *
+   * Database schedules are created through the schedule store (`MongoScheduleStore`)
+   * and picked up with `refreshDatabaseSchedule` or the sync pass.
    * @param config - The schedule configuration
    * @returns The created IScheduledWorkflow
    */
@@ -449,8 +389,14 @@ export class WorkflowScheduler {
       throw new Error(`Schedule with ID '${config.id}' already exists`);
     }
 
-    if (!this.validateScheduleConfig(config)) {
+    if (!this.fileStore.isValid(config)) {
       throw new Error('Invalid schedule configuration: id, name, workflow.id, and schedule.cron are required');
+    }
+
+    if (isDatabaseScheduleId(config.id)) {
+      throw new Error(
+        `Invalid schedule id '${config.id}': ids starting with '${DATABASE_SCHEDULE_ID_PREFIX}' are reserved for database schedules`,
+      );
     }
 
     if (!cron.validate(config.schedule.cron)) {
@@ -467,10 +413,10 @@ export class WorkflowScheduler {
     }
 
     // Persist to disk
-    this.saveScheduleToFile(config);
+    this.fileStore.save(config);
 
     // Add to in-memory map
-    this.addSchedule(config);
+    this.addSchedule({ source: 'file', config });
 
     // Start if enabled
     if (config.schedule.enabled !== false) {
@@ -487,8 +433,12 @@ export class WorkflowScheduler {
   }
 
   /**
-   * Update an existing schedule's configuration, persist changes to YAML,
+   * Update an existing schedule's configuration, persist changes to its store,
    * and restart the schedule if it was running.
+   *
+   * A file schedule is rewritten to its YAML file. A database schedule is
+   * changed through the database store (which keeps its owner and client and
+   * refuses `runAs` on an owned schedule), then re-applied on its own.
    * @param scheduleId - The ID of the schedule to update
    * @param updates - Partial schedule config updates
    * @returns The updated IScheduledWorkflow
@@ -497,6 +447,15 @@ export class WorkflowScheduler {
     const existing = this.schedules.get(scheduleId);
     if (!existing) {
       throw new Error(`Schedule not found: ${scheduleId}`);
+    }
+
+    if (existing.source === 'database') {
+      const stored = await this.requireDatabaseStore().updateConfig(scheduleId, updates);
+      await this.applyDatabaseSchedule(stored);
+      const updated = this.schedules.get(scheduleId);
+      if (!updated) throw new Error(`Schedule ${scheduleId} could not be applied after the update`);
+      logger.info(`Updated schedule: ${scheduleId}`);
+      return updated;
     }
 
     // Merge updates into existing config (deep merge for nested objects)
@@ -516,7 +475,7 @@ export class WorkflowScheduler {
     // Preserve the original ID
     updatedConfig.id = scheduleId;
 
-    if (!this.validateScheduleConfig(updatedConfig)) {
+    if (!this.fileStore.isValid(updatedConfig)) {
       throw new Error('Updated configuration is invalid');
     }
 
@@ -535,7 +494,7 @@ export class WorkflowScheduler {
     }
 
     // Persist updated config to disk
-    this.saveScheduleToFile(updatedConfig);
+    this.fileStore.save(updatedConfig);
 
     // Update in-memory
     existing.config = updatedConfig;
@@ -550,13 +509,18 @@ export class WorkflowScheduler {
   }
 
   /**
-   * Remove a schedule completely — stop it, remove from memory, and delete the YAML file.
+   * Remove a schedule completely — stop it, remove from memory, and delete it
+   * from its store (the YAML file, or a soft delete of the database document).
    * @param scheduleId - The ID of the schedule to remove
    */
   public async removeSchedule(scheduleId: string): Promise<void> {
     const existing = this.schedules.get(scheduleId);
     if (!existing) {
       throw new Error(`Schedule not found: ${scheduleId}`);
+    }
+
+    if (existing.source === 'database') {
+      await this.requireDatabaseStore().remove(scheduleId);
     }
 
     // Stop if running
@@ -568,24 +532,32 @@ export class WorkflowScheduler {
     this.schedules.delete(scheduleId);
 
     // Delete the YAML file
-    this.deleteScheduleFile(scheduleId);
+    if (existing.source === 'file') {
+      this.fileStore.delete(scheduleId);
+    }
 
     logger.info(`Removed schedule: ${scheduleId}`);
   }
 
   /**
-   * Start all enabled schedules
+   * Start all enabled schedules of one store
    */
-  private async startSchedules(): Promise<void> {
+  private async startSchedules(source: ScheduleSource): Promise<void> {
     for (const [id, scheduledWorkflow] of this.schedules) {
+      if (scheduledWorkflow.source !== source) continue;
       try {
-        if (scheduledWorkflow.config.schedule.enabled !== false) {
+        if (this.isRunnable(scheduledWorkflow)) {
           await this.startSchedule(id);
         }
       } catch (error) {
         logger.error(`Failed to start schedule ${id}`, error);
       }
     }
+  }
+
+  /** Enabled, and not disabled by the system. */
+  private isRunnable(scheduledWorkflow: IScheduledWorkflow): boolean {
+    return scheduledWorkflow.config.schedule.enabled !== false && !scheduledWorkflow.disabledReason;
   }
 
   /**
@@ -600,11 +572,23 @@ export class WorkflowScheduler {
     try {
       const { config } = scheduledWorkflow;
 
+      if (scheduledWorkflow.disabledReason) {
+        throw new Error(`Schedule ${scheduleId} was disabled by the system: ${scheduledWorkflow.disabledReason}`);
+      }
+
       // Defensive: a schedule loaded from a hand-edited YAML file never went
       // through createSchedule. Fail with an actionable message instead of the
       // raw RangeError, and do not leave the schedule looking ENABLED.
       if (config.schedule.timezone && !isValidTimezone(config.schedule.timezone)) {
         throw new Error(invalidTimezoneMessage(config.schedule.timezone));
+      }
+
+      // Starting a schedule that already has a task replaces the task, so a
+      // schedule never fires twice per slot from one process.
+      if (scheduledWorkflow.task) {
+        scheduledWorkflow.task.stop();
+        scheduledWorkflow.task.destroy();
+        scheduledWorkflow.task = null as any;
       }
 
       // Create the cron task
@@ -620,11 +604,10 @@ export class WorkflowScheduler {
 
       scheduledWorkflow.task = task;
       scheduledWorkflow.nextRun = this.getNextRun(config.schedule.cron, config.schedule.timezone);
-      
+
       // Start the task
       task.start();
-      
-      this.stats.activeSchedules++;
+
       logger.info(`Started schedule: ${config.id} (${config.name}) - Next run: ${scheduledWorkflow.nextRun}`);
     } catch (error) {
       logger.error(`Failed to start schedule ${scheduleId}`, error);
@@ -647,8 +630,7 @@ export class WorkflowScheduler {
         scheduledWorkflow.task.destroy();
         scheduledWorkflow.task = null as any;
       }
-      
-      this.stats.activeSchedules--;
+
       logger.info(`Stopped schedule: ${scheduleId}`);
     } catch (error) {
       logger.error(`Failed to stop schedule ${scheduleId}`, error);
@@ -676,9 +658,18 @@ export class WorkflowScheduler {
 
     // ── Distributed guard — acquire a MongoDB lock for this (schedule, slot) ──
     // Only one pod across the entire cluster can create the lock document.
-    // All others receive a duplicate-key error and skip.
+    // All others receive a duplicate-key error and skip. This holds for file and
+    // database schedules alike.
     const slot = this.slotTimeForNow();
-    const lockAcquired = await this.acquireScheduleLock(scheduleId, slot);
+    let lockAcquired = false;
+    try {
+      lockAcquired = await this.acquireScheduleLock(scheduleId, slot);
+    } catch (error) {
+      // The database could not be asked. Without the lock no pod may run the
+      // slot, so it is skipped rather than risk running it twice.
+      logger.error(`Schedule ${scheduleId} slot ${slot.toISOString()} skipped: the slot lock could not be taken`, error);
+      return;
+    }
     if (!lockAcquired) {
       logger.debug(
         `Schedule ${scheduleId} slot ${slot.toISOString()} already claimed by another pod — skipping`
@@ -686,54 +677,211 @@ export class WorkflowScheduler {
       return;
     }
 
+    // ── Firing-time checks (WP-41 fills them in; see firingChecks.ts) ──
+    // After the lock, so one pod checks and one pod acts on a refusal; before
+    // the run is counted, so a refused firing leaves the counters alone.
+    const decision = await this.checkFiring(scheduledWorkflow, slot);
+    if (decision.allow === false) {
+      await this.refuseFiring(scheduledWorkflow, decision as Extract<ScheduleFiringDecision, { allow: false }>);
+      return;
+    }
+
+    const store = this.storeOf(scheduledWorkflow);
+    let startedAt: Date = this.now();
     try {
       scheduledWorkflow.isRunning = true;
-      scheduledWorkflow.lastRun = new Date();
-      scheduledWorkflow.runCount++;
+      startedAt = this.now();
+      scheduledWorkflow.lastRun = startedAt;
+      await this.countRunStart(scheduledWorkflow, store, startedAt);
 
       logger.info(`Executing scheduled workflow: ${config.id} (${config.name})`);
 
       // Prepare workflow data
       const workflowData = {
         ...config.properties,
-        scheduledAt: scheduledWorkflow.lastRun.toISOString(),
+        scheduledAt: startedAt.toISOString(),
         scheduleId: config.id,
         runCount: scheduledWorkflow.runCount,
         nameSpace: config.workflow.nameSpace,
       };
 
-      // Resolve the execution identity. Scheduled runs default to the system
-      // account so role-gated service calls and AI agent tools have a real user
-      // context; a schedule may override this with `runAs.email`.
-      const runAsEmail = config.runAs?.email || process.env.SYSTEM_USER_EMAIL;
-      const identity =
-        runAsEmail || config.runAs?.partnerKey
-          ? { userEmail: runAsEmail, partnerKey: config.runAs?.partnerKey }
-          : undefined;
+      const start = this.resolveStart(scheduledWorkflow);
       logger.debug(
-        `Schedule ${config.id} executing as: ${runAsEmail || '(system context)'}`
+        `Schedule ${config.id} executing ${start.workflowId} as: ` +
+          `${start.identity?.userId || start.identity?.userEmail || '(system context)'}`
       );
 
       // Execute the workflow with retry logic
-      await this.executeWorkflowWithRetry(
-        config.workflow.id,
-        config.workflow.version,
+      const result = await this.executeWorkflowWithRetry(
+        start.workflowId,
+        start.version,
         workflowData,
         config.retry,
-        identity
+        start.identity,
+        start.origin,
       );
+      const instanceId = typeof result === 'string' ? result : (result?.id ? String(result.id) : null);
+      scheduledWorkflow.lastInstanceId = instanceId;
 
       // Update next run time
       scheduledWorkflow.nextRun = this.getNextRun(config.schedule.cron, config.schedule.timezone);
-      
+
       this.stats.totalRuns++;
       logger.info(`Successfully executed scheduled workflow: ${config.id}`);
+      await this.recordRunFinished(scheduledWorkflow, store, { at: startedAt, instanceId });
     } catch (error) {
       scheduledWorkflow.errorCount++;
+      scheduledWorkflow.lastError = { message: errorMessage(error), at: startedAt };
       this.stats.totalErrors++;
       logger.error(`Failed to execute scheduled workflow: ${config.id}`, error);
+      await this.recordRunFinished(scheduledWorkflow, store, { at: startedAt, error: errorMessage(error) });
     } finally {
       scheduledWorkflow.isRunning = false;
+    }
+  }
+
+  /**
+   * What a firing starts: which workflow, as whom, and from where.
+   *
+   * - **File schedules**, unchanged: the workflow id and version from the file,
+   *   run as `runAs.email`, else `SYSTEM_USER_EMAIL`, else the system context.
+   * - **Database schedules with an owner**: run as the owner (by user id) in the
+   *   schedule's client. There is no way to name another user.
+   * - **Database schedules without an owner**: as file schedules, in the
+   *   schedule's client unless `runAs.partnerKey` names another.
+   *
+   * A database schedule names its workflow by namespace and name; it runs the
+   * newest registered version unless it pins one.
+   *
+   * Every scheduled start states its origin, the schedule id, instead of leaving
+   * the runner to infer it from the start data.
+   */
+  private resolveStart(scheduledWorkflow: IScheduledWorkflow): IScheduledStart {
+    const { config } = scheduledWorkflow;
+    const origin: IWorkflowRunOrigin = { kind: 'schedule', scheduleId: config.id };
+
+    if (scheduledWorkflow.source === 'file') {
+      return {
+        workflowId: config.workflow.id,
+        version: config.workflow.version,
+        identity: this.runAsIdentity(config),
+        origin,
+      };
+    }
+
+    const nameSpace = config.workflow.nameSpace || '';
+    const name = config.workflow.name || '';
+    const pinned = config.workflow.version || undefined;
+    const registered = this.workflowRunner.getWorkflowByName(nameSpace, name, pinned);
+    if (!registered) {
+      throw new Error(
+        `Workflow ${scheduleWorkflowId({ nameSpace, name, version: pinned })} is not registered`,
+      );
+    }
+    const identity: WorkflowIdentity | undefined = scheduledWorkflow.ownerId
+      ? { userId: scheduledWorkflow.ownerId, partnerKey: scheduledWorkflow.clientKey || undefined }
+      : this.runAsIdentity(config, scheduledWorkflow.clientKey || undefined);
+    return {
+      workflowId: `${registered.nameSpace}.${registered.name}@${registered.version}`,
+      version: registered.version,
+      identity,
+      origin,
+    };
+  }
+
+  /**
+   * The identity of a schedule without an owner. Scheduled runs default to the
+   * system account so role-gated service calls and AI agent tools have a real
+   * user context; a schedule may override this with `runAs.email`.
+   */
+  private runAsIdentity(config: IScheduleConfig, defaultPartnerKey?: string): WorkflowIdentity | undefined {
+    const runAsEmail = config.runAs?.email || process.env.SYSTEM_USER_EMAIL;
+    const partnerKey = config.runAs?.partnerKey || defaultPartnerKey;
+    return runAsEmail || partnerKey ? { userEmail: runAsEmail, partnerKey } : undefined;
+  }
+
+  private storeOf(scheduledWorkflow: IScheduledWorkflow): IScheduleStore | null {
+    return scheduledWorkflow.source === 'database' ? this.databaseStore : this.fileStore;
+  }
+
+  /**
+   * Count a firing: in memory for a file schedule, in the database for a
+   * database schedule (so counters survive restarts and agree across servers).
+   * If the database write fails the run still goes ahead, counted in memory.
+   */
+  private async countRunStart(scheduledWorkflow: IScheduledWorkflow, store: IScheduleStore | null, at: Date): Promise<void> {
+    if (store && scheduledWorkflow.source === 'database') {
+      try {
+        const counters = await store.recordRunStarted(scheduledWorkflow.config.id, at);
+        if (counters) {
+          scheduledWorkflow.runCount = counters.runCount;
+          scheduledWorkflow.errorCount = counters.errorCount;
+          return;
+        }
+      } catch (error) {
+        logger.warn(`Schedule ${scheduledWorkflow.config.id}: run counter not persisted (${errorMessage(error)})`);
+      }
+    }
+    scheduledWorkflow.runCount++;
+  }
+
+  private async recordRunFinished(
+    scheduledWorkflow: IScheduledWorkflow,
+    store: IScheduleStore | null,
+    outcome: { at: Date; instanceId?: string | null; error?: string | null },
+  ): Promise<void> {
+    if (!store || scheduledWorkflow.source !== 'database') return;
+    try {
+      await store.recordRunFinished(scheduledWorkflow.config.id, outcome);
+    } catch (error) {
+      logger.warn(`Schedule ${scheduledWorkflow.config.id}: run outcome not persisted (${errorMessage(error)})`);
+    }
+  }
+
+  /** Run the firing-time check. A check that fails skips this firing; it does not disable. */
+  private async checkFiring(scheduledWorkflow: IScheduledWorkflow, slot: Date): Promise<ScheduleFiringDecision> {
+    const { config } = scheduledWorkflow;
+    try {
+      return await this.firingCheck({
+        scheduleId: config.id,
+        source: scheduledWorkflow.source,
+        ownerId: scheduledWorkflow.ownerId ?? null,
+        clientId: scheduledWorkflow.clientId ?? null,
+        clientKey: scheduledWorkflow.clientKey ?? null,
+        workflow: {
+          nameSpace: config.workflow.nameSpace,
+          name: config.workflow.name,
+          version: config.workflow.version,
+        },
+        slot,
+      });
+    } catch (error) {
+      logger.error(`Schedule ${config.id}: firing check failed; slot ${slot.toISOString()} skipped`, error);
+      return { allow: false, reason: `Firing check failed: ${errorMessage(error)}`, disable: false };
+    }
+  }
+
+  /** A refused firing: nothing runs; a database schedule may be disabled with the reason. */
+  private async refuseFiring(
+    scheduledWorkflow: IScheduledWorkflow,
+    decision: Extract<ScheduleFiringDecision, { allow: false }>,
+  ): Promise<void> {
+    const scheduleId = scheduledWorkflow.config.id;
+    logger.warn(`Schedule ${scheduleId} did not fire: ${decision.reason}`);
+    if (!decision.disable || scheduledWorkflow.source !== 'database' || !this.databaseStore) return;
+    try {
+      const stored = await this.databaseStore.disable(scheduleId, decision.reason);
+      if (stored) {
+        await this.applyDatabaseSchedule(stored);
+      } else {
+        await this.dropSchedule(scheduleId);
+      }
+      logger.warn(`Schedule ${scheduleId} disabled: ${decision.reason}`);
+    } catch (error) {
+      // Not persisted: stop it here at least, and leave the record as it is.
+      scheduledWorkflow.disabledReason = decision.reason;
+      await this.stopSchedule(scheduleId).catch(() => undefined);
+      logger.error(`Schedule ${scheduleId} stopped on this server but not disabled in the database`, error);
     }
   }
 
@@ -742,30 +890,31 @@ export class WorkflowScheduler {
    */
   private async executeWorkflowWithRetry(
     workflowId: string,
-    version: string,
+    version: string | undefined,
     data: any,
     retryConfig?: { attempts: number; delay: number },
-    identity?: { userEmail?: string; partnerKey?: string }
-  ): Promise<void> {
+    identity?: WorkflowIdentity,
+    origin?: IWorkflowRunOrigin,
+  ): Promise<any> {
     const maxAttempts = retryConfig?.attempts || 1;
     const delaySeconds = retryConfig?.delay || 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        await this.workflowRunner.startWorkflow(workflowId, version, data, undefined, identity);
-        return; // Success, exit retry loop
+        return await this.workflowRunner.startWorkflow(workflowId, version as string, data, undefined, identity, origin);
       } catch (error) {
         if (attempt === maxAttempts) {
           throw error; // Last attempt failed
         }
-        
+
         logger.warn(`Workflow execution failed (attempt ${attempt}/${maxAttempts}), retrying in ${delaySeconds}s`, error);
-        
+
         if (delaySeconds > 0) {
           await new Promise(resolve => setTimeout(resolve, delaySeconds * 1000));
         }
       }
     }
+    return undefined;
   }
 
   /**
@@ -776,7 +925,7 @@ export class WorkflowScheduler {
    * act as a single serialisation point across the cluster.
    */
   private slotTimeForNow(): Date {
-    const slot = new Date();
+    const slot = new Date(this.now().getTime());
     slot.setSeconds(0, 0);
     return slot;
   }
@@ -794,15 +943,15 @@ export class WorkflowScheduler {
     slotTime: Date
   ): Promise<boolean> {
     try {
-      await SchedulerLockModel.create({
+      await this.lockModel.create({
         scheduleId,
         slotTime,
-        instanceId: POD_IDENTITY,
+        instanceId: this.podId,
         acquiredAt: new Date(),
         expiresAt: new Date(Date.now() + LOCK_TTL_MS),
       });
       logger.debug(
-        `Acquired schedule lock: ${scheduleId} slot=${slotTime.toISOString()} pod=${POD_IDENTITY}`
+        `Acquired schedule lock: ${scheduleId} slot=${slotTime.toISOString()} pod=${this.podId}`
       );
       return true;
     } catch (err: any) {
@@ -825,58 +974,242 @@ export class WorkflowScheduler {
       const interval = CronParser.default.parse(cronExpression, {
         tz: timezone || 'UTC'
       });
-      
+
       // Get the next run time
       const nextRun = interval.next().toDate();
-      
+
       logger.debug(`Calculated next run for cron '${cronExpression}' (${timezone || 'UTC'}): ${nextRun.toISOString()}`);
-      
+
       return nextRun;
     } catch (error) {
       logger.error(`Failed to calculate next run time for cron: ${cronExpression}`, error);
-      
+
       // Fallback: return current time + 1 hour as a safe default
       const fallbackTime = new Date();
       fallbackTime.setHours(fallbackTime.getHours() + 1);
-      
+
       logger.warn(`Using fallback time for cron '${cronExpression}': ${fallbackTime.toISOString()}`);
       return fallbackTime;
     }
   }
 
   /**
-   * Reload schedules from files
+   * Reload the file schedules: stop and drop every file schedule, then load and
+   * start them again from the folder. Database schedules are not touched.
    */
   public async reloadSchedules(): Promise<void> {
     try {
       logger.info('Reloading schedules');
-      
-      // Stop all current schedules
-      for (const [id] of this.schedules) {
+
+      // Stop all current file schedules
+      const fileIds = [...this.schedules.values()]
+        .filter((scheduled) => scheduled.source === 'file')
+        .map((scheduled) => scheduled.config.id);
+      for (const id of fileIds) {
         await this.stopSchedule(id);
       }
-      
-      // Clear current schedules
-      this.schedules.clear();
-      this.stats.activeSchedules = 0;
-      
+
+      // Clear current file schedules
+      for (const id of fileIds) {
+        this.schedules.delete(id);
+      }
+
       // Reload from files
       await this.loadSchedules();
-      await this.startSchedules();
-      
-      logger.info(`Reloaded ${this.schedules.size} schedules`);
+      await this.startSchedules('file');
+
+      logger.info(`Reloaded ${this.countBySource('file')} schedules`);
     } catch (error) {
       logger.error('Failed to reload schedules', error);
       throw error;
     }
   }
 
+  // ── Database schedules ──────────────────────────────────────────────────
+
+  /**
+   * Re-read one database schedule and apply it on this server at once: add,
+   * restart with its new configuration, stop, or drop it. No other schedule is
+   * touched. Other servers apply the same change at their next sync pass.
+   * Returns the schedule as this server now holds it, or undefined when it is
+   * gone or cannot run here.
+   */
+  public async refreshDatabaseSchedule(scheduleId: string): Promise<IScheduledWorkflow | undefined> {
+    const store = this.requireDatabaseStore();
+    const stored = await store.get(scheduleId);
+    if (!stored) {
+      await this.dropSchedule(scheduleId);
+      return undefined;
+    }
+    await this.applyDatabaseSchedule(stored);
+    return this.schedules.get(scheduleId);
+  }
+
+  /**
+   * One pass of the database sync: apply every database schedule whose
+   * configuration changed since the last pass, each on its own.
+   *
+   * A full pass (the first one, and every `SCHEDULE_SYNC_FULL_PASS_EVERY`th)
+   * reads every live schedule and also drops any this server holds that are no
+   * longer in the database. Passes never overlap: a call during a pass returns
+   * that pass. Throws when the database cannot be read; the schedules this
+   * server holds keep running as they were.
+   */
+  public async syncDatabaseSchedules(options: { full?: boolean } = {}): Promise<IScheduleSyncResult> {
+    if (!this.databaseStore) return { full: false, added: [], updated: [], removed: [] };
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = this.runSyncPass(this.databaseStore, options.full === true).finally(() => {
+      this.syncInFlight = null;
+    });
+    return this.syncInFlight;
+  }
+
+  private async runSyncPass(store: IDatabaseScheduleStore, requestedFull: boolean): Promise<IScheduleSyncResult> {
+    const full = requestedFull || !this.databaseLoaded || this.syncPasses % SCHEDULE_SYNC_FULL_PASS_EVERY === 0;
+    const result: IScheduleSyncResult = { full, added: [], updated: [], removed: [] };
+    const record = (id: string, change: 'added' | 'updated' | 'removed' | 'unchanged') => {
+      if (change !== 'unchanged') result[change].push(id);
+    };
+
+    if (full) {
+      const live = await store.loadAll();
+      const liveIds = new Set(live.map((stored) => stored.config.id));
+      for (const stored of live) {
+        record(stored.config.id, await this.applyDatabaseSchedule(stored));
+        this.advanceWatermark(stored.updatedAt || null);
+      }
+      for (const scheduled of [...this.schedules.values()]) {
+        if (scheduled.source === 'database' && !liveIds.has(scheduled.config.id)) {
+          await this.dropSchedule(scheduled.config.id);
+          result.removed.push(scheduled.config.id);
+        }
+      }
+      this.databaseLoaded = true;
+    } else {
+      const since = this.syncWatermark ? new Date(this.syncWatermark.getTime() - SCHEDULE_SYNC_OVERLAP_MS) : null;
+      const changes = await store.changedSince(since);
+      for (const stored of changes.schedules) {
+        record(stored.config.id, await this.applyDatabaseSchedule(stored));
+      }
+      this.advanceWatermark(changes.watermark);
+    }
+
+    this.syncPasses++;
+    if (result.added.length || result.updated.length || result.removed.length) {
+      logger.info(
+        `Database schedule sync (${full ? 'full' : 'changes'}): ` +
+          `${result.added.length} added, ${result.updated.length} updated, ${result.removed.length} removed`,
+      );
+    }
+    return result;
+  }
+
+  private advanceWatermark(candidate: Date | null): void {
+    if (candidate && (!this.syncWatermark || candidate.getTime() > this.syncWatermark.getTime())) {
+      this.syncWatermark = candidate;
+    }
+  }
+
+  /**
+   * Bring this server's copy of one database schedule in line with the store.
+   * Only that schedule's task is stopped or started.
+   */
+  private async applyDatabaseSchedule(
+    stored: IStoredSchedule,
+  ): Promise<'added' | 'updated' | 'removed' | 'unchanged'> {
+    const scheduleId = stored.config.id;
+    const existing = this.schedules.get(scheduleId);
+
+    if (stored.deletedAt) {
+      if (!existing) return 'unchanged';
+      await this.dropSchedule(scheduleId);
+      return 'removed';
+    }
+
+    if (existing && existing.source !== 'database') {
+      logger.error(`Schedule id ${scheduleId} is held by the ${existing.source} store; database copy ignored`);
+      return 'unchanged';
+    }
+
+    if (existing && existing.revision === stored.revision) {
+      // Same configuration: only the counters may have moved (another server ran it).
+      this.copyCounters(existing, stored);
+      return 'unchanged';
+    }
+
+    if (!existing) {
+      if (!this.addSchedule(stored)) return 'unchanged';
+      const added = this.schedules.get(scheduleId) as IScheduledWorkflow;
+      if (this.isRunnable(added)) {
+        await this.startSchedule(scheduleId).catch((error) =>
+          logger.error(`Database schedule ${scheduleId} could not be started`, error),
+        );
+      }
+      return 'added';
+    }
+
+    // Changed: stop this one task, take the new configuration (keeping the
+    // in-flight flag), and start it again if it should run.
+    await this.stopSchedule(scheduleId);
+    if (!cron.validate(stored.config.schedule.cron)) {
+      logger.error(`Invalid cron expression for schedule ${scheduleId}: ${stored.config.schedule.cron}`);
+      this.schedules.delete(scheduleId);
+      return 'removed';
+    }
+    this.copyDatabaseFields(existing, stored);
+    if (this.isRunnable(existing)) {
+      await this.startSchedule(scheduleId).catch((error) =>
+        logger.error(`Database schedule ${scheduleId} could not be restarted`, error),
+      );
+    }
+    return 'updated';
+  }
+
+  /** Stop and forget one schedule this server holds. */
+  private async dropSchedule(scheduleId: string): Promise<void> {
+    if (!this.schedules.has(scheduleId)) return;
+    await this.stopSchedule(scheduleId);
+    this.schedules.delete(scheduleId);
+  }
+
+  private requireDatabaseStore(): IDatabaseScheduleStore {
+    if (!this.databaseStore) throw new Error('Database schedules are turned off on this server');
+    return this.databaseStore;
+  }
+
+  private scheduleNextSync(): void {
+    if (!this.databaseStore || this.syncIntervalMs <= 0 || !this._isInitialized) return;
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = null;
+      this.syncDatabaseSchedules()
+        .catch((error) =>
+          logger.warn(`Database schedule sync failed; schedules keep running as last loaded (${errorMessage(error)})`),
+        )
+        .finally(() => this.scheduleNextSync());
+    }, this.syncIntervalMs);
+    // The sync must not keep the process alive on its own.
+    this.syncTimer.unref?.();
+  }
+
+  private countBySource(source: ScheduleSource): number {
+    let count = 0;
+    for (const scheduled of this.schedules.values()) {
+      if (scheduled.source === source) count++;
+    }
+    return count;
+  }
+
   /**
    * Get scheduler statistics
    */
   public getStats(): ISchedulerStats {
+    let activeSchedules = 0;
+    for (const scheduled of this.schedules.values()) {
+      if (scheduled.task) activeSchedules++;
+    }
     return {
       ...this.stats,
+      activeSchedules,
       totalSchedules: this.schedules.size,
     };
   }
@@ -1007,21 +1340,26 @@ export class WorkflowScheduler {
     try {
       logger.info('Stopping WorkflowScheduler');
 
-      if (this.watcher) {
-        this.watcher.close();
-        this.watcher = null;
+      if (this.stopWatching) {
+        this.stopWatching();
+        this.stopWatching = null;
       }
 
       if (this.reloadDebounceTimer) {
         clearTimeout(this.reloadDebounceTimer);
         this.reloadDebounceTimer = null;
       }
-      
+
+      if (this.syncTimer) {
+        clearTimeout(this.syncTimer);
+        this.syncTimer = null;
+      }
+
       // Stop all schedules
       for (const [id] of this.schedules) {
         await this.stopSchedule(id);
       }
-      
+
       this._isInitialized = false;
       logger.info('WorkflowScheduler stopped');
     } catch (error) {
@@ -1036,4 +1374,4 @@ export class WorkflowScheduler {
   public isInitialized(): boolean {
     return this._isInitialized;
   }
-} 
+}
