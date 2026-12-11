@@ -10,11 +10,6 @@ version: 1.0.0
 description: "Builds, packages, and deploys Reactory Express Server with multi-client parameterization, data bundling, container builds, rolling/hotfix deployments, and live healthchecks."
 tags: [build, deploy, server, kubernetes, podman, multi-client]
 metadata:
-  # Role lock, enforced by the workflow service: who may see and start this
-  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; SYSTEM keeps
-  # the system identity working.
-  security:
-    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM]
   timeout: 1200000
 
 inputs:

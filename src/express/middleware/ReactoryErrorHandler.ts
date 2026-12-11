@@ -1,6 +1,5 @@
 import logger from '@reactory/server-core/logging';
 import Express from  'express';
-import summariseGraphQLBody from '@reactory/server-core/express/utils/graphqlBodySummary';
 import Reactory from '@reactorynet/reactory-core';
 
 const ReactoryErrorHandler = (err: Error, req: Express.Request, res: Express.Response, next: Function) => { 
@@ -11,8 +10,7 @@ const ReactoryErrorHandler = (err: Error, req: Express.Request, res: Express.Res
     method: req.method,
     url: req.url,
     headers: req.headers,
-    // Shape only (operation name + variable names): GraphQL variables can carry credentials.
-    body: summariseGraphQLBody(req.body),
+    body: req.body,
     params: req.params,
     query: req.query,
     contextId: context?.id,

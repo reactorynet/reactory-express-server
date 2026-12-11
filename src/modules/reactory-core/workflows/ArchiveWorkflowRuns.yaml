@@ -73,11 +73,6 @@ description: >-
   disk, verify every written part, then delete only what was archived.
 tags: [retention, archive, maintenance, workflows]
 metadata:
-  # Role lock, enforced by the workflow service: who may see and start this
-  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; SYSTEM keeps
-  # the system identity working.
-  security:
-    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM]
   timeout: 3600000
 
 inputs:

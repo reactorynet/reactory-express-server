@@ -11,8 +11,7 @@ import {
   ProfileResolver, 
   UserResolver, 
   UserImportResolver,
-  UserMembershipResolver,
-  UserKeychainResolver,
+  UserMembershipResolver
  } from './User';
 import ReactorySQLResolver from './SQL/ReactorySQLResolver';
 import ReactoryGraphQLResolver from './GraphQL/ReactoryGraphQLResolver';
@@ -50,7 +49,6 @@ export default mergeGraphResolver([
   UserEmail,
   UserImportResolver,
   UserMembershipResolver,
-  UserKeychainResolver,
   ReactoryContent,
   ProfileResolver,
   ReactorySQLResolver,

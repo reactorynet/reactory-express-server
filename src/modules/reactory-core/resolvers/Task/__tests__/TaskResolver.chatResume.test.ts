@@ -31,9 +31,6 @@ const PERSONA_ID = 'persona-1';
 const TENANT_ID = 'tenant-1';
 const TASK_ID = new ObjectId();
 const APPROVER_EMAIL = 'approver@reactory.net';
-// The chat user approves their own tool execution: the task belongs to them, which
-// is what lets completeWorkflowTask through its ownership check.
-const APPROVER_ID = new ObjectId();
 
 /** Drains microtasks AND one macrotask turn, so fire-and-forget handlers ran. */
 const settle = async () => {
@@ -45,7 +42,7 @@ const createTask = (overrides: Record<string, any> = {}) => ({
   _id: TASK_ID,
   instanceId: 'instance-1',
   stepId: 'approval-step',
-  user: APPROVER_ID,
+  user: new ObjectId(),
   // maxIterations present so the approval branch computes a concrete newMax (15).
   componentProps: {
     chatSessionId: CHAT_SESSION_ID,
@@ -68,7 +65,7 @@ const createConversationService = () => ({
 });
 
 const createContext = (conversationService: any, workflowService: any) => ({
-  user: { _id: APPROVER_ID, email: APPROVER_EMAIL },
+  user: { _id: new ObjectId(), email: APPROVER_EMAIL },
   hasRole: jest.fn(() => true),
   hasAnyRole: jest.fn(() => true),
   log: jest.fn(),

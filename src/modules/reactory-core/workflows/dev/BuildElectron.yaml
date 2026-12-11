@@ -23,12 +23,6 @@ version: 2.0.0
 description: "Build the Reactory Electron desktop application and optionally package distributables with electron-builder."
 tags: [dev, build, electron, desktop]
 metadata:
-  # Role lock, enforced by the workflow service: who may see and start this
-  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; DEVELOPER is
-  # the role the agent tool that runs dev workflows is declared for; SYSTEM
-  # keeps the system identity working.
-  security:
-    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM, DEVELOPER]
   timeout: 900000
 
 inputs:
