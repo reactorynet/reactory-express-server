@@ -9,6 +9,12 @@ version: 1.0.0
 description: "Monitors overall Reactory platform health by invoking test suites across backend, client, and workflow engine."
 tags: [dev, test, health, monitor, automation]
 metadata:
+  # Role lock, enforced by the workflow service: who may see and start this
+  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; DEVELOPER is
+  # the role the agent tool that runs dev workflows is declared for; SYSTEM
+  # keeps the system identity working.
+  security:
+    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM, DEVELOPER]
   timeout: 900000
 
 inputs:

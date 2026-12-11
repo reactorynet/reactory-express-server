@@ -10,6 +10,11 @@ version: 1.0.0
 description: "Declarative workflow synchronizing targeted reactory-data scopes (plugins, themes, content, fonts, wordnet, profiles, i18n) to Kubernetes pods with automatic permission normalization."
 tags: [data, sync, kubernetes, cdn, plugins, themes]
 metadata:
+  # Role lock, enforced by the workflow service: who may see and start this
+  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; SYSTEM keeps
+  # the system identity working.
+  security:
+    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM]
   timeout: 600000
 
 inputs:

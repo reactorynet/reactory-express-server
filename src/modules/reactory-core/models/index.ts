@@ -54,6 +54,8 @@ import Template from "./Template";
 import Theme from "./Theme";
 import User from "./User";
 import UserDemographic from "./UserDemographics";
+import UserSecret from "./UserSecret";
+import WorkflowDefinition from "./WorkflowDefinition";
 import Reactory from "@reactorynet/reactory-core";
 import logger from "@reactory/server-core/logging";
 import { encoder, strongRandom } from "@reactory/server-core/utils";
@@ -150,7 +152,9 @@ export type CoreModelTypes =
   | typeof Theme
   | typeof User
   | typeof UserDemographic
-  | typeof UserSession;
+  | typeof UserSession
+  | typeof UserSecret
+  | typeof WorkflowDefinition;
 
 
 export { default as User } from './User';
@@ -208,7 +212,19 @@ export {
   ReactoryCalendarServiceTrigger 
 } from './ReactoryCalendar';
 export { default as UserSession } from './UserSession';
+export { default as UserSecret } from './UserSecret';
+export type { IUserSecret, IUserSecretDocument } from './UserSecret';
 export { default as ReactoryFormSubmission } from './ReactoryFormSubmission';
+export { default as WorkflowDefinition } from './WorkflowDefinition';
+export type {
+  IWorkflowDefinition,
+  IWorkflowDefinitionAccess,
+  IWorkflowDefinitionDocument,
+  IWorkflowSecretRequirement,
+  WorkflowDefinitionStatus,
+  WorkflowDefinitionTrustTier,
+  WorkflowDefinitionVisibility,
+} from './WorkflowDefinition';
 
 export const ModelDefinitions: Reactory.IReactoryComponentDefinition<CoreModelTypes>[] =
   [
@@ -916,6 +932,34 @@ export const ModelDefinitions: Reactory.IReactoryComponentDefinition<CoreModelTy
       description: "Provides a calendar service trigger model for the server",
       stem: "reactory-calendar-service-trigger",
       tags: ["reactory-calendar-service-trigger", "reactory", "system"],
+    },
+    {
+      nameSpace: "core",
+      name: "WorkflowDefinition",
+      version: "1.0.0",
+      component: WorkflowDefinition,
+      domain: "model",
+      overwrite: true,
+      roles: [],
+      features: [],
+      description:
+        "Stores user-owned workflow definitions: one draft and the published versions of each workflow",
+      stem: "workflow-definition",
+      tags: ["workflow-definition", "workflow", "system"],
+    },
+    {
+      nameSpace: "core",
+      name: "UserSecret",
+      version: "1.0.0",
+      component: UserSecret,
+      domain: "model",
+      overwrite: true,
+      roles: [],
+      features: [],
+      description:
+        "Stores encrypted secrets in each user's keychain, per client. Values are only readable through core.UserKeychainService",
+      stem: "user-secret",
+      tags: ["user-secret", "keychain", "security", "system"],
     },
   ];
 
