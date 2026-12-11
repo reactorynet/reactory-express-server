@@ -11,8 +11,16 @@ import {
 } from '@reactory/server-modules/reactory-core/workflow/access/WorkflowAccessService';
 import type { WorkflowPermission } from '@reactory/server-modules/reactory-core/workflow/access/types';
 import {
+  scheduleAccessResource,
+  scheduleConfigOf,
+  scheduleTargetWorkflow,
+  scheduleWorkflowId,
+  withoutAdminOnlySettings,
+} from './scheduleAccess';
+import {
   findStartTarget,
   isHiddenWorkflow,
+  registeredWorkflowId,
   selectWorkflowByName,
   unregisteredWorkflowResource,
   workflowAccessResource,
@@ -173,7 +181,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   // step, other modules) reaches it through this service, so the checks live
   // here rather than in the resolvers. A workflow the caller may not view is
   // answered for exactly as an unknown one, so its existence is not revealed.
-  // Schedules start through the runner directly and are not checked here.
+  // Schedules start through the runner directly and are not checked here;
+  // reading them is (`visibleSchedules`).
 
   /**
    * `core.WorkflowAccessService` for this service's context: the registered
@@ -261,6 +270,47 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       await access.assert('execute', resource);
     }
     throw workflowNotRegisteredError(workflowId, version);
+  }
+
+  /**
+   * The schedules the caller may see, in their original order (see
+   * `scheduleAccess.ts`): only schedules of workflows they may view, and
+   * without `properties` and `runAs` unless the schedule rule allows them.
+   * Works on scheduler entries and on flattened schedules alike; `entryOf`
+   * finds the schedule in an item of another shape, and `redact` removes the
+   * settings from such an item.
+   */
+  private async visibleSchedules<T>(
+    runner: WorkflowRunner,
+    items: T[],
+    entryOf: (item: T) => any = (item) => item,
+    redact: (item: T) => T = withoutAdminOnlySettings,
+  ): Promise<T[]> {
+    const list = (Array.isArray(items) ? items : []).filter((item) => !!scheduleConfigOf(entryOf(item)));
+    if (list.length === 0) return [];
+    const registered = (runner?.getRegisteredWorkflows() || []) as any[];
+    const access = this.getWorkflowAccess();
+
+    const viewableByWorkflow = new Map<string, Promise<boolean>>();
+    const mayViewWorkflow = (schedule: any): Promise<boolean> => {
+      const target = scheduleTargetWorkflow(registered, schedule);
+      const key = target ? `registered:${registeredWorkflowId(target)}` : `unregistered:${scheduleWorkflowId(schedule) ?? ''}`;
+      if (!viewableByWorkflow.has(key)) {
+        viewableByWorkflow.set(key, target
+          ? this.isPermitted('view', target)
+          : access.can('view', unregisteredWorkflowResource(scheduleWorkflowId(schedule) ?? '')));
+      }
+      return viewableByWorkflow.get(key) as Promise<boolean>;
+    };
+
+    const visible: T[] = [];
+    for (const item of list) {
+      const schedule = entryOf(item);
+      if (!(await mayViewWorkflow(schedule))) continue;
+      const seesSettings = await access.can('view', scheduleAccessResource(schedule));
+      visible.push(seesSettings ? item : redact(item));
+    }
+    return visible;
   }
 
   /**
@@ -2101,7 +2151,12 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const scheduler = workflowRunner?.getScheduler();
-      const rawEntries = Array.from(await scheduler?.getSchedules() || []);
+      const rawEntries = await this.visibleSchedules<[string, any]>(
+        workflowRunner,
+        Array.from(await scheduler?.getSchedules() || []) as [string, any][],
+        (entry) => entry?.[1],
+        ([key, value]) => [key, withoutAdminOnlySettings(value)],
+      );
       const schedules = rawEntries.map((entry: any) => {
         const key = entry[0];
         const val = entry[1];
@@ -2157,8 +2212,11 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const scheduler = workflowRunner?.getScheduler();
-      const schedule = await scheduler?.getSchedule(scheduleId);
-      
+      const found = await scheduler?.getSchedule(scheduleId);
+      // A schedule of a workflow the caller may not view is reported exactly
+      // like an unknown one.
+      const [schedule] = found ? await this.visibleSchedules(workflowRunner, [found]) : [];
+
       if (!schedule) {
         throw new Error(`Workflow schedule ${scheduleId} not found`);
       }
@@ -2354,7 +2412,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         'debug'
       );
 
-      return schedules.map((schedule: IScheduledWorkflow) => {
+      const visible = await this.visibleSchedules(workflowRunner, schedules);
+      return visible.map((schedule: IScheduledWorkflow) => {
         return {
           ...schedule.config,
           lastRun: schedule.lastRun,
@@ -2391,7 +2450,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     try {
       const workflowRunner = await this.getWorkflowRunner();
       const scheduler = workflowRunner?.getScheduler();
-      const schedules = scheduler?.filterSchedulesByWorkflowProperties(nameSpace, name, version) || [];
+      const schedules = await this.visibleSchedules(
+        workflowRunner,
+        scheduler?.filterSchedulesByWorkflowProperties(nameSpace, name, version) || [],
+      );
       
       // Apply pagination if provided
       const page = pagination?.page || 1;

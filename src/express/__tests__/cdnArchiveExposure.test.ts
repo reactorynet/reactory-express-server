@@ -46,6 +46,19 @@ jest.mock('passport', () => ({
     authenticate: () => (req: any, _res: any, next: any) => {
       if (req.headers['x-test-user'] === 'real') {
         req.user = { id: '507f1f77bcf86cd799439011', roles: ['USER'], anon: false };
+        // The archived-log handler also asks the workflow service whether the
+        // caller may see the run (WP-04). This caller may: an administrator or
+        // operator of the run's client. `cdnWorkflowFiles.test.ts` covers the
+        // decision itself with the real service.
+        req.context = {
+          getService: () => ({ getWorkflowInstanceLogAccess: async () => ({ permitted: true, definitionId: null as string | null }) }),
+        };
+      } else if (req.headers['x-test-user'] === 'other') {
+        // Signed in, but may not see the run.
+        req.user = { id: '507f1f77bcf86cd799439012', roles: ['USER'], anon: false };
+        req.context = {
+          getService: () => ({ getWorkflowInstanceLogAccess: async () => ({ permitted: false, definitionId: null as string | null }) }),
+        };
       } else {
         req.user = { id: -1, roles: ['ANON'], anon: true, hasRole: () => false };
       }
@@ -189,6 +202,13 @@ describe('CDNRouter archive exposure (B1)', () => {
     expect(log.contentType).toContain('text/plain');
     // Decoded, not gzip bytes — the whole reason the handler exists.
     expect(log.body).toBe('run log line\n');
+  });
+
+  it('does not serve a log to an authenticated caller who may not see the run', async () => {
+    const log = await get(`${BUCKET}/logs/abc.log.gz`, { 'x-test-user': 'other' });
+
+    expect(log.status).toBe(404);
+    expect(log.body).not.toContain('run log line');
   });
 
   it('does not serve an authenticated caller the payload artefacts either', async () => {

@@ -1097,8 +1097,8 @@ describe('WorkflowResolver with workflow access enforced by the service', () => 
       partner: CLIENT,
       log: jest.fn(),
       warn: jest.fn(),
-      // The resolvers' coarse gate: every caller here is at least a USER.
-      hasRole: (role: string) => role === 'USER' || (user === WORKFLOW_ADMIN && role === 'WORKFLOW_ADMIN'),
+      // The resolvers' coarse gate: the roles of the caller's memberships.
+      hasRole: (role: string) => (user?.memberships || []).some((m: any) => m.roles.includes(role)),
       colors: { green: (t: string) => t },
     };
     context.getService = (id: string) => {
@@ -1210,6 +1210,93 @@ describe('WorkflowResolver with workflow access enforced by the service', () => 
 
     it('workflowInstanceLogFileUrl builds no URL for another user\'s run', async () => {
       expect(await resolver.getWorkflowInstanceLogFileUrl({}, { instanceId: 'run-other' }, contextFor(USER))).toBeNull();
+    });
+  });
+
+  describe('schedules (WP-04)', () => {
+    const OPERATOR = { _id: 'b00000000000000000000004', memberships: [membership(['USER', 'WORKFLOW_OPERATOR'])] };
+    const scheduleOf = (id: string, workflowId: string) => ({
+      config: {
+        id,
+        name: id,
+        workflow: { id: workflowId },
+        schedule: { cron: '0 * * * *', enabled: true },
+        properties: { apiKey: 'sk-resolver-secret' },
+      },
+      runCount: 0,
+      errorCount: 0,
+      isRunning: false,
+    });
+    let entries: any[];
+
+    beforeEach(() => {
+      entries = [scheduleOf('open-1', 'core.OpenWorkflow@1.0.0'), scheduleOf('deploy-1', 'core.DeployLike@1.0.0')];
+      runner.getAllWorkflowInstances = (): any[] => [];
+      runner.getConfiguration = (): any => undefined;
+      runner.getScheduler = () => ({
+        getSchedules: () => new Map(entries.map((e) => [e.config.id, e])),
+        getSchedulesForWorkflow: (workflowId: string) => entries.filter((e) => e.config.workflow.id === workflowId),
+      });
+    });
+
+    const openObj = { id: 'core.OpenWorkflow@1.0.0', nameSpace: 'core', name: 'OpenWorkflow', version: '1.0.0' };
+    const lockedObj = { id: 'core.DeployLike@1.0.0', nameSpace: 'core', name: 'DeployLike', version: '1.0.0' };
+
+    /** The paths every signed-in user reaches: the workflow's field and the status query. */
+    const throughUserPaths = async (user: any) => {
+      const context = contextFor(user);
+      return {
+        field: await resolver.workflowSchedules(openObj, {}, context),
+        lockedField: await resolver.workflowSchedules(lockedObj, {}, context),
+        status: (await resolver.getWorkflowStatus({}, { name: 'core.OpenWorkflow@1.0.0' }, context) as any).schedules,
+        lockedStatus: (await resolver.getWorkflowStatus({}, { name: 'core.DeployLike@1.0.0' }, context) as any).schedules,
+      };
+    };
+
+    /** The schedule queries, gated to administrators and operators. */
+    const throughScheduleQueries = async (user: any) => {
+      const context = contextFor(user);
+      return {
+        byWorkflow: await resolver.getWorkflowSchedule({}, { id: 'core.OpenWorkflow@1.0.0' }, context),
+        lockedByWorkflow: await resolver.getWorkflowSchedule({}, { id: 'core.DeployLike@1.0.0' }, context),
+        list: (await resolver.getWorkflowSchedules({}, { pagination: { page: 1, limit: 10 } }, context) as any).schedules,
+      };
+    };
+
+    it.each([
+      ['a USER', USER],
+      ['a workflow operator', OPERATOR],
+    ])('%s gets schedules without properties, and none of a workflow it cannot view', async (_label, user) => {
+      const paths = await throughUserPaths(user);
+      expect(paths.field.map((s: any) => s.id)).toEqual(['open-1']);
+      expect(paths.status.map((s: any) => s.id)).toEqual(['open-1']);
+      expect(paths.lockedField).toEqual([]);
+      expect(paths.lockedStatus).toEqual([]);
+      expect(JSON.stringify(paths)).not.toContain('sk-resolver-secret');
+      expect(paths.field[0].properties).toBeNull();
+    });
+
+    it('a USER is still refused the schedule queries by their role gate', async () => {
+      await expect(throughScheduleQueries(USER)).rejects.toThrow();
+    });
+
+    it('an operator gets from the schedule queries only schedules of workflows it can view, without properties', async () => {
+      const paths = await throughScheduleQueries(OPERATOR);
+      expect(paths.list.map((s: any) => s.id)).toEqual(['open-1']);
+      expect(paths.byWorkflow.map((s: any) => s.id)).toEqual(['open-1']);
+      expect(paths.lockedByWorkflow).toEqual([]);
+      expect(JSON.stringify(paths)).not.toContain('sk-resolver-secret');
+      expect(paths.list[0].properties).toBeNull();
+    });
+
+    it('a workflow admin of the client gets every schedule with its properties', async () => {
+      const paths = { ...(await throughUserPaths(WORKFLOW_ADMIN)), ...(await throughScheduleQueries(WORKFLOW_ADMIN)) };
+      expect(paths.lockedField.map((s: any) => s.id)).toEqual(['deploy-1']);
+      expect(paths.lockedByWorkflow.map((s: any) => s.id)).toEqual(['deploy-1']);
+      expect(paths.list.map((s: any) => s.id)).toEqual(['open-1', 'deploy-1']);
+      for (const schedule of [...paths.field, ...paths.lockedField, ...paths.byWorkflow, ...paths.list, ...paths.status, ...paths.lockedStatus]) {
+        expect(schedule.properties).toEqual({ apiKey: 'sk-resolver-secret' });
+      }
     });
   });
 

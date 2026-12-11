@@ -44,7 +44,8 @@
  * Access rules once inside:
  *   - `<…>/logs/<id>.log.gz` → serve decoded, but ONLY to a real authenticated
  *     user (the anonymous strategy always succeeds, so being past passport proves
- *     nothing);
+ *     nothing) who may see run `<id>` (`workflowRunFileAccess.ts`); anyone else
+ *     gets the 404 a missing log gets;
  *   - anything else in the subtree (the NDJSON payload, the manifests, any future
  *     artefact) → 404, even for an authenticated caller. They are restore/audit
  *     export artefacts, not downloads.
@@ -55,6 +56,8 @@ import * as path from 'path';
 import * as zlib from 'zlib';
 
 import logger from '@reactory/server-core/logging';
+
+import { isAuthenticatedUser, runFileAccess } from './workflowRunFileAccess';
 
 /** Every archived artefact lives under this prefix (for cheap pre-checks/tests). */
 export const ARCHIVE_ROOT_PREFIX = '/workflows/archive';
@@ -95,23 +98,9 @@ export function isArchivedPayloadPath(requestPath: string): boolean {
   return isArchivePath(requestPath) && !isArchivedWorkflowLogPath(requestPath);
 }
 
-/**
- * True when the request carries a REAL identity.
- *
- * ReactoryAnonStrategy always succeeds with `{ id: -1, anon: true }`, so the
- * presence of `req.user` is not evidence of authentication. Both markers are
- * checked, plus the absence of an id entirely.
- */
-export function isAuthenticatedUser(user: any): boolean {
-  if (!user || typeof user !== 'object') return false;
-  if (user.anon === true) return false;
-
-  const id = user.id;
-  if (id === undefined || id === null || id === '') return false;
-  if (id === -1 || id === '-1') return false;
-
-  return true;
-}
+// `isAuthenticatedUser` moved to `workflowRunFileAccess.ts`, which both workflow
+// file handlers share; re-exported here for existing importers.
+export { isAuthenticatedUser };
 
 /**
  * `realpath` the longest existing prefix of `target`, then re-append the rest.
@@ -120,7 +109,7 @@ export function isAuthenticatedUser(user: any): boolean {
  * way we canonicalise the archive root, and resolves symlinks + case folding for
  * the part that does exist.
  */
-function realpathLongestExisting(target: string): string {
+export function realpathLongestExisting(target: string): string {
   let current = path.resolve(target);
   const tail: string[] = [];
 
@@ -248,7 +237,7 @@ export function resolveArchiveDecision(
  * anything inside the archive — so static never sees an archived path at all.
  */
 export function serveArchivedWorkflowLog(
-  req: { path: string; user?: any },
+  req: { path: string; user?: any; context?: any; partner?: any },
   res: any,
   next: (error?: any) => void,
 ): void {
@@ -284,6 +273,37 @@ export function serveArchivedWorkflowLog(
 
   const file = decision.file as string;
 
+  // Only for a caller who may see the run (WP-04): its initiator, or a workflow
+  // administrator or operator of its client. An archived run is usually gone
+  // from the live collection, so in practice that means administrators and
+  // operators, as for the URL `workflowInstanceLogFileUrl` mints. A refusal is
+  // the same 404 as a missing file.
+  runFileAccess(req, archivedLogInstanceId(file))
+    .then((access) => {
+      if (!access.permitted) {
+        logger.warn('Refused an archived workflow log the caller may not see', { path: req.path });
+        res.status(404).send('Archived log not found');
+        return;
+      }
+      sendArchivedLog(file, res);
+    })
+    .catch((error) => next(error));
+}
+
+/**
+ * The run an archived log belongs to: `<instanceId>.log.gz`, or a rotated
+ * segment `<instanceId>.<n>.log.gz` (see `resolveArchivedLogSegmentPath`).
+ */
+export function archivedLogInstanceId(file: string): string {
+  const name = path.basename(String(file ?? ''));
+  const withoutSuffix = name.toLowerCase().endsWith(ARCHIVED_LOG_SUFFIX)
+    ? name.slice(0, -ARCHIVED_LOG_SUFFIX.length)
+    : name;
+  return withoutSuffix.replace(/\.\d+$/, '');
+}
+
+/** Read, decode and send an archived log the caller may have. */
+function sendArchivedLog(file: string, res: any): void {
   // A single read, with no preceding existsSync: a check-then-use pair on the
   // same path is a race, and the read already tells us whether the file is there.
   fs.readFile(file, (readError: NodeJS.ErrnoException | null, compressed: Buffer) => {
