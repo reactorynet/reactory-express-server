@@ -388,24 +388,40 @@ const nodeTransport: OutboundTransport = (request) =>
       clearTimeout(timer);
       fn();
     };
+    // Reject first, then tear the connection down. Once a response has started,
+    // whether `destroy(err)` emits 'error', and whether the response still emits
+    // 'end' for data already parsed, differs between Node versions (Node 24
+    // emits no 'error' and does emit 'end'), so the outcome must never depend on
+    // events that follow the destroy.
+    const fail = (err: Error) => {
+      settle(() => reject(err));
+      client.destroy(err);
+    };
 
     const client = (isHttps ? https : http).request(options as https.RequestOptions, (res) => {
       const declared = Number(res.headers['content-length']);
       if (Number.isFinite(declared) && declared > request.maxResponseBytes) {
-        client.destroy(tooLarge(request.maxResponseBytes));
+        fail(tooLarge(request.maxResponseBytes));
         return;
       }
       const chunks: Buffer[] = [];
       let size = 0;
       res.on('data', (chunk: Buffer) => {
+        if (settled) return;
         size += chunk.length;
         if (size > request.maxResponseBytes) {
-          client.destroy(tooLarge(request.maxResponseBytes));
+          fail(tooLarge(request.maxResponseBytes));
           return;
         }
         chunks.push(chunk);
       });
-      res.on('end', () =>
+      res.on('end', () => {
+        // A response that ends short of its declared length was cut off.
+        // `complete` is missing from the installed Node typings but present at run time.
+        if (!(res as http.IncomingMessage & { complete?: boolean }).complete) {
+          fail(new Error('the connection closed before the response was complete'));
+          return;
+        }
         settle(() =>
           resolve({
             status: res.statusCode || 0,
@@ -413,13 +429,19 @@ const nodeTransport: OutboundTransport = (request) =>
             headers: flattenHeaders(res.headers),
             body: Buffer.concat(chunks),
           }),
-        ),
-      );
-      res.on('error', (err) => settle(() => reject(err)));
+        );
+      });
+      res.on('error', (err) => fail(err));
+      res.on('close', () => {
+        if (!settled) fail(new Error('the connection closed before the response was complete'));
+      });
     });
 
-    const timer = setTimeout(() => client.destroy(timedOut(request.timeoutMs)), Math.max(1, request.timeoutMs));
+    const timer = setTimeout(() => fail(timedOut(request.timeoutMs)), Math.max(1, request.timeoutMs));
     client.on('error', (err) => settle(() => reject(err)));
+    client.on('close', () => {
+      if (!settled) settle(() => reject(new Error('the connection closed before a response was received')));
+    });
     if (request.body) client.write(request.body);
     client.end();
   });

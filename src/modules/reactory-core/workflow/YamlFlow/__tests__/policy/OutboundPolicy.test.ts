@@ -593,6 +593,49 @@ describe('restrictedRequest with the node transport, against a local server', ()
     expect(err.code).toBe('OUTBOUND_TOO_LARGE');
   });
 
+  it('refuses an oversized body that arrives in a single write', async () => {
+    process.env[ENV_OUTBOUND_MAX_RESPONSE_BYTES] = '1024';
+    configureOutboundPolicy({ resolve: fakeResolver({ 'pinned.test': ['127.0.0.1'] }).resolve });
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.alloc(64 * 1024, 97));
+    };
+    // No Content-Length: the server sends it chunked.
+    const err = await refusal(
+      restrictedRequest(`http://pinned.test:${port}/big`, {}, { allowedHosts: [`pinned.test:${port}`] }),
+    );
+    expect(err.code).toBe('OUTBOUND_TOO_LARGE');
+  });
+
+  it('times out a body that is still arriving', async () => {
+    configureOutboundPolicy({ resolve: fakeResolver({ 'pinned.test': ['127.0.0.1'] }).resolve });
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('first part');
+      // ...and never the rest.
+    };
+
+    const started = Date.now();
+    const err = await refusal(
+      restrictedRequest(`http://pinned.test:${port}/drip`, { timeoutMs: 200 }, { allowedHosts: [`pinned.test:${port}`] }),
+    );
+    expect(err.code).toBe('OUTBOUND_TIMEOUT');
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('fails a response cut off before its declared length', async () => {
+    configureOutboundPolicy({ resolve: fakeResolver({ 'pinned.test': ['127.0.0.1'] }).resolve });
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-length': '1000' });
+      res.write('only a little');
+      setTimeout(() => (res as http.ServerResponse & { socket?: { destroy(): void } }).socket?.destroy(), 20);
+    };
+
+    await expect(
+      restrictedRequest(`http://pinned.test:${port}/cut`, {}, { allowedHosts: [`pinned.test:${port}`] }),
+    ).rejects.toThrow();
+  });
+
   it('refuses a body whose declared length is larger than the cap', async () => {
     process.env[ENV_OUTBOUND_MAX_RESPONSE_BYTES] = '1024';
     configureOutboundPolicy({ resolve: fakeResolver({ 'pinned.test': ['127.0.0.1'] }).resolve });
