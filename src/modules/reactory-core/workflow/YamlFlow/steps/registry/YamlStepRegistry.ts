@@ -343,7 +343,8 @@ export class YamlStepRegistry implements IStepTrustLookup {
       trust: 'safe',
     });
 
-    // In-process timer. Note: the duration is not capped.
+    // In-process timer. Restricted runs are capped at
+    // REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS (default one hour).
     this.registerStep('delay', DelayStep, {
       description: 'Add delays between workflow steps',
       version: '1.0.0',
@@ -351,7 +352,8 @@ export class YamlStepRegistry implements IStepTrustLookup {
     });
 
     // Checks run data against a schema or rules. Patterns are compiled with
-    // RegExp, never evaluated as code.
+    // RegExp, never evaluated as code. Restricted runs test them with length
+    // limits and a time bound (policy/BoundedRegex.ts).
     this.registerStep('validation', ValidationStep, {
       description: 'Validate data against schemas',
       version: '1.0.0',
@@ -542,23 +544,32 @@ export class YamlStepRegistry implements IStepTrustLookup {
       trust: 'privileged',
     });
 
-    // ── Privileged: network, services, other workflows ───────────────────────
-    // service_invoke, api_call and the graphql steps stay privileged until an
-    // allowlist and an outbound address policy exist for them.
+    // ── Network, services, other workflows ───────────────────────────────────
 
+    // Safe: in a restricted run every request goes through the outbound policy
+    // (policy/OutboundPolicy.ts): public addresses and default ports only unless
+    // the client allowlist names the host, the connection pinned to the checked
+    // address, redirects re-checked, a timeout and a response size cap.
     this.registerStep('api_call', ApiCallStep, {
       description: 'Make HTTP API calls',
       version: '1.0.0',
-      trust: 'privileged',
+      trust: 'safe',
     });
 
-    // Calls any method on any registered service.
+    // Safe: a restricted run may call only the methods services have opted in
+    // from code (policy/ServiceInvokeAllowlist.ts); the list starts empty.
     this.registerStep('service_invoke', ServiceInvokeStep, {
       description: 'Invoke a Reactory service method',
       version: '1.0.0',
-      trust: 'privileged',
+      trust: 'safe',
     });
 
+    // The graphql steps stay privileged. graphql_query and graphql_mutate post
+    // to the server's own API with the run user's bearer token, at an address
+    // taken from the instance env, which a restricted author controls; the
+    // in-process services they try first are not registered, so they always use
+    // HTTP. graphql posts to any endpoint with author-supplied headers. Opening
+    // them needs an in-process executor that never forwards the token.
     this.registerStep('graphql', GraphQLStep, {
       description: 'Execute GraphQL query or mutation',
       version: '1.0.0',
@@ -599,13 +610,13 @@ export class YamlStepRegistry implements IStepTrustLookup {
       trust: 'privileged',
     });
 
-    // Starts another workflow and can return its instance data. Until starting
-    // a workflow is access-checked as the run identity, this would let a
-    // restricted definition start workflows its author cannot.
+    // Safe: starts the child through core.ReactoryWorkflowService with the
+    // run's own context, so the service's start check applies to the run
+    // identity, and reads the child back through the same service.
     this.registerStep('invoke_workflow', InvokeWorkflowStep, {
       description: 'Start (and optionally await) another workflow',
       version: '1.0.0',
-      trust: 'privileged',
+      trust: 'safe',
     });
 
     // Catch-all whose meaning is defined by whoever handles it.

@@ -186,11 +186,11 @@ describe('findStepTrustViolations', () => {
   });
 
   it('lists every privileged step, not just the first', () => {
-    const steps = [shell('one'), note(), { id: 'q', type: 'mongo_query', config: {} }, { id: 's', type: 'service_invoke', config: {} }];
+    const steps = [shell('one'), note(), { id: 'q', type: 'mongo_query', config: {} }, { id: 's', type: 'graphql_query', config: {} }];
     expect(violationsOf(steps).map((v) => `${v.stepId}:${v.stepType}`)).toEqual([
       'one:cli_command',
       'q:mongo_query',
-      's:service_invoke',
+      's:graphql_query',
     ]);
   });
 

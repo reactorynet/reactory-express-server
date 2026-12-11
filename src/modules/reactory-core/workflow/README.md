@@ -347,7 +347,7 @@ private discoverModuleSteps(): void {
 
 ### Step Trust and Workflow Tiers
 
-Every registered step type has a trust level, `safe` or `privileged`, set with the `trust` registration option. A step is `safe` only when it works on the run's own data (inputs, variables, step results, the instance `env`) and cannot reach the file system, a shell, a database, the network, another workflow instance's data or arbitrary server code, and does not evaluate code the author supplied. A step registered without `trust` is `privileged`, so a module's steps stay closed until someone reviews them and registers them with `trust: 'safe'`. The level of each core step, with the reason, is next to its registration in `YamlStepRegistry.registerDefaultSteps()`, and `getStepCatalog()` returns it.
+Every registered step type has a trust level, `safe` or `privileged`, set with the `trust` registration option. A step is `safe` only when it works on the run's own data (inputs, variables, step results, the instance `env`) and cannot reach the file system, a shell, a database, the network, another workflow instance's data or arbitrary server code, and does not evaluate code the author supplied, or when it reaches beyond the run only under controls that a restricted run applies (below). A step registered without `trust` is `privileged`, so a module's steps stay closed until someone reviews them and registers them with `trust: 'safe'`. The level of each core step, with the reason, is next to its registration in `YamlStepRegistry.registerDefaultSteps()`, and `getStepCatalog()` returns it.
 
 Each built YAML definition has a tier, passed as the optional second argument of `buildYamlWorkflowClass(definition, tier)`:
 
@@ -358,7 +358,7 @@ Each built YAML definition has a tier, passed as the optional second argument of
 | `condition`, `while`, `for_each` expressions | JavaScript, run with `new Function` | Interpreted by the safe evaluator; see below |
 | `while` iterations, `for_each` items | Not bounded | Bounded; see `docs/ENVIRONMENT_CONFIGURATION.md` |
 
-The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved.
+The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".
 
 #### Expressions in restricted workflows
 
