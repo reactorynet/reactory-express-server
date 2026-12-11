@@ -91,32 +91,6 @@ describe('SecurityManager', () => {
     });
   });
 
-  describe('checkWorkflowPermission (retired)', () => {
-    beforeEach(async () => {
-      await securityManager.initialize();
-    });
-
-    it.each([
-      ['admin', 'reactory.StartupWorkflow', 'execute'],
-      ['user1', 'reactory.DataProcessingWorkflow', 'execute'],
-      ['someone', 'workflow.without.permissions', 'view'],
-    ])('denies %s on %s (%s)', async (userId, workflowId, action) => {
-      await expect(securityManager.checkWorkflowPermission(userId, workflowId, '1.0.0', action)).resolves.toBe(false);
-    });
-
-    it('denies a user that was added', async () => {
-      securityManager.addUser({
-        id: 'known', username: 'known', email: 'known@example.test', roles: ['admin'], permissions: ['workflow.execute'], active: true,
-      });
-      await expect(securityManager.checkWorkflowPermission('known', 'any.workflow', '1.0.0')).resolves.toBe(false);
-    });
-
-    it('records nothing in the audit log', async () => {
-      await securityManager.checkWorkflowPermission('user1', 'any.workflow', '1.0.0');
-      expect(securityManager.getAuditLogs()).toEqual([]);
-    });
-  });
-
   describe('input validation', () => {
     beforeEach(async () => {
       await securityManager.initialize();

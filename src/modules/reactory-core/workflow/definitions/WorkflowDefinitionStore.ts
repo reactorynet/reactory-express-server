@@ -188,6 +188,9 @@ export const WORKFLOW_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
+/** `mongoose.ConnectionStates.connected`. */
+const CONNECTED_STATE = 1;
+
 const DEFAULT_LIST_LIMIT = 100;
 const MAX_LIST_LIMIT = 500;
 
@@ -707,6 +710,59 @@ export class WorkflowDefinitionStore {
       .sort({ nameSpace: 1, name: 1, createdAt: 1 })
       .skip(skip)
       .limit(limit)
+      .lean<WorkflowDefinitionRecord[]>();
+  }
+
+  /* ----------------------------- runner reads (WP-31) -------------------- */
+
+  /**
+   * Whether the model's database connection is open. A model with no
+   * connection state (the in-memory stand-in) counts as available. The
+   * runner asks before reading, so a server with no database does not wait
+   * for Mongoose to give up on a buffered query.
+   */
+  isAvailable(): boolean {
+    const readyState = (this.model as unknown as { db?: { readyState?: unknown } })?.db?.readyState;
+    return typeof readyState !== 'number' || readyState === CONNECTED_STATE;
+  }
+
+  /**
+   * Every version the runner should hold: published, not deleted. Oldest
+   * change first.
+   */
+  async listRunnable(): Promise<WorkflowDefinitionRecord[]> {
+    return this.model
+      .find({ status: 'published', deletedAt: null })
+      .sort({ updatedAt: 1 })
+      .lean<WorkflowDefinitionRecord[]>();
+  }
+
+  /**
+   * Every version (never a draft) whose `updatedAt` is later than `since`,
+   * disabled and deleted ones included, oldest change first; all of them when
+   * `since` is null. `watermark` is the newest `updatedAt` returned, or null.
+   *
+   * Publishing, disabling, enabling, deleting and changing the access block
+   * all set `updatedAt`, so this is how a server learns what another changed.
+   */
+  async changedSince(since: Date | null): Promise<{ definitions: WorkflowDefinitionRecord[]; watermark: Date | null }> {
+    const filter: Record<string, unknown> = { status: { $ne: 'draft' } };
+    if (since) filter.updatedAt = { $gt: since };
+    const definitions = await this.model.find(filter).sort({ updatedAt: 1 }).lean<WorkflowDefinitionRecord[]>();
+    let watermark: Date | null = null;
+    for (const definition of definitions) {
+      const at = definition.updatedAt ? new Date(definition.updatedAt) : null;
+      if (at && (!watermark || at.getTime() > watermark.getTime())) watermark = at;
+    }
+    return { definitions, watermark };
+  }
+
+  /** Every version of one workflow (never the draft), disabled and deleted ones included. */
+  async listVersions(nameSpace: string, name: string): Promise<WorkflowDefinitionRecord[]> {
+    if (typeof nameSpace !== 'string' || typeof name !== 'string') return [];
+    return this.model
+      .find({ nameSpace, name, status: { $ne: 'draft' } })
+      .sort({ updatedAt: 1 })
       .lean<WorkflowDefinitionRecord[]>();
   }
 

@@ -833,6 +833,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   /**
    * Load and parse a YAML workflow definition from the workflow's registered location.
    * Always returns a result – check loadStatus and errors for failure details.
+   *
+   * A user-owned definition (registry origin `user`, WP-31) has no file: its
+   * source and designer sidecar come from the definition store, for the exact
+   * version the registry entry was built from, and `sourceType` is `USER`.
    */
   async getWorkflowYamlDefinition(
     nameSpace: string,
@@ -849,11 +853,20 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     let resolvedFilePath: string | null = null;
     let resolvedSourceType: WorkflowSourceType = 'MODULE';
     let parsed: any;
+    let storedDesigner: string | null = null;
 
     const workflow = await this.yamlStageRegistryLookup(nameSpace, name, version, errors);
     let loadStatus = this.yamlRegistryStatus(workflow, nameSpace, name, errors);
 
-    if (loadStatus === 'SUCCESS') {
+    // Same test as isUserOwnedWorkflowEntry (workflow/definitions/userWorkflowEntry.ts).
+    if (loadStatus === 'SUCCESS' && workflow?.origin === 'user') {
+      const stored = await this.yamlStageStoreRead(workflow, errors, deps);
+      yamlSource = stored.yamlSource;
+      parsed = stored.parsed;
+      storedDesigner = stored.designer;
+      resolvedSourceType = 'USER';
+      loadStatus = stored.loadStatus;
+    } else if (loadStatus === 'SUCCESS') {
       const resolved = this.yamlStageFileResolve(workflow, nameSpace, name, version, errors, deps);
       resolvedFilePath = resolved.filePath;
       resolvedSourceType = resolved.sourceType;
@@ -917,6 +930,23 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       loadStatus,
       errors: hasErrors ? errors : undefined,
     };
+
+    // A user-owned definition keeps its designer sidecar in the store.
+    if (storedDesigner) {
+      try {
+        const designParsed: any = yaml.load(storedDesigner);
+        if (designParsed?.designer) result.designer = designParsed.designer;
+        if (designParsed?.steps && result.steps?.length) {
+          reattachDesigner(result.steps, designParsed.steps);
+        }
+      } catch (err) {
+        this.context.log(
+          `Failed to merge the stored designer sidecar for ${nameSpace}.${name}: ${err instanceof Error ? err.message : String(err)}`,
+          { err },
+          'warn'
+        );
+      }
+    }
 
     // Merge the sibling <name>.design.yaml back into the response so the designer
     // receives the same shape (workflow-level `designer` + per-step `designer`).
@@ -988,6 +1018,46 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       });
       return null;
     }
+  }
+
+  /**
+   * Stage 2–4 for a user-owned definition: read the published version the
+   * registry entry was built from out of the definition store, and parse it.
+   * A version that is no longer published (disabled or deleted since) is
+   * NOT_FOUND.
+   */
+  private async yamlStageStoreRead(
+    workflow: any,
+    errors: IYamlLoadError[],
+    deps: { yaml: typeof import('js-yaml') }
+  ): Promise<{ yamlSource: string | undefined; parsed: any; designer: string | null; loadStatus: YamlLoadStatus }> {
+    const { nameSpace, name, version } = workflow;
+    let record: any = null;
+    try {
+      const runner = await this.getWorkflowRunner();
+      const definitions = runner?.getUserDefinitions?.();
+      if (!definitions) throw new Error('User-owned workflow definitions are turned off on this server');
+      record = await definitions.readPublished(nameSpace, name, version);
+    } catch (err) {
+      errors.push({ stage: 'FILE_READ', message: err instanceof Error ? err.message : String(err), code: 'STORE_READ_ERROR' });
+      return { yamlSource: undefined, parsed: null, designer: null, loadStatus: 'IO_ERROR' };
+    }
+    if (!record) {
+      errors.push({
+        stage: 'FILE_READ',
+        message: `${nameSpace}.${name}@${version} is no longer published`,
+        code: 'DEFINITION_NOT_PUBLISHED',
+      });
+      return { yamlSource: undefined, parsed: null, designer: null, loadStatus: 'NOT_FOUND' };
+    }
+    const yamlSource = typeof record.yaml === 'string' ? record.yaml : '';
+    const parsed = this.yamlStageParse(yamlSource, nameSpace, name, errors, deps);
+    return {
+      yamlSource,
+      parsed,
+      designer: typeof record.designer === 'string' && record.designer.trim() ? record.designer : null,
+      loadStatus: parsed == null ? 'PARSE_ERROR' : 'SUCCESS',
+    };
   }
 
   /** Validate registry result and return initial load status. */

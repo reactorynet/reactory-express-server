@@ -129,23 +129,11 @@ await securityManager.initialize();
 
 ### Permission Checking
 
-```typescript
-// Check if user can execute workflow
-const hasPermission = await securityManager.checkWorkflowPermission(
-  'user123',
-  'data-processing',
-  '1.0.0',
-  'execute'
-);
-
-if (hasPermission) {
-  // Execute workflow
-  await workflowRunner.startWorkflow('data-processing', '1.0.0', data);
-} else {
-  // Handle permission denied
-  throw new Error('Insufficient permissions');
-}
-```
+`SecurityManager` no longer decides who may see or start a workflow, and its
+`checkWorkflowPermission` method has been removed. Workflow access is decided by
+`core.WorkflowAccessService@1.0.0`, which `ReactoryWorkflowService` consults on
+every door (GraphQL, REST, CLI). The sections below that still mention workflow
+permissions describe the former design.
 
 ### Input Validation
 
@@ -512,7 +500,6 @@ new SecurityManager(config: ISecurityManagerConfig)
 #### Methods
 
 - `initialize(): Promise<void>` - Initialize the security manager
-- `checkWorkflowPermission(userId: string, workflowId: string, version: string, action?: string): Promise<boolean>`
 - `validateInput(data: any, schema?: Record<string, any>): IInputValidationResult`
 - `checkRateLimit(identifier: string, limit: number, window: number): IRateLimitInfo`
 - `logAuditEvent(userId: string | undefined, action: string, resource: string, resourceId: string, details: Record<string, any>, ipAddress?: string, userAgent?: string): Promise<void>`
