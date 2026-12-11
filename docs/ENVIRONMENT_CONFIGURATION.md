@@ -133,3 +133,95 @@ Every script in `bin/` conforms to this pattern:
 | `bin/build.sh` | `copy_env_file`, `source_env_file`, packages resolved `.env` into build tar |
 | `bin/depends.sh` | Checks for `.env.<env>`, falls back to base `.env` or `./.env` |
 | `bin/terraform.sh` | Sources base `.env` first if present, then environment override if present |
+
+---
+
+## 6. Secret Encryption Keys (`REACTORY_SECRET_KEYS`)
+
+`src/security/secretCrypto.ts` encrypts secrets that are stored for users, such as keychain entries. It uses AES-256-GCM with a key derived by scrypt from a master key and a random salt per record. Each stored record names the key it was written under, and is bound to its owner and name, so it cannot be copied to another user. Older stores (the OAuth token store and module-specific credential encryption) still use their own variables and are not affected by this section.
+
+### Configuration
+
+```bash
+# kid:key pairs, comma-separated. The first entry is the active key.
+REACTORY_SECRET_KEYS=k2026b:<new key>,k2026a:<older key>
+```
+
+- **Active key**: new records are always written under the first entry. The other entries are only used to read records written under them.
+- **Key id (`kid`)**: 1-64 letters, digits, `.`, `_` or `-`. It is stored in every record, so never rename a key id or change the key behind one.
+- **Key**: at least 16 characters; everything after the first `:` of the entry. Generate one with `openssl rand -base64 32`.
+- **Fallback**: only when `REACTORY_SECRET_KEYS` is unset or blank, `REACTORY_CREDENTIAL_KEY` is used as a single key with the id `default`.
+- **No key**: with neither variable set, the server refuses to encrypt or decrypt secrets (`SecretKeyringMissingError`). It never falls back to `SECRET_SAUCE` or any other variable.
+
+Every server process that reads or writes secrets must have the same keyring.
+
+### Adding a key and retiring an old one
+
+1. **Add** the new key at the **end** of the list on every server instance and restart them. Nothing changes yet, but every instance can now read records written under it.
+2. **Activate** it by moving it to the **front** and restarting again. New records are written under it; existing records still decrypt with their own key.
+3. **Re-encrypt** existing records under the active key with `bin/rotate-user-secrets.sh --apply` (see [Re-encrypting stored secrets](#re-encrypting-stored-secrets)). It uses `reencrypt()`, which skips records already under the active key.
+4. **Retire** the old key by removing its entry once no record uses it (`needsRotation()` is false for every record). A record still under a removed key fails with `UNKNOWN_KEY_ID`.
+
+If you used the fallback, keep reading the old records by listing the credential key under its id: `REACTORY_SECRET_KEYS=k2026a:<new key>,default:<value of REACTORY_CREDENTIAL_KEY>`. Then re-encrypt and retire `default` as above.
+
+On a single instance, steps 1 and 2 can be one change.
+
+### Re-encrypting stored secrets
+
+The keychain (`core.UserKeychainService`) stores each user's secrets in the MongoDB collection `reactory_user_secrets`. `bin/rotate-user-secrets.sh` walks that collection and re-encrypts every record that is not under the active key. It reads the keyring and `MONGOOSE` the same way the server does, from `./.env` or the file given with `--env-file`.
+
+```bash
+# Dry run: decrypts every record that needs rotation, writes nothing.
+bin/rotate-user-secrets.sh
+
+# Re-encrypt.
+bin/rotate-user-secrets.sh --apply
+
+# Another environment file, a summary as JSON, no line per record.
+bin/rotate-user-secrets.sh --apply --json --env-file=config/reactory/.env.production
+```
+
+- Run it after the new key is active on every instance (step 2 above), from a host that has the same `REACTORY_SECRET_KEYS` as the servers, old keys included.
+- The summary counts records scanned (by key id), already current, re-encrypted, changed while the script ran, and failed. It never prints a value, a ciphertext or a key.
+- A record the user replaces while the script runs is left alone; the user's new value is already under the active key.
+- A record that cannot be decrypted is listed with its id, owner, name, key id and error code (`UNKNOWN_KEY_ID` when its key is no longer in the keyring), and the exit code is 1. Fix the keyring and run it again before retiring a key.
+- Exit codes: 0 done, 1 some records failed, 2 no keyring, no database or a bad argument.
+- It is safe to re-run. Retire the old key (step 4) only when a dry run reports nothing left to re-encrypt and no failures.
+
+### Backup and loss
+
+> **Warning:** Losing the keyring makes every stored secret unrecoverable. There is no recovery key. Keep the keyring in a secrets manager and back it up separately from database backups; a database backup without its keyring cannot be decrypted, and a keyring stored beside the database protects nothing.
+
+---
+
+## 7. Workflow Access
+
+`ReactoryWorkflowService` checks every list, read and start of a workflow definition with `core.WorkflowAccessService` (`src/modules/reactory-core/workflow/access/`). Two variables shape what it allows for the workflows that ship with the platform.
+
+### Development workflows (`REACTORY_DEV_WORKFLOWS`)
+
+The `reactory-dev.*` workflows (git commit, test runs, client and desktop builds, local podman deploys, health and self-healing loops) run commands against the server's own source tree. They belong on development servers.
+
+```bash
+# enabled | disabled. Unset: enabled unless NODE_ENV=production.
+REACTORY_DEV_WORKFLOWS=disabled
+```
+
+- **Unset or blank**: registered when `NODE_ENV` is not `production`, not registered when it is.
+- **`enabled`** (or `true`, `on`, `yes`, `1`): registered, also in production.
+- **`disabled`** (or `false`, `off`, `no`, `0`): not registered.
+- **Any other value**: not registered, and a warning is logged at startup.
+
+When they are not registered, the workflow service also treats every workflow in the `reactory-dev` namespace as unknown, for every caller, including copies that earlier runs left in `$REACTORY_DATA/workflows/catalog/reactory-dev/`. Schedules start workflows through the runner directly, so do not schedule a `reactory-dev` workflow on a server where they are turned off.
+
+Whether registered or not, each `reactory-dev` workflow is role-locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN`, `SYSTEM` and `DEVELOPER`: a user with only `USER` can neither see nor start it.
+
+### Platform workflows without roles (`REACTORY_WORKFLOW_PLATFORM_ACCESS`)
+
+A shipped or catalog workflow that declares no roles follows this setting.
+
+- **`legacy-open`** (default): any signed-in user of the client may see and start it, as before access checks existed.
+- **`restricted`**: only `ADMIN` and `WORKFLOW_ADMIN` of the client, and platform roles, may.
+- **Any other value**: `restricted`, with a warning.
+
+A workflow declares roles in its YAML under `metadata.security.roles`, or in its module registration as `roles`. The deployment, cluster sync, archive and purge workflows in `core` ship locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN` and `SYSTEM`, in every version found in the catalog.

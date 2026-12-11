@@ -5,10 +5,60 @@ import { resolver, property, query, mutation } from '@reactory/server-core/model
 import TaskModel, { ITaskDocument } from '../../models/Task';
 import { IReactoryWorkflowService } from '../../services/Workflow/types';
 import { TASK_COMPLETED_EVENT } from '../../workflow/YamlFlow/steps/core/UserActivityStep';
+import { assertWorkflowTaskAccess, assertWorkflowTaskBindingAllowed, WorkflowTaskAccessGrant } from './taskAccess';
 
 const getWorkflowService = (context: Reactory.Server.IReactoryContext): IReactoryWorkflowService => {
   return context.getService('core.ReactoryWorkflowService@1.0.0') as IReactoryWorkflowService;
 };
+
+/**
+ * The fields `updateTask` may change: those of the UpdateTaskInput GraphQL type.
+ * Anything else, such as the task's user, instance or step, stays as it was, so an
+ * update cannot move a task onto someone else or onto a workflow.
+ */
+const UPDATABLE_TASK_FIELDS = [
+  'title',
+  'description',
+  'percentComplete',
+  'category',
+  'workflowStatus',
+  'status',
+  'dueDate',
+  'completionDate',
+  'resultData',
+  'label',
+] as const;
+
+/** Leaves an audit line when a workflow admin acts on a task that is not theirs. */
+const logAdminActionOnTask = (
+  context: Reactory.Server.IReactoryContext,
+  grant: WorkflowTaskAccessGrant,
+  task: any,
+  action: 'updated' | 'completed' | 'deleted',
+) => {
+  if (grant !== 'client_admin') return;
+  context.log(
+    `Task ${task._id.toString()} ${action} by a workflow admin on behalf of its assignee`,
+    { taskId: task._id.toString(), instanceId: task.instanceId, assignee: task.user ? String(task.user) : undefined },
+    'info',
+    'TaskResolver',
+  );
+};
+
+/**
+ * Whether a step of the instance is suspended waiting for this task to complete.
+ * A `user_activity` step waits on the task-completed event keyed by the id of the
+ * task it raised, so a match shows the task came from that step. A task someone
+ * created by hand has no step waiting on its id.
+ */
+const isStepWaitingOnTask = (instance: any, taskId: string): boolean =>
+  Array.isArray(instance?.executionPointers) &&
+  instance.executionPointers.some(
+    (pointer: any) =>
+      pointer?.eventName === TASK_COMPLETED_EVENT &&
+      pointer?.eventKey === taskId &&
+      pointer?.eventPublished !== true,
+  );
 
 // @ts-ignore
 @resolver
@@ -101,7 +151,11 @@ class TaskResolver {
     context: Reactory.Server.IReactoryContext
   ) {
     if (!params.id) return null;
-    return TaskModel.findById(params.id).exec();
+    const task = await TaskModel.findById(params.id).exec();
+    if (!task) return null;
+    // Only the task's own user, or a workflow admin of the instance's client.
+    await assertWorkflowTaskAccess(task, context, 'read');
+    return task;
   }
 
   // MUTATIONS
@@ -131,6 +185,20 @@ class TaskResolver {
     },
     context: Reactory.Server.IReactoryContext
   ) {
+    // A task with an instance or step id is tied to that workflow: a user_activity
+    // step re-uses a pending task it finds for its instance and step, and the task's
+    // completion is what resumes it. Only a workflow admin of the instance's client
+    // may create one. Checked before anything is saved.
+    const binding = await assertWorkflowTaskBindingAllowed(params.input, context);
+    if (binding === 'client_admin') {
+      context.log(
+        `Task bound to workflow instance ${params.input.instanceId} created by a workflow admin`,
+        { instanceId: params.input.instanceId, stepId: params.input.stepId },
+        'info',
+        'TaskResolver',
+      );
+    }
+
     const task = new TaskModel({
       ...params.input,
       user: context.user._id,
@@ -173,7 +241,18 @@ class TaskResolver {
       throw new Error(`Task not found with ID: ${params.id}`);
     }
 
-    Object.assign(task, params.input, { updatedAt: new Date() });
+    // Only the task's own user, or a workflow admin of the instance's client.
+    // Checked before anything is changed.
+    const grant = await assertWorkflowTaskAccess(task, context, 'update');
+    logAdminActionOnTask(context, grant, task, 'updated');
+
+    const changes: Record<string, any> = {};
+    for (const field of UPDATABLE_TASK_FIELDS) {
+      if (params.input && Object.prototype.hasOwnProperty.call(params.input, field)) {
+        changes[field] = (params.input as any)[field];
+      }
+    }
+    Object.assign(task, changes, { updatedAt: new Date() });
     await task.save();
 
     return task;
@@ -197,6 +276,11 @@ class TaskResolver {
         task: null,
       };
     }
+
+    // Only the task's own user, or a workflow admin of the instance's client, may
+    // complete it. Checked before anything is written or published.
+    const grant = await assertWorkflowTaskAccess(task, context, 'complete');
+    logAdminActionOnTask(context, grant, task, 'completed');
 
     // Mark task as completed. `completedBy` is taken from the AUTHENTICATED context,
     // never from the submitted payload: for an approval gate the approver's identity
@@ -240,23 +324,41 @@ class TaskResolver {
         const workflowService = getWorkflowService(context);
         const instance = await workflowService.getWorkflowHistoryById(task.instanceId);
         const tenantId = (instance as any)?.tenantId || undefined;
+        const taskId = task._id.toString();
 
         signalResult = await workflowService.publishWorkflowEvent(
           TASK_COMPLETED_EVENT,
-          task._id.toString(),
+          taskId,
           resumePayload,
           tenantId
         );
 
-        // Legacy path: tasks raised before the task-id correlation existed are woken
-        // by matching the waiting pointer. It is a no-op when nothing matches, so it
-        // is safe to attempt after the publish above.
+        // When the publish fails, try once more, but only if a step of the instance
+        // is waiting on THIS task, which proves a user_activity step raised it.
+        //
+        // This used to call signalWorkflowInstance(instanceId, payload, stepId),
+        // which publishes to every step waiting on the instance (or every step with
+        // that name), each under its own event key. A task created by hand with
+        // someone else's instance id could therefore resume their approval gate, or
+        // a wait_event step whose secret correlation key it never knew. No step ever
+        // waited on a user task under any other key: suspension and the task-id
+        // correlation were introduced together, so nothing legitimate is lost.
         if (signalResult && (signalResult as any).success === false) {
-          signalResult = await workflowService.signalWorkflowInstance(
-            task.instanceId,
-            resumePayload,
-            task.stepId
-          );
+          if (isStepWaitingOnTask(instance, taskId)) {
+            signalResult = await workflowService.publishWorkflowEvent(
+              TASK_COMPLETED_EVENT,
+              taskId,
+              resumePayload,
+              tenantId
+            );
+          } else {
+            context.log(
+              `Task ${taskId} did not resume workflow instance ${task.instanceId}: no step is waiting on it`,
+              { taskId, instanceId: task.instanceId, publishMessage: (signalResult as any).message },
+              'warn',
+              'TaskResolver'
+            );
+          }
         }
       } catch (err: any) {
         context.log(`Error signalling workflow instance ${task.instanceId}`, { error: err }, 'error', 'TaskResolver');
@@ -346,6 +448,11 @@ class TaskResolver {
     if (!task) {
       return { success: false, message: `Task not found with ID: ${params.id}` };
     }
+
+    // Only the task's own user, or a workflow admin of the instance's client.
+    // Checked before anything is removed.
+    const grant = await assertWorkflowTaskAccess(task, context, 'delete');
+    logAdminActionOnTask(context, grant, task, 'deleted');
 
     await TaskModel.findByIdAndDelete(params.id).exec();
     return { success: true, message: 'Task deleted successfully' };

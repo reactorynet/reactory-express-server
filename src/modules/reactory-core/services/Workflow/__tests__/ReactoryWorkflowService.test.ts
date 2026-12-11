@@ -69,6 +69,19 @@ import { ServiceInvokeStep } from '../../../workflow/YamlFlow/steps/core/Service
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow';
 import { WorkflowArchiveService } from '../../../workflow/ArchiveManager/WorkflowArchiveService';
 import { WorkflowRunner } from '../../../workflow/WorkflowRunner/WorkflowRunner';
+import { WORKFLOW_ACCESS_SERVICE_ID, WorkflowAccessService } from '../../../workflow/access/WorkflowAccessService';
+import { InvokeWorkflowStep } from '../../../workflow/YamlFlow/steps/core/InvokeWorkflowStep';
+import { loadYamlWorkflow } from '../../../workflow/YamlFlow/YamlToWorkflow';
+import {
+  DEV_WORKFLOW_ROLES,
+  PRIVILEGED_PLATFORM_WORKFLOWS,
+  PRIVILEGED_WORKFLOW_ROLES,
+  clearWorkflowFileRolesCache,
+  registeredWorkflowSecurity,
+  selectWorkflowByName,
+  workflowAccessResource,
+} from '../workflowAccess';
+import { DEV_WORKFLOWS_ENV, resolveDevWorkflowsSetting } from '../../../workflows/dev/devWorkflowsFlag';
 import { 
   IScheduleConfigInput,
   IUpdateScheduleInput,
@@ -929,6 +942,12 @@ describe('ReactoryWorkflowService', () => {
   describe('startWorkflow', () => {
     beforeEach(async () => {
       await service.onStartup();
+      // The service checks access on the registry entry the runner will start,
+      // so the target must be registered (an unregistered target is open to
+      // workflow administrators only).
+      getMockRunner().getRegisteredWorkflows.mockReturnValue([
+        { nameSpace: 'core', name: 'TestWorkflow', version: '1.0.0', category: 'workflow' },
+      ]);
     });
 
     it('should start a workflow successfully', async () => {
@@ -1356,6 +1375,13 @@ describe('ReactoryWorkflowService', () => {
     });
 
     describe('startWorkflowLegacy', () => {
+      beforeEach(() => {
+        // Access is checked on the registry entry the runner matches by name.
+        mockRunnerInstance.getRegisteredWorkflows.mockReturnValue([
+          { nameSpace: 'core', name: 'TestWorkflow', version: '1.0.0', category: 'workflow' },
+        ]);
+      });
+
       it('should start workflow using legacy method', async () => {
         mockRunnerInstance.startWorkflow.mockResolvedValue({ instanceId: 'test-instance-123' });
         
@@ -2107,6 +2133,558 @@ describe('ReactoryWorkflowService', () => {
         });
         expect(result.message).toMatch(/blocked pending salvage acknowledgement/i);
       });
+    });
+  });
+});
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Access to workflow definitions (WP-02)
+//
+// Every door to a workflow reaches it through this service, so the checks are
+// exercised here against a real `core.WorkflowAccessService`. The runner is the
+// module mock above; its lookups below mirror the real runner's.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ReactoryWorkflowService access to workflow definitions', () => {
+  const CLIENT = { _id: 'c1c1c1c1c1c1c1c1c1c1c1c1', key: 'client-a' };
+  const OTHER_CLIENT = { _id: 'c2c2c2c2c2c2c2c2c2c2c2c2', key: 'client-b' };
+  const clientMembership = (roles: string[], clientId: string = CLIENT._id) => ({
+    clientId, organizationId: null as string | null, businessUnitId: null as string | null, roles, enabled: true,
+  });
+
+  const USER = { _id: 'a00000000000000000000001', memberships: [clientMembership(['USER'])] };
+  const WORKFLOW_ADMIN = { _id: 'a00000000000000000000002', memberships: [clientMembership(['USER', 'WORKFLOW_ADMIN'])] };
+  const DEVELOPER = { _id: 'a00000000000000000000003', memberships: [clientMembership(['USER', 'DEVELOPER'])] };
+  // As InitializeSystemUser writes the system user: SYSTEM as a client-level
+  // membership role of the client it runs in.
+  const SYSTEM_USER = { _id: 'a00000000000000000000004', memberships: [clientMembership(['SYSTEM'])] };
+  // A platform role carried on the user record.
+  const SYSADMIN = { _id: 'a00000000000000000000005', roles: ['SYSADMIN'], memberships: [] as any[] };
+
+  const COMMON_ROLES = ['USER', 'ANON'];
+
+  const definition = (nameSpace: string, name: string, version: string, roles?: string[]) => ({
+    nameSpace,
+    name,
+    version,
+    steps: [{ id: 'hello', type: 'log', config: { message: 'hello' } }],
+    ...(roles ? { metadata: { security: { roles } } } : {}),
+  });
+
+  const yamlText = (nameSpace: string, name: string, version: string, roles?: string[]) => [
+    `nameSpace: ${nameSpace}`,
+    `name: ${name}`,
+    `version: ${version}`,
+    ...(roles ? ['metadata:', '  security:', `    roles: [${roles.join(', ')}]`] : []),
+    'steps:',
+    '  - id: hello',
+    '    type: log',
+    '    config:',
+    '      message: hello',
+    '',
+  ].join('\n');
+
+  let tmpDir: string;
+  let registry: any[];
+  let OPEN: any;
+  let LOCKED: any;
+  let CODE_OPEN: any;
+  let CODE_LOCKED: any;
+
+  const savedEnv: Record<string, string | undefined> = {};
+  const ENV_KEYS = [DEV_WORKFLOWS_ENV, 'REACTORY_DATA', 'NODE_ENV'];
+
+  const writeYaml = (relative: string, text: string): string => {
+    const file = path.join(tmpDir, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    return file;
+  };
+
+  const contextFor = (user: any, partner: any = CLIENT): any => {
+    const context: any = {
+      user,
+      partner,
+      log: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      debug: jest.fn(),
+      hasRole: () => true,
+      colors: { green: (t: string) => t, red: (t: string) => t, yellow: (t: string) => t },
+    };
+    context.getService = (id: string) => {
+      if (id === WORKFLOW_ACCESS_SERVICE_ID) {
+        return new WorkflowAccessService({
+          platformDefault: 'legacy-open',
+          findTeamIds: async () => [],
+          findBusinessUnits: async () => [],
+        }, context);
+      }
+      if (id === 'core.ReactoryWorkflowService@1.0.0') return new ReactoryWorkflowService({}, context);
+      return undefined;
+    };
+    return context;
+  };
+
+  const serviceFor = (user: any, partner?: any): ReactoryWorkflowService =>
+    contextFor(user, partner).getService('core.ReactoryWorkflowService@1.0.0');
+
+  const listedIds = async (svc: ReactoryWorkflowService): Promise<string[]> => {
+    const result = await svc.getWorkflows(undefined, { page: 1, limit: 100 });
+    return result.workflows.map((w: any) => `${w.nameSpace}.${w.name}@${w.version}`).sort();
+  };
+
+  /** The same result with workflow names swapped, so a refusal can be compared with an unknown name. */
+  const normalised = (value: unknown, name: string): unknown =>
+    JSON.parse(JSON.stringify(value).split(name).join('<name>'));
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    clearWorkflowFileRolesCache();
+    ENV_KEYS.forEach((key) => { savedEnv[key] = process.env[key]; });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-access-'));
+    process.env.REACTORY_DATA = tmpDir;
+    process.env[DEV_WORKFLOWS_ENV] = 'enabled';
+
+    OPEN = {
+      nameSpace: 'core', name: 'OpenWorkflow', version: '1.0.0', category: 'workflow', workflowType: 'YAML',
+      location: writeYaml('src/OpenWorkflow.yaml', yamlText('core', 'OpenWorkflow', '1.0.0')),
+      props: definition('core', 'OpenWorkflow', '1.0.0'),
+    };
+    LOCKED = {
+      nameSpace: 'core', name: 'LockedWorkflow', version: '1.0.0', category: 'workflow', workflowType: 'YAML',
+      location: writeYaml('src/LockedWorkflow.yaml', yamlText('core', 'LockedWorkflow', '1.0.0', ['ADMIN', 'SYSTEM'])),
+      props: definition('core', 'LockedWorkflow', '1.0.0', ['ADMIN', 'SYSTEM']),
+      roles: ['ADMIN', 'SYSTEM'],
+    };
+    CODE_OPEN = { nameSpace: 'core', name: 'CodeOpen', version: '1.0.0', category: 'workflow', component: { id: 'core.CodeOpen@1.0.0' } };
+    CODE_LOCKED = { nameSpace: 'core', name: 'CodeLocked', version: '1.0.0', category: 'workflow', roles: ['ADMIN'], component: { id: 'core.CodeLocked@1.0.0' } };
+    registry = [OPEN, LOCKED, CODE_OPEN, CODE_LOCKED];
+
+    mockRunnerInstance.isInitialized.mockReturnValue(true);
+    mockRunnerInstance.getRegisteredWorkflows.mockImplementation(() => [...registry]);
+    mockRunnerInstance.getWorkflowByName.mockImplementation(
+      (nameSpace: string, name: string, version?: string) => selectWorkflowByName(registry, nameSpace, name, version),
+    );
+    mockRunnerInstance.getWorkflowWithId.mockImplementation((id: string) => {
+      const found = registry.find((w) => `${w.nameSpace}.${w.name}@${w.version}` === id);
+      return found ? { ...found, status: 'ACTIVE', errors: [] } : undefined;
+    });
+    mockRunnerInstance.getLifecycleManager.mockReturnValue({
+      getInstancesByWorkflowId: jest.fn().mockReturnValue([]),
+      getAllWorkflowInstances: jest.fn().mockReturnValue([]),
+    });
+    mockRunnerInstance.getScheduler.mockReturnValue({ getSchedulesForWorkflow: jest.fn().mockReturnValue([]) });
+    mockRunnerInstance.startWorkflow.mockResolvedValue('instance-1');
+    mockRunnerInstance.getWorkflowInstance.mockReturnValue(undefined);
+  });
+
+  afterEach(() => {
+    ENV_KEYS.forEach((key) => {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    });
+    (fs as any).rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  describe('a USER and a role-locked workflow', () => {
+    it('does not list it, and lists the unrestricted ones', async () => {
+      expect(await listedIds(serviceFor(USER))).toEqual(['core.CodeOpen@1.0.0', 'core.OpenWorkflow@1.0.0']);
+    });
+
+    it('cannot read it by id, and is told exactly what an unknown id gets', async () => {
+      const svc = serviceFor(USER);
+      await expect(svc.getWorkflowWithId('core.LockedWorkflow@1.0.0'))
+        .rejects.toThrow('Workflow with ID core.LockedWorkflow@1.0.0 not found');
+      await expect(svc.getWorkflowWithId('core.CodeLocked@1.0.0'))
+        .rejects.toThrow('Workflow with ID core.CodeLocked@1.0.0 not found');
+      await expect(svc.getWorkflowWithId('core.NoSuchWorkflow@1.0.0'))
+        .rejects.toThrow('Workflow with ID core.NoSuchWorkflow@1.0.0 not found');
+    });
+
+    it('cannot read it by name', async () => {
+      await expect(serviceFor(USER).getWorkflow('core', 'LockedWorkflow'))
+        .rejects.toThrow('Workflow core.LockedWorkflow not found');
+    });
+
+    it('cannot read its YAML: the answer is the one an unknown workflow gets', async () => {
+      const svc = serviceFor(USER);
+      const locked = await svc.getWorkflowYamlDefinition('core', 'LockedWorkflow', '1.0.0');
+      const unknown = await svc.getWorkflowYamlDefinition('core', 'NoSuchWorkflow', '1.0.0');
+
+      expect(locked.loadStatus).toBe('NOT_FOUND');
+      expect(locked.yamlSource).toBeUndefined();
+      expect(locked.steps).toEqual([]);
+      expect(normalised(locked, 'LockedWorkflow')).toEqual(normalised(unknown, 'NoSuchWorkflow'));
+
+      const lockedNoVersion = await svc.getWorkflowYamlDefinition('core', 'LockedWorkflow');
+      const unknownNoVersion = await svc.getWorkflowYamlDefinition('core', 'NoSuchWorkflow');
+      expect(normalised(lockedNoVersion, 'LockedWorkflow')).toEqual(normalised(unknownNoVersion, 'NoSuchWorkflow'));
+    });
+
+    it('cannot start it: the error is the one an unknown workflow ends with, and nothing starts', async () => {
+      const svc = serviceFor(USER);
+      await expect(svc.startWorkflow('core.LockedWorkflow@1.0.0', { input: {} } as any))
+        .rejects.toThrow('Workflow not registered: id="core.LockedWorkflow@1.0.0" version="1.0.0"');
+      await expect(svc.startWorkflow('core.CodeLocked@1.0.0', { input: {} } as any))
+        .rejects.toThrow('Workflow not registered: id="core.CodeLocked@1.0.0" version="1.0.0"');
+      await expect(svc.startWorkflow('core.NoSuchWorkflow@1.0.0', { input: {} } as any))
+        .rejects.toThrow('Workflow not registered: id="core.NoSuchWorkflow@1.0.0" version="1.0.0"');
+      expect(mockRunnerInstance.startWorkflow).not.toHaveBeenCalled();
+    });
+
+    it('cannot start it by bare name or through the legacy entry point', async () => {
+      const svc = serviceFor(USER);
+      await expect(svc.startWorkflow('LockedWorkflow', { input: {} } as any)).rejects.toThrow(/Workflow not registered/);
+      await expect(svc.startWorkflowLegacy('LockedWorkflow', { input: {} })).resolves.toBe(false);
+      expect(mockRunnerInstance.startWorkflow).not.toHaveBeenCalled();
+    });
+
+    it('cannot start it through an invoke_workflow step running as that user', async () => {
+      const step = new InvokeWorkflowStep('child', { workflowId: 'core.LockedWorkflow@1.0.0', input: {} });
+      const result = await step.execute({
+        inputs: {},
+        variables: {},
+        env: {},
+        stepResults: {},
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        reactoryContext: contextFor(USER),
+        workflow: { id: 'i-1', nameSpace: 'core', name: 'Parent', version: '1.0.0', instanceId: 'i-1' },
+      } as any);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Workflow not registered: id="core.LockedWorkflow@1.0.0"/);
+      expect(mockRunnerInstance.startWorkflow).not.toHaveBeenCalled();
+    });
+
+    it('sees the newest version it may view when a newer one is locked', async () => {
+      registry.push(
+        { ...OPEN, name: 'Mixed', version: '1.0.0', props: definition('core', 'Mixed', '1.0.0') },
+        { ...OPEN, name: 'Mixed', version: '2.0.0', props: definition('core', 'Mixed', '2.0.0', ['ADMIN']) },
+      );
+      expect((await serviceFor(USER).getWorkflow('core', 'Mixed')).version).toBe('1.0.0');
+      expect((await serviceFor(WORKFLOW_ADMIN).getWorkflow('core', 'Mixed')).version).toBe('2.0.0');
+    });
+  });
+
+  describe('a USER and an unrestricted platform workflow', () => {
+    it('lists it exactly as it was listed before access checks', async () => {
+      const userView = await serviceFor(USER).getWorkflows(undefined, { page: 1, limit: 100 });
+
+      // Before: the same registry without the locked entries, seen by anyone.
+      registry = [OPEN, CODE_OPEN];
+      const before = await serviceFor(WORKFLOW_ADMIN).getWorkflows(undefined, { page: 1, limit: 100 });
+
+      expect(userView).toEqual(before);
+    });
+
+    it('reads it by id and by name, and reads its YAML', async () => {
+      const svc = serviceFor(USER);
+      await expect(svc.getWorkflowWithId('core.OpenWorkflow@1.0.0')).resolves.toMatchObject({ name: 'OpenWorkflow' });
+      await expect(svc.getWorkflow('core', 'OpenWorkflow')).resolves.toMatchObject({ version: '1.0.0' });
+
+      const yamlDefinition = await svc.getWorkflowYamlDefinition('core', 'OpenWorkflow', '1.0.0');
+      expect(yamlDefinition.loadStatus).toBe('SUCCESS');
+      expect(yamlDefinition.yamlSource).toContain('name: OpenWorkflow');
+    });
+
+    it('starts it with the same runner call as before', async () => {
+      const svc = serviceFor(USER);
+      const instance = await svc.startWorkflow('core.OpenWorkflow@1.0.0', { input: { a: 1 } } as any);
+
+      expect(instance.id).toBe('instance-1');
+      expect(mockRunnerInstance.startWorkflow).toHaveBeenCalledWith(
+        'core.OpenWorkflow@1.0.0', '1.0.0', { input: { a: 1 } }, expect.objectContaining({ user: USER }),
+      );
+      await expect(svc.startWorkflow('core.CodeOpen@1.0.0', { input: {} } as any)).resolves.toMatchObject({ id: 'instance-1' });
+      await expect(svc.startWorkflowLegacy('OpenWorkflow', { input: {} })).resolves.toBe(true);
+    });
+
+    it('starts it through an invoke_workflow step', async () => {
+      const step = new InvokeWorkflowStep('child', { workflowId: 'core.OpenWorkflow@1.0.0', input: {} });
+      const result = await step.execute({
+        inputs: {},
+        variables: {},
+        env: {},
+        stepResults: {},
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        reactoryContext: contextFor(USER),
+        workflow: { id: 'i-1', nameSpace: 'core', name: 'Parent', version: '1.0.0', instanceId: 'i-1' },
+      } as any);
+
+      expect(result.success).toBe(true);
+      expect(result.outputs.instanceId).toBe('instance-1');
+    });
+
+    it('is not open to a caller who is not signed in', async () => {
+      await expect(serviceFor(null).startWorkflow('core.OpenWorkflow@1.0.0', { input: {} } as any))
+        .rejects.toThrow(/Workflow not registered/);
+    });
+  });
+
+  describe('statistics and totals', () => {
+    it('counts only what the caller may view in pagination totals', async () => {
+      const page = await serviceFor(USER).getWorkflows(undefined, { page: 1, limit: 1 });
+      expect(page.workflows).toHaveLength(1);
+      expect(page.pagination).toEqual({ page: 1, pages: 2, limit: 1, total: 2 });
+    });
+
+    it('computes registry stats over what the caller may view', async () => {
+      registry.push({ ...CODE_LOCKED, nameSpace: 'secret-ns', name: 'Hidden', component: {} });
+      const { workflows, stats } = await serviceFor(USER).getWorkflowRegistry();
+
+      expect(workflows.map((w: any) => w.name).sort()).toEqual(['CodeOpen', 'OpenWorkflow']);
+      expect(stats.totalWorkflows).toBe(2);
+      expect(stats.nameSpaces).toEqual(['core']);
+      expect(Object.keys(stats.versions).sort()).toEqual(['core.CodeOpen', 'core.OpenWorkflow']);
+    });
+  });
+
+  describe('a workflow admin', () => {
+    it('sees and reads everything in their client', async () => {
+      const svc = serviceFor(WORKFLOW_ADMIN);
+      expect(await listedIds(svc)).toEqual([
+        'core.CodeLocked@1.0.0', 'core.CodeOpen@1.0.0', 'core.LockedWorkflow@1.0.0', 'core.OpenWorkflow@1.0.0',
+      ]);
+      expect((await svc.getWorkflowRegistry()).stats.totalWorkflows).toBe(4);
+      await expect(svc.getWorkflowWithId('core.LockedWorkflow@1.0.0')).resolves.toMatchObject({ name: 'LockedWorkflow' });
+      expect((await svc.getWorkflowYamlDefinition('core', 'LockedWorkflow', '1.0.0')).loadStatus).toBe('SUCCESS');
+    });
+
+    it('starts locked workflows', async () => {
+      const svc = serviceFor(WORKFLOW_ADMIN);
+      await expect(svc.startWorkflow('core.LockedWorkflow@1.0.0', { input: {} } as any)).resolves.toMatchObject({ id: 'instance-1' });
+      await expect(svc.startWorkflow('core.CodeLocked@1.0.0', { input: {} } as any)).resolves.toMatchObject({ id: 'instance-1' });
+      expect(mockRunnerInstance.startWorkflow).toHaveBeenCalledTimes(2);
+    });
+
+    it('is a plain user when acting in another client', async () => {
+      const svc = serviceFor(WORKFLOW_ADMIN, OTHER_CLIENT);
+      expect(await listedIds(svc)).toEqual(['core.CodeOpen@1.0.0', 'core.OpenWorkflow@1.0.0']);
+      await expect(svc.startWorkflow('core.LockedWorkflow@1.0.0', { input: {} } as any)).rejects.toThrow(/Workflow not registered/);
+    });
+  });
+
+  describe('the system identity', () => {
+    it('starts a workflow whose lock names SYSTEM, holding SYSTEM as a membership role', async () => {
+      await expect(serviceFor(SYSTEM_USER).startWorkflow('core.LockedWorkflow@1.0.0', { input: {} } as any))
+        .resolves.toMatchObject({ id: 'instance-1' });
+    });
+
+    it('starts any locked workflow with a platform role on the user record', async () => {
+      const svc = serviceFor(SYSADMIN);
+      await expect(svc.startWorkflow('core.CodeLocked@1.0.0', { input: {} } as any)).resolves.toMatchObject({ id: 'instance-1' });
+      expect(await listedIds(svc)).toHaveLength(4);
+    });
+
+    it('starts locked workflows from an invoke_workflow step of a run with no initiator', async () => {
+      const step = new InvokeWorkflowStep('child', { workflowId: 'core.LockedWorkflow@1.0.0', input: {} });
+      const result = await step.execute({
+        inputs: {},
+        variables: {},
+        env: {},
+        stepResults: {},
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        // A run with no identity runs its steps in the system context.
+        reactoryContext: contextFor(SYSTEM_USER),
+        workflow: { id: 'i-1', nameSpace: 'core', name: 'Scheduled', version: '1.0.0', instanceId: 'i-1' },
+      } as any);
+      expect(result.success).toBe(true);
+    });
+  });
+
+  describe('a catalog workflow that has not been parsed yet', () => {
+    const discovered = (relative: string, text: string, name = 'Discovered') => ({
+      nameSpace: 'catalog-ns', name, version: '1.0.0', category: 'catalog', workflowType: 'YAML',
+      location: writeYaml(relative, text), props: {}, isActive: true, component: null as any,
+    });
+
+    it('is not exposed to a USER when its file carries a role lock', async () => {
+      registry.push(discovered('catalog/Discovered.yaml', yamlText('catalog-ns', 'Discovered', '1.0.0', ['ADMIN'])));
+      const svc = serviceFor(USER);
+
+      expect(await listedIds(svc)).not.toContain('catalog-ns.Discovered@1.0.0');
+      await expect(svc.getWorkflowWithId('catalog-ns.Discovered@1.0.0')).rejects.toThrow('not found');
+      expect((await svc.getWorkflowYamlDefinition('catalog-ns', 'Discovered', '1.0.0')).loadStatus).toBe('NOT_FOUND');
+      await expect(svc.startWorkflow('catalog-ns.Discovered@1.0.0', { input: {} } as any)).rejects.toThrow(/Workflow not registered/);
+      expect(mockRunnerInstance.startWorkflow).not.toHaveBeenCalled();
+
+      expect(await listedIds(serviceFor(WORKFLOW_ADMIN))).toContain('catalog-ns.Discovered@1.0.0');
+    });
+
+    it('is limited to workflow admins while its roles cannot be read', async () => {
+      registry.push(discovered('catalog/Broken.yaml', 'nameSpace: [unclosed\n  roles: :', 'Broken'));
+      registry.push({ ...discovered('catalog/unused.yaml', ''), name: 'Missing', location: path.join(tmpDir, 'nope.yaml') });
+
+      const userIds = await listedIds(serviceFor(USER));
+      expect(userIds).not.toContain('catalog-ns.Broken@1.0.0');
+      expect(userIds).not.toContain('catalog-ns.Missing@1.0.0');
+
+      const adminIds = await listedIds(serviceFor(WORKFLOW_ADMIN));
+      expect(adminIds).toEqual(expect.arrayContaining(['catalog-ns.Broken@1.0.0', 'catalog-ns.Missing@1.0.0']));
+    });
+
+    it('stays open as before when its file declares no roles, and picks up a lock added to the file', async () => {
+      const entry = discovered('catalog/Plain.yaml', yamlText('catalog-ns', 'Plain', '1.0.0'), 'Plain');
+      registry.push(entry);
+      expect(await listedIds(serviceFor(USER))).toContain('catalog-ns.Plain@1.0.0');
+
+      fs.writeFileSync(entry.location, yamlText('catalog-ns', 'Plain', '1.0.0', ['ADMIN', 'SYSTEM']));
+      expect(await listedIds(serviceFor(USER))).not.toContain('catalog-ns.Plain@1.0.0');
+    });
+  });
+
+  describe('the privileged shipped workflows', () => {
+    const workflowsDir = path.join(process.cwd(), 'src/modules/reactory-core/workflows');
+    const CORE_FILES = [
+      { name: 'DeployServer', filename: 'DeployServer.yaml', dir: workflowsDir },
+      { name: 'DeployClient', filename: 'DeployClient.yaml', dir: workflowsDir },
+      { name: 'SyncClusterData', filename: 'SyncClusterData.yaml', dir: workflowsDir },
+      { name: 'VerifyDeployment', filename: 'VerifyDeployment.yaml', dir: workflowsDir },
+      { name: 'ArchiveWorkflowRuns', filename: 'ArchiveWorkflowRuns.yaml', dir: workflowsDir },
+      { name: 'PurgeWorkflowArchives', filename: 'PurgeWorkflowArchives.workflow.yaml', dir: path.join(workflowsDir, 'Retention') },
+    ];
+    const DEV_FILES = fs.readdirSync(path.join(workflowsDir, 'dev'))
+      .filter((file) => file.endsWith('.yaml'))
+      .map((filename) => ({ name: filename.replace(/\.yaml$/, ''), filename, dir: path.join(workflowsDir, 'dev') }));
+
+    it('covers every privileged core workflow and every dev workflow file', () => {
+      expect(CORE_FILES.map((f) => `core.${f.name}`).sort()).toEqual([...PRIVILEGED_PLATFORM_WORKFLOWS].sort());
+      expect(DEV_FILES.length).toBeGreaterThanOrEqual(10);
+    });
+
+    it('locks the core ones to the roles that guard the archive method', () => {
+      expect([...PRIVILEGED_WORKFLOW_ROLES].sort()).toEqual([...WORKFLOW_ARCHIVE_ROLES].sort());
+    });
+
+    it.each(CORE_FILES)('core.$name declares the privileged lock in its YAML and loads with it', ({ name, filename, dir }) => {
+      const registration: any = loadYamlWorkflow('core', name, filename, '1.0.0', dir);
+      expect(registration).not.toBeNull();
+      expect([...registration.roles].sort()).toEqual([...PRIVILEGED_WORKFLOW_ROLES].sort());
+      COMMON_ROLES.forEach((role) => expect(registration.roles).not.toContain(role));
+    });
+
+    it.each(DEV_FILES)('reactory-dev.$name declares the dev lock in its YAML and loads with it', ({ name, filename, dir }) => {
+      const registration: any = loadYamlWorkflow('reactory-dev', name, filename, '1.0.0', dir);
+      expect(registration).not.toBeNull();
+      expect([...registration.roles].sort()).toEqual([...DEV_WORKFLOW_ROLES].sort());
+      COMMON_ROLES.forEach((role) => expect(registration.roles).not.toContain(role));
+    });
+
+    it('cannot be listed or started by a USER; DEVELOPER reaches only the dev ones; the system identity starts them', async () => {
+      const shipped = [
+        ...CORE_FILES.map((f) => loadYamlWorkflow('core', f.name, f.filename, '1.0.0', f.dir)),
+        ...DEV_FILES.map((f) => loadYamlWorkflow('reactory-dev', f.name, f.filename, '1.0.0', f.dir)),
+      ] as any[];
+      registry = [OPEN, ...shipped];
+      const ids = shipped.map((w) => `${w.nameSpace}.${w.name}@${w.version}`);
+
+      expect(await listedIds(serviceFor(USER))).toEqual(['core.OpenWorkflow@1.0.0']);
+      for (const id of ids) {
+        await expect(serviceFor(USER).startWorkflow(id, { input: {} } as any)).rejects.toThrow(/Workflow not registered/);
+      }
+      expect(mockRunnerInstance.startWorkflow).not.toHaveBeenCalled();
+
+      const developerIds = await listedIds(serviceFor(DEVELOPER));
+      expect(developerIds.filter((id) => id.startsWith('reactory-dev.'))).toHaveLength(DEV_FILES.length);
+      expect(developerIds.filter((id) => id.startsWith('core.') && id !== 'core.OpenWorkflow@1.0.0')).toEqual([]);
+
+      for (const id of ids) {
+        await expect(serviceFor(SYSTEM_USER).startWorkflow(id, { input: {} } as any)).resolves.toMatchObject({ id: 'instance-1' });
+      }
+    });
+
+    it('locks catalog copies that carry no roles, in any version', () => {
+      const stale = (nameSpace: string, name: string, version: string) => ({
+        nameSpace, name, version, category: 'catalog', workflowType: 'YAML', props: {},
+        location: writeYaml(`stale/${name}-${version}.yaml`, yamlText(nameSpace, name, version)),
+      });
+
+      const devCopy = registeredWorkflowSecurity(stale('reactory-dev', 'BuildElectron', '2.0.0'));
+      expect(devCopy.known).toBe(true);
+      expect([...devCopy.roles].sort()).toEqual([...DEV_WORKFLOW_ROLES].sort());
+
+      const coreCopy = workflowAccessResource(stale('core', 'DeployServer', '0.9.0'));
+      expect(coreCopy.access?.roles?.slice().sort()).toEqual([...PRIVILEGED_WORKFLOW_ROLES].sort());
+    });
+  });
+
+  describe('the dev workflow flag', () => {
+    it.each([
+      [undefined, 'production', false],
+      [undefined, 'development', true],
+      [undefined, undefined, true],
+      ['enabled', 'production', true],
+      ['TRUE', 'production', true],
+      ['disabled', 'development', false],
+      ['off', undefined, false],
+    ])('%s with NODE_ENV=%s means enabled=%s', (value, nodeEnv, enabled) => {
+      expect(resolveDevWorkflowsSetting({ [DEV_WORKFLOWS_ENV]: value, NODE_ENV: nodeEnv }).enabled).toBe(enabled);
+    });
+
+    it('treats an unrecognised value as disabled, with a warning', () => {
+      const setting = resolveDevWorkflowsSetting({ [DEV_WORKFLOWS_ENV]: 'sometimes', NODE_ENV: 'development' });
+      expect(setting.enabled).toBe(false);
+      expect(setting.warning).toMatch(/Unrecognised REACTORY_DEV_WORKFLOWS/);
+    });
+
+    const loadDevModule = (): any[] => {
+      let loaded: any[] = [];
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        loaded = require('../../../workflows/dev').default;
+      });
+      return loaded;
+    };
+
+    it('registers the dev workflows when enabled', () => {
+      process.env[DEV_WORKFLOWS_ENV] = 'enabled';
+      process.env.NODE_ENV = 'production';
+      const loaded = loadDevModule();
+
+      expect(loaded.length).toBeGreaterThanOrEqual(10);
+      loaded.forEach((w) => {
+        expect(w.nameSpace).toBe('reactory-dev');
+        expect([...w.roles].sort()).toEqual([...DEV_WORKFLOW_ROLES].sort());
+      });
+      expect(fs.existsSync(path.join(tmpDir, 'workflows', 'catalog', 'reactory-dev'))).toBe(true);
+    });
+
+    it('neither registers nor copies them into the catalog when disabled', () => {
+      process.env[DEV_WORKFLOWS_ENV] = 'disabled';
+      expect(loadDevModule()).toEqual([]);
+      expect(fs.existsSync(path.join(tmpDir, 'workflows', 'catalog', 'reactory-dev'))).toBe(false);
+    });
+
+    it('defaults to not registering them in production', () => {
+      delete process.env[DEV_WORKFLOWS_ENV];
+      process.env.NODE_ENV = 'production';
+      expect(loadDevModule()).toEqual([]);
+    });
+
+    it('hides catalog copies of dev workflows from every caller when disabled', async () => {
+      const devEntry = {
+        nameSpace: 'reactory-dev', name: 'RunServerTests', version: '1.0.0', category: 'catalog', workflowType: 'YAML', props: {},
+        location: writeYaml('catalog/RunServerTests.yaml', yamlText('reactory-dev', 'RunServerTests', '1.0.0')),
+      };
+      registry.push(devEntry);
+
+      process.env[DEV_WORKFLOWS_ENV] = 'disabled';
+      for (const user of [USER, DEVELOPER, WORKFLOW_ADMIN, SYSADMIN]) {
+        const svc = serviceFor(user);
+        expect(await listedIds(svc)).not.toContain('reactory-dev.RunServerTests@1.0.0');
+        expect((await svc.getWorkflowYamlDefinition('reactory-dev', 'RunServerTests', '1.0.0')).loadStatus).toBe('NOT_FOUND');
+        await expect(svc.startWorkflow('reactory-dev.RunServerTests@1.0.0', { input: {} } as any))
+          .rejects.toThrow('Workflow not registered: id="reactory-dev.RunServerTests@1.0.0" version="1.0.0"');
+      }
+      expect(mockRunnerInstance.startWorkflow).not.toHaveBeenCalled();
+
+      process.env[DEV_WORKFLOWS_ENV] = 'enabled';
+      expect(await listedIds(serviceFor(DEVELOPER))).toContain('reactory-dev.RunServerTests@1.0.0');
+      expect(await listedIds(serviceFor(USER))).not.toContain('reactory-dev.RunServerTests@1.0.0');
+      await expect(serviceFor(DEVELOPER).startWorkflow('reactory-dev.RunServerTests@1.0.0', { input: {} } as any))
+        .resolves.toMatchObject({ id: 'instance-1' });
     });
   });
 });

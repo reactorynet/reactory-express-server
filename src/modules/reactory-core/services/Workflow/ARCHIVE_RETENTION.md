@@ -23,7 +23,8 @@ The archiver's guard is on the METHOD, not only on the GraphQL mutation, because
 `service_invoke` reaches a service method without passing a resolver. The
 scheduled workflow runs with no `runAs`, so its step context is the SYSTEM
 context and retention keeps running; a schedule that sets `runAs` must name an
-ADMIN / WORKFLOW_ADMIN / SYSADMIN user.
+existing, non-deleted ADMIN / WORKFLOW_ADMIN / SYSADMIN user. A `runAs` (or
+`SYSTEM_USER_EMAIL`) that names no user, or a deleted one, refuses the start.
 
 `ReactoryWorkflowService.sweepWorkflowInstances` (the `@auth`-only mutation
 alias) still reaches the archive through `LifecycleManager` and therefore does

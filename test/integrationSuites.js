@@ -28,6 +28,14 @@ const INTEGRATION_SUITES = [
     path: 'src/modules/reactory-core/routes/useraccount/__tests__/acceptance/transactionalEmail.acceptance.test.ts',
     needs: 'a live MongoDB (a DISPOSABLE one: the suite creates and deletes its own documents) for the E5 transactional-email acceptance matrix. Point it at one with TRANSACTIONAL_EMAIL_MONGO_URI; it defaults to mongodb://127.0.0.1:27017/reactory-transactional-email-acceptance.',
   },
+  {
+    path: 'src/modules/reactory-core/workflow/definitions/__tests__/WorkflowDefinitionStore.mongo.test.ts',
+    needs: 'a live MongoDB, from WORKFLOW_DEFINITION_STORE_MONGO_URI or else MONGOOSE. It runs the workflow definition store scenarios against the real reactory_workflow_definitions collection, creating its indexes, and deletes only the documents it wrote (by client ids generated for the run).',
+  },
+  {
+    path: 'src/modules/reactory-core/services/Keychain/__tests__/UserKeychainService.mongo.test.ts',
+    needs: 'a live MongoDB, from USER_KEYCHAIN_MONGO_URI or else MONGOOSE. It runs the keychain and rotation scenarios against the real reactory_user_secrets collection, creating its indexes, with keys generated for the run, and deletes only the documents it wrote (by user ids generated for the run). Rotation reads other records but cannot decrypt them, so it never writes them.',
+  },
 ];
 
 // Both projects derive their patterns from this list, so a path that is not a

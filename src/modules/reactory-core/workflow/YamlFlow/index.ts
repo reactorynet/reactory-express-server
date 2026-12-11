@@ -34,7 +34,23 @@ export {
   configureYamlFlowRuntime,
   createWorkflowContext,
   getYamlStepRegistry,
+  getWorkflowContextTtlMs,
 } from './execution/YamlFlowRuntime';
+export type { WorkflowIdentity } from './execution/YamlFlowRuntime';
+export {
+  WorkflowIdentityError,
+  isWorkflowIdentityError,
+  type WorkflowIdentityErrorCode,
+} from './execution/WorkflowIdentity';
+
+// Step trust levels and workflow trust tiers.
+export * from './types/StepTrust';
+export { StepTrustRefusedError } from './execution/StepTrustGuard';
+export {
+  findStepTrustViolations,
+  STEP_NOT_ALLOWED_CODE,
+  type StepTrustViolation,
+} from './validators/StepTrustValidator';
 
 // NOTE: YamlWorkflowExecutor (the former standalone flat-topological runner) is
 // retained only for design-time validation (used by the GraphQL resolver). The

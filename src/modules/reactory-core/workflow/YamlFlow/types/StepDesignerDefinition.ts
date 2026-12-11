@@ -11,6 +11,8 @@
  * authored against the PWA's `StepDefinition` shape and passed through verbatim.
  */
 
+import type { StepTrustLevel } from './StepTrust';
+
 export interface IStepDesignerPort {
   /** Port name (e.g. 'previous', 'next', 'result'). */
   name: string;
@@ -56,6 +58,11 @@ export interface IWorkflowStepCatalogEntry {
   version?: string;
   /** Where the step came from: a core built-in or a module contribution. */
   source: 'core' | 'module';
+  /**
+   * Trust level: `safe` steps may appear in a restricted (user-authored)
+   * definition, `privileged` steps may not. See types/StepTrust.ts.
+   */
+  trust: StepTrustLevel;
   /** Designer rendering/config definition, when the contributor provided one. */
   definition?: IWorkflowStepDesignerDefinition;
 }
