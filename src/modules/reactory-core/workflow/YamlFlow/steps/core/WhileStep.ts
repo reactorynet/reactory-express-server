@@ -9,6 +9,9 @@
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
+import { mayReadServerEnvironment } from '../../types/StepTrust';
+import { evaluateSafeExpression, stepExpressionScope } from '../../expressions/SafeExpression';
+import { restrictedWhileCeiling } from '../../execution/ExpressionGuard';
 
 export class WhileStep extends BaseYamlStep {
   public readonly stepType = 'while';
@@ -16,9 +19,26 @@ export class WhileStep extends BaseYamlStep {
   protected async executeStep(context: StepExecutionContext): Promise<StepExecutionResult> {
     const {
       condition,
-      maxIterations = 1000,
       steps = []
     } = this.config;
+    const restricted = !mayReadServerEnvironment(context.trustTier);
+    const maxIterations = restricted
+      ? restrictedWhileCeiling(this.config.maxIterations)
+      : (this.config.maxIterations ?? 1000);
+
+    if (restricted) {
+      // Interpreted by the safe evaluator, `${...}` fragments as values. A refused
+      // expression throws, and the step fails with its message.
+      const conditionResult = condition
+        ? Boolean(evaluateSafeExpression(String(condition), stepExpressionScope(context)))
+        : false;
+      context.logger.info(`While step "${this.id}": maxIterations=${maxIterations}`);
+      return {
+        success: true,
+        outputs: { conditionResult, maxIterations, nestedSteps: steps },
+        metadata: { conditionResult, maxIterations },
+      };
+    }
 
     const resolvedCondition = condition ? this.resolveTemplate(String(condition), context) : 'false';
 

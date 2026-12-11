@@ -13,6 +13,8 @@
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
+import { mayReadServerEnvironment } from '../../types/StepTrust';
+import { evaluateSafeExpression, stepExpressionScope } from '../../expressions/SafeExpression';
 
 export class ConditionStep extends BaseYamlStep {
   public readonly stepType = 'condition';
@@ -22,7 +24,11 @@ export class ConditionStep extends BaseYamlStep {
 
     let conditionResult = false;
 
-    if (condition) {
+    if (condition && !mayReadServerEnvironment(context.trustTier)) {
+      // Restricted: interpreted by the safe evaluator, `${...}` fragments as values.
+      // A refused expression throws, and the step fails with its message.
+      conditionResult = Boolean(evaluateSafeExpression(String(condition), stepExpressionScope(context)));
+    } else if (condition) {
       const resolvedCondition = this.resolveTemplate(String(condition), context);
       try {
         // Evaluate in a limited scope with access to inputs and variables
