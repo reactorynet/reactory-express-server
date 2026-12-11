@@ -63,6 +63,11 @@ export interface IWorkflowStepCatalogEntry {
    * definition, `privileged` steps may not. See types/StepTrust.ts.
    */
   trust: StepTrustLevel;
+  /**
+   * Whether the step may refer to keychain secrets (`${secrets.NAME}`). The
+   * designer can offer secret pickers on these steps only.
+   */
+  acceptsSecrets: boolean;
   /** Designer rendering/config definition, when the contributor provided one. */
   definition?: IWorkflowStepDesignerDefinition;
 }

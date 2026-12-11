@@ -379,6 +379,33 @@ A restricted definition's `condition`, `while` and `for_each` expressions use th
 
 `validators/ExpressionSafetyValidator.ts` (`findUnsafeExpressions`) lists every expression in a definition that the evaluator would refuse, with its step id, path and reason, for use when a definition is saved.
 
+#### Secret references
+
+A step can use a secret from the keychain (`core.UserKeychainService`) without the value ever being written into the definition, the run's data or the log.
+
+- **In a step's configuration**: `${secrets.NAME}`. Names may contain dots, so everything after `secrets.` is the name (`${secrets.github.token}` names `github.token`).
+- **In a run's inputs**, including a schedule's properties: the value `{ "$secret": "NAME" }`. The run's data keeps the marker. A step template that resolves an input holding a marker (`${input.credentials}`) receives the secret in its place.
+- **Whose secret**: the keychain of the run's own identity, the user and client stamped on the run. A shared workflow never uses its author's secrets; each user who runs or schedules it supplies their own under the same name. A run whose identity names no user has no keychain, and a reference in it fails the step.
+- **Which steps**: only step types registered with `acceptsSecrets: true` (off by default). Among the core steps these are `api_call`, `service_invoke`, `graphql`, `graphql_query` and `graphql_mutate`. A reference in any other step fails it. `secrets` is not a name the safe expression evaluator knows, and trusted expressions do not bind it, so no `condition`, `while`, `for_each` or event key can read a secret.
+- **Resolution**: template resolution is synchronous, so `YamlStepBody` resolves the secrets a step refers to before it runs (`execution/StepSecretResolution.ts`), with a keychain capability held privately in that file and a purpose naming the workflow, the run and the step. The values go into a `StepSecretValues` object on the step's execution context, which is not enumerable and serialises to `{}`; `BaseYamlStep` reads from it.
+- **Redaction**: after the step, every resolved value, and its JSON-escaped, URL-encoded and base64 forms, is replaced with `[secret:NAME]` in the step's outputs, metadata, error, stack trace, control directive and log lines, then in the whole of the run's data, before anything is persisted. An error thrown by the step is replaced with a redacted copy before the engine records it. A value shorter than 8 characters is refused (the step fails), because replacing it everywhere would mangle unrelated text and replacing it less would leak it.
+- **Declaring secrets**: a definition lists the secrets it needs in a top-level `secrets` block, each with a `name`, a `description` and `required` (default `true`). A declaration never holds a value.
+
+```yaml
+secrets:
+  - name: github.token
+    description: Personal access token with repo scope
+    required: true
+steps:
+  - id: list_issues
+    type: api_call
+    config:
+      url: https://api.github.com/repos/example/example/issues
+      auth: { type: bearer, token: "${secrets.github.token}" }
+```
+
+`validators/SecretReferenceValidator.ts` (`findSecretReferenceViolations`) lists, with step ids and at any nesting depth, every reference in a step that does not accept secrets, every reference to a name the `secrets` block does not declare, every malformed reference, and problems in the block itself, for use when a definition is saved. Input markers can only be checked when the run starts.
+
 ### Built-in Step Types
 
 All 12 core steps are located in `YamlFlow/steps/core/` and extend `BaseYamlStep`:

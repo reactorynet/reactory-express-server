@@ -75,7 +75,14 @@ export class InvokeWorkflowStep extends BaseYamlStep {
 
     let childInstanceId: string;
     try {
-      const child = await workflowService.startWorkflow(workflowId, { input });
+      // Recorded as started by this run, not as a manual start: the service
+      // passes the origin to the runner, which stamps it on the child.
+      const parentInstanceId = context.workflow?.instanceId || undefined;
+      const child = await workflowService.startWorkflow(
+        workflowId,
+        { input },
+        { origin: { kind: 'workflow', ...(parentInstanceId ? { parentInstanceId } : {}) } },
+      );
       childInstanceId = child?.id;
       if (!childInstanceId) {
         return { success: false, error: `Failed to start workflow ${workflowId} — no instance id returned`, outputs: {}, metadata: { workflowId } };

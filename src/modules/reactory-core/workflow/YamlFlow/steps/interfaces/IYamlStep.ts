@@ -11,6 +11,7 @@
 
 import Reactory from '@reactorynet/reactory-core';
 import type { StepTrustLevel, WorkflowTrustTier } from '../../types/StepTrust';
+import type { StepSecretValues } from '../../secrets/StepSecrets';
 
 // Re-export from shared types — all existing imports continue to work
 export type StepExecutionContext = Reactory.Workflow.IStepExecutionContext & {
@@ -28,6 +29,13 @@ export type StepExecutionContext = Reactory.Workflow.IStepExecutionContext & {
    * contexts). A restricted run never reads the server's `process.env`.
    */
   trustTier?: WorkflowTrustTier;
+  /**
+   * The secrets this step refers to, resolved by the engine adapter before the
+   * step runs (execution/StepSecretResolution.ts). Present only for a step type
+   * that accepts secrets and refers to at least one. Never written to the run's
+   * data; BaseYamlStep reads it when a template names a secret.
+   */
+  secrets?: StepSecretValues;
 };
 export type ValidationResult = Reactory.Workflow.IStepValidationResult;
 export type IYamlStep = Reactory.Workflow.IYamlStep;
@@ -39,11 +47,20 @@ export type StepRegistrationOptions = Reactory.Workflow.IStepRegistrationOptions
    * registers it as `safe`. See types/StepTrust.ts for what `safe` requires.
    */
   trust?: StepTrustLevel;
+  /**
+   * Whether the step may refer to keychain secrets (`${secrets.NAME}`, or an
+   * input holding a `{ "$secret": "NAME" }` marker). Off unless exactly `true`:
+   * only steps that send a value to another system should take one, never a
+   * step that writes it to the run's data or the log.
+   */
+  acceptsSecrets?: boolean;
 };
 export type StepMetadata = Omit<Reactory.Workflow.IStepMetadata, 'options'> & {
   options: StepRegistrationOptions;
   /** The level the step was registered with, after applying the default. */
   trust: StepTrustLevel;
+  /** Whether the step accepts secret references, after applying the default. */
+  acceptsSecrets: boolean;
 };
 
 /**

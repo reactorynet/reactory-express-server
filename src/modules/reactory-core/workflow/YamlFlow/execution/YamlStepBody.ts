@@ -12,7 +12,10 @@
  *      with a YAML IStepExecutionContext built from TData;
  *   4. records outputs back into TData.stepResults / TData.outputs and lets
  *      mutations to TData.variables persist (passed by reference);
- *   5. honours an optional durable control directive on the result — a step may ask
+ *   5. resolves the keychain secrets the step refers to into a map on the step's
+ *      context (never into TData), and afterwards redacts every resolved value
+ *      from the step's outputs, metadata, errors, log lines and TData;
+ *   6. honours an optional durable control directive on the result — a step may ask
  *      to suspend until an external event (`control.waitForEvent`) or to sleep and
  *      re-run (`control.sleep`), which is how module-contributed leaf steps get
  *      first-class suspend/resume without being hardcoded into the builder's
@@ -28,6 +31,8 @@ import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
 import { failStepForIdentity } from './WorkflowIdentity';
 import { refuseUntrustedStep } from './StepTrustGuard';
+import { resolveStepSecrets } from './StepSecretResolution';
+import { SecretRedactor, StepSecretValues } from '../secrets/StepSecrets';
 import type { WorkflowTrustTier } from '../types/StepTrust';
 import { StepCreationParams } from '../types/WorkflowDefinition';
 import { StepControlDirective, StepExecutionResult } from '../steps/interfaces/IYamlStep';
@@ -194,6 +199,47 @@ export function makeLogger(context: StepExecutionContext, data: YamlWorkflowData
     error: emit('error'),
     debug: emit('debug'),
   };
+}
+
+type StepLogger = ReturnType<typeof makeLogger>;
+
+/**
+ * A logger that removes secret values from every message and argument before
+ * they reach the instance log or the server log. A plain pass-through until the
+ * redactor holds a value.
+ */
+function redactingLogger(logger: StepLogger, redactor: SecretRedactor): StepLogger {
+  const wrap = (write: (message: string, ...args: any[]) => void) =>
+    (message: string, ...args: any[]) => {
+      if (!redactor.active) {
+        write(message, ...args);
+        return;
+      }
+      write(redactor.redactString(String(message)), ...args.map((arg) => redactor.redactValue(arg)));
+    };
+  return {
+    log: wrap(logger.log),
+    info: wrap(logger.info),
+    warn: wrap(logger.warn),
+    error: wrap(logger.error),
+    debug: wrap(logger.debug),
+  };
+}
+
+/** A step result with every secret value replaced, ready to be stored and logged. */
+function redactResult(result: StepExecutionResult, redactor: SecretRedactor): StepExecutionResult {
+  if (!redactor.active) return result;
+  const safe: StepExecutionResult = {
+    ...result,
+    outputs: redactor.redactValue(result.outputs),
+    metadata: redactor.redactValue(result.metadata),
+  };
+  if (typeof result.error === 'string') safe.error = redactor.redactString(result.error);
+  if (typeof (result as any).stackTrace === 'string') {
+    (safe as any).stackTrace = redactor.redactString((result as any).stackTrace);
+  }
+  if (result.control) safe.control = redactor.redactValue(result.control);
+  return safe;
 }
 
 /**
@@ -470,61 +516,100 @@ export class YamlStepBody extends StepBody {
     }
     const registry = getYamlStepRegistry();
 
+    // Secret values the step resolves are redacted from everything it logs,
+    // returns or leaves in TData. The step writes through `stepLogger`.
+    const redactor = new SecretRedactor();
+    const stepLogger = redactingLogger(logger, redactor);
+
     // Marker so the catch-all below doesn't double-log a failure already logged
     // and rethrown by the !result.success branch.
     const thrownPrefix = `[${def.id}] `;
 
     try {
-      const params: StepCreationParams = {
-        id: def.id,
-        type: def.type,
-        config: resolveStepConfig(def),
-        inputs: def.inputs,
-      };
-
-      const step = registry.createStep(params);
-
-      const stepCtx: any = {
+      // Secrets first. A reference the run cannot satisfy fails the step before
+      // it is created, through the same handling as a failed result below.
+      const resolution = await resolveStepSecrets({
+        step: def,
         inputs: data.inputs,
-        // legacy field name still read by BaseYamlStep.resolveTemplate
-        workflowInputs: data.inputs,
-        variables: data.variables, // by reference → variable mutations persist into TData
-        env: data.env,
-        stepResults: data.stepResults,
-        logger,
-        // The ENGINE instance id wins over the one carried in TData: workflow data is
-        // built before host.startWorkflow() returns, so __workflow.instanceId is an
-        // empty placeholder. Steps that correlate external work back to this instance
-        // (a Temporal completion watch, a user task) need the real id, and the engine
-        // instance is the only place it exists at run time.
-        //
-        // tenantId likewise: the engine matches event subscriptions strictly by
-        // tenant, so anything that will later publish an event to wake this step must
-        // know which tenant the instance actually runs under — not the tenant of
-        // whatever context happens to be executing the step.
-        workflow: {
-          ...(data.__workflow || { id: '', nameSpace: '', name: '', version: '' }),
-          instanceId: (context as any).workflow?.id || data.__workflow?.instanceId || '',
-          tenantId: (context as any).workflow?.tenantId,
-        },
+        identity: data.__identity,
         reactoryContext,
-        utils: reactoryContext?.utils,
-        // Restricted runs resolve ${env.X} from the instance env only.
-        trustTier: this.tier,
-        // Durable control channel. `eventPublished`/`eventData` are set by the
-        // engine when a waitForEvent suspension is satisfied (the SAME step body
-        // re-runs); `persistenceData` carries state across a sleep directive.
-        control: {
-          supportsSuspend: true,
-          eventPublished: !!(context as any).pointer?.eventPublished,
-          eventData: (context as any).pointer?.eventData,
-          persistenceData: (context as any).persistenceData,
+        registry,
+        purpose: {
+          workflowId: data.__workflow?.id,
+          instanceId: (context as any).workflow?.id || data.__workflow?.instanceId,
+          scheduleId: (data as any).__origin?.scheduleId,
         },
-      };
+      });
 
-      const timeoutMs = typeof def.timeout === 'number' && def.timeout > 0 ? def.timeout : 0;
-      const execution = step.execute(stepCtx);
-      const result = timeoutMs > 0 ? await withTimeout(execution, timeoutMs, def.id) : await execution;
+      let result: StepExecutionResult;
+      if ('message' in resolution) {
+        result = { success: false, error: resolution.message, outputs: {}, metadata: { secretReference: 'refused' } };
+      } else {
+        resolution.values.forEach((value, name) => redactor.add(name, value));
+        const params: StepCreationParams = {
+          id: def.id,
+          type: def.type,
+          config: resolveStepConfig(def),
+          inputs: def.inputs,
+        };
+
+        const step = registry.createStep(params);
+
+        const stepCtx: any = {
+          inputs: data.inputs,
+          // legacy field name still read by BaseYamlStep.resolveTemplate
+          workflowInputs: data.inputs,
+          variables: data.variables, // by reference → variable mutations persist into TData
+          env: data.env,
+          stepResults: data.stepResults,
+          logger: stepLogger,
+          // The ENGINE instance id wins over the one carried in TData: workflow data is
+          // built before host.startWorkflow() returns, so __workflow.instanceId is an
+          // empty placeholder. Steps that correlate external work back to this instance
+          // (a Temporal completion watch, a user task) need the real id, and the engine
+          // instance is the only place it exists at run time.
+          //
+          // tenantId likewise: the engine matches event subscriptions strictly by
+          // tenant, so anything that will later publish an event to wake this step must
+          // know which tenant the instance actually runs under — not the tenant of
+          // whatever context happens to be executing the step.
+          workflow: {
+            ...(data.__workflow || { id: '', nameSpace: '', name: '', version: '' }),
+            instanceId: (context as any).workflow?.id || data.__workflow?.instanceId || '',
+            tenantId: (context as any).workflow?.tenantId,
+          },
+          reactoryContext,
+          utils: reactoryContext?.utils,
+          // Restricted runs resolve ${env.X} from the instance env only.
+          trustTier: this.tier,
+          // Durable control channel. `eventPublished`/`eventData` are set by the
+          // engine when a waitForEvent suspension is satisfied (the SAME step body
+          // re-runs); `persistenceData` carries state across a sleep directive.
+          control: {
+            supportsSuspend: true,
+            eventPublished: !!(context as any).pointer?.eventPublished,
+            eventData: (context as any).pointer?.eventData,
+            persistenceData: (context as any).persistenceData,
+          },
+        };
+
+        // The resolved secrets, for BaseYamlStep's template resolution. Not
+        // enumerable, and StepSecretValues serialises to {}, so the values cannot
+        // reach TData even if a step copies its context.
+        if (resolution.values.size > 0) {
+          Object.defineProperty(stepCtx, 'secrets', {
+            value: new StepSecretValues(resolution.values, redactor),
+            enumerable: false,
+            writable: false,
+            configurable: false,
+          });
+        }
+
+        const timeoutMs = typeof def.timeout === 'number' && def.timeout > 0 ? def.timeout : 0;
+        const execution = step.execute(stepCtx);
+        result = timeoutMs > 0 ? await withTimeout(execution, timeoutMs, def.id) : await execution;
+      }
+      result = redactResult(result, redactor);
 
       // Record outputs into the workflow data — sanitized to JSON-serializable
       // form so a step returning non-serializable data can never break the
@@ -549,7 +634,7 @@ export class YamlStepBody extends StepBody {
           if (!eventName) {
             throw new Error(`${thrownPrefix}waitForEvent directive requires an eventName`);
           }
-          logger.info(
+          stepLogger.info(
             `Step "${def.id}" (${def.type}) suspending until event "${eventName}" (key: ${eventKey ?? ''})`,
           );
           // effectiveDate is ALWAYS now: the engine matches a subscription only when
@@ -564,7 +649,7 @@ export class YamlStepBody extends StepBody {
         }
         if (control.sleep) {
           const until = resolveSleepUntil(control.sleep);
-          logger.debug(
+          stepLogger.debug(
             `Step "${def.id}" (${def.type}) sleeping until ${until.toISOString()}`,
           );
           return ExecutionResult.sleep(until, {
@@ -583,10 +668,10 @@ export class YamlStepBody extends StepBody {
         // error and throw so the engine's error handling (retry / suspend /
         // terminate / compensate) takes over.
         if (def.continueOnError === true) {
-          logger.warn(`Step "${def.id}" (${def.type}) failed (continueOnError): ${message}`);
+          stepLogger.warn(`Step "${def.id}" (${def.type}) failed (continueOnError): ${message}`);
           return ExecutionResult.next();
         }
-        logger.error(`Step "${def.id}" (${def.type}) failed: ${message}`);
+        stepLogger.error(`Step "${def.id}" (${def.type}) failed: ${message}`);
         throw new Error(`${thrownPrefix}${message}`);
       }
 
@@ -594,14 +679,18 @@ export class YamlStepBody extends StepBody {
     } catch (err) {
       // Catch-all so setup/timeout/unexpected exceptions are logged to the
       // instance log too. Skip the !result.success path (already logged above).
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactor.redactString(err instanceof Error ? err.message : String(err));
       if (!msg.startsWith(thrownPrefix)) {
         data.__errors = data.__errors || [];
         data.__errors.push({ stepId: def.id, message: msg });
-        logger.error(`Step "${def.id}" (${def.type}) error: ${msg}`);
+        stepLogger.error(`Step "${def.id}" (${def.type}) error: ${msg}`);
       }
-      throw err;
+      // The engine records and logs what is thrown: never a value.
+      throw redactor.redactError(err);
     } finally {
+      // Anything the step wrote into TData by reference (variables, its own
+      // keys) loses every resolved value before the engine persists it.
+      redactor.redactInPlace(data);
       // Step boundary: the engine made progress (success, failure or suspend).
       // Stamped here as well as at entry so a long step is visible as "started at
       // T, finished at T+n" rather than only "started".
