@@ -4,6 +4,25 @@
 
 The `WorkflowScheduler` provides cron-based scheduling capabilities for the workflow engine. It allows workflows to be executed automatically based on time schedules, with support for complex scheduling patterns, timezone handling, retry logic, and comprehensive monitoring.
 
+## Schedule stores: files and the database
+
+The scheduler holds schedules from two stores (`ScheduleStore.ts`):
+
+| | File store (`FileScheduleStore.ts`) | Database store (`MongoScheduleStore.ts`) |
+| --- | --- | --- |
+| Holds | Platform schedules, one `*-schedule.yaml` each | Schedules in `reactory_workflow_schedules` (model `models/WorkflowSchedule.ts`), such as user-owned ones |
+| Ids | Anything except the `db:` prefix | `db:<document id>` |
+| Changes | Any YAML change reloads every file schedule | Each schedule is added, changed or removed on its own (`refreshDatabaseSchedule`, or the sync pass on other servers) |
+| Counters | In memory | Persisted (`lastRunAt`, `lastInstanceId`, `runCount`, `errorCount`, `lastError`) |
+| Runs as | `runAs.email`, else `SYSTEM_USER_EMAIL`, else the system context | Its owner, by user id, in its client; an unowned one as a file schedule |
+| Workflow | `workflow.id` and `workflow.version` as written | Namespace and name; the newest registered version unless one is pinned |
+
+`IScheduledWorkflow.source` says which store a schedule came from. Both kinds take the `SchedulerLock` for each time slot, and both pass `{ kind: 'schedule', scheduleId }` to the runner as the run's origin.
+
+Firing-time checks go in `firingChecks.ts` (`checkScheduleMayFire`): the scheduler calls it after taking the slot lock and before counting the run. A refusal with `disable: true` disables a database schedule with the reason.
+
+The sync interval, and what happens when the database cannot be reached, are described in `docs/ENVIRONMENT_CONFIGURATION.md`, section 10.
+
 ## Architecture
 
 ```mermaid

@@ -40,6 +40,10 @@ const INTEGRATION_SUITES = [
     path: 'src/modules/reactory-core/services/Keychain/__tests__/UserKeychainService.mongo.test.ts',
     needs: 'a live MongoDB, from USER_KEYCHAIN_MONGO_URI or else MONGOOSE. It runs the keychain and rotation scenarios against the real reactory_user_secrets collection, creating its indexes, with keys generated for the run, and deletes only the documents it wrote (by user ids generated for the run). Rotation reads other records but cannot decrypt them, so it never writes them.',
   },
+  {
+    path: 'src/modules/reactory-core/workflow/Scheduler/__tests__/ScheduleStore.mongo.test.ts',
+    needs: 'a live MongoDB, from WORKFLOW_SCHEDULE_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-schedule-store-<random>), never the one the URI names, runs the schedule store and scheduler scenarios against real reactory_workflow_schedules and SchedulerLock collections there, and drops that database at the end.',
+  },
 ];
 
 // Both projects derive their patterns from this list, so a path that is not a

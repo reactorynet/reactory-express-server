@@ -315,3 +315,37 @@ The threshold exists because the engine only wakes sleeping runs on its poll tic
 A timer in the server process cannot wait longer than 2,147,483,647 ms (about 24.8 days). Where the engine cannot suspend a run (the standalone executor used to validate and test definitions), a longer delay fails the step instead of finishing at once.
 
 A run that was in the middle of a delay when this behaviour was deployed was waiting on a timer, so a restart (including the deployment) starts that delay again from the beginning, as before. From then on, a delay above the threshold is stored and survives restarts.
+
+---
+
+## 10. Workflow Schedules
+
+The scheduler runs schedules from two places side by side:
+
+- **Files**: platform schedules, one `*-schedule.yaml` each in `$APP_DATA_ROOT/workflows/schedules`. The folder is watched; any change to a YAML file in it stops and reloads every file schedule. Their run counters live in memory and start from zero after a restart.
+- **The database**: schedules in the `reactory_workflow_schedules` collection, such as schedules that belong to a user. Each one is added, changed and removed on its own; a change to one never stops or restarts any other, and the file reload leaves them running. Their run counters are stored with them and survive restarts. Their ids start with `db:`, a prefix no file schedule may use (a file that does is ignored with a warning).
+
+Every scheduled start, from either place, takes a lock for its schedule and minute in the `SchedulerLock` collection first, so only one server runs each time slot.
+
+### Keeping servers in step (`REACTORY_SCHEDULE_SYNC_INTERVAL_MS`)
+
+A database schedule created, changed or removed on one server is applied on that server at once. Every other server applies it at its next sync pass:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REACTORY_SCHEDULE_SYNC_INTERVAL_MS` | `30000` (30 seconds) | Time between two sync passes. Each pass reads the database schedules whose configuration changed since the newest change the server has seen, and restarts only those. `0` turns the periodic pass off: database schedules are then loaded only when the server starts. A missing, non-numeric or negative value means the default. |
+| `REACTORY_SCHEDULE_LOCK_TTL_MS` | `600000` (10 minutes) | How long a time slot's lock is kept. Keep it longer than the longest scheduled start. |
+| `REACTORY_POD_ID` | host name and process id | Recorded on the slot locks this server takes. |
+
+Details of the sync pass:
+
+- A change is stamped with the clock of the server that wrote it. Each pass re-reads two minutes behind the newest change it has seen, so clocks that differ by less than that lose nothing; re-reading a change already applied restarts nothing.
+- Every tenth pass, and the first, reads every database schedule and drops any the server holds that are no longer in the database (for example a document removed by hand).
+- Run counters are written by whichever server ran the slot. Writing them does not count as a change, so a run never makes other servers restart the schedule.
+
+### When the database cannot be reached
+
+- At start, file schedules load and run as usual; database schedules are loaded by the first sync pass that succeeds.
+- A failed sync pass is logged as a warning and retried at the next interval. Every schedule the server holds keeps running with the configuration it last loaded.
+- A time slot whose lock cannot be taken is skipped and logged, for file and database schedules alike: without the lock no server may run it, so it is not run twice.
+- If the lock is taken but the run counter cannot be written, the run still starts; that firing is missing from the stored count.

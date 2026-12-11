@@ -56,6 +56,7 @@ import User from "./User";
 import UserDemographic from "./UserDemographics";
 import UserSecret from "./UserSecret";
 import WorkflowDefinition from "./WorkflowDefinition";
+import WorkflowSchedule from "./WorkflowSchedule";
 import Reactory from "@reactorynet/reactory-core";
 import logger from "@reactory/server-core/logging";
 import { encoder, strongRandom } from "@reactory/server-core/utils";
@@ -154,7 +155,8 @@ export type CoreModelTypes =
   | typeof UserDemographic
   | typeof UserSession
   | typeof UserSecret
-  | typeof WorkflowDefinition;
+  | typeof WorkflowDefinition
+  | typeof WorkflowSchedule;
 
 
 export { default as User } from './User';
@@ -225,6 +227,13 @@ export type {
   WorkflowDefinitionTrustTier,
   WorkflowDefinitionVisibility,
 } from './WorkflowDefinition';
+export { default as WorkflowSchedule } from './WorkflowSchedule';
+export type {
+  IWorkflowSchedule,
+  IWorkflowScheduleDocument,
+  IWorkflowScheduleError,
+  IWorkflowScheduleWorkflowRef,
+} from './WorkflowSchedule';
 
 export const ModelDefinitions: Reactory.IReactoryComponentDefinition<CoreModelTypes>[] =
   [
@@ -946,6 +955,20 @@ export const ModelDefinitions: Reactory.IReactoryComponentDefinition<CoreModelTy
         "Stores user-owned workflow definitions: one draft and the published versions of each workflow",
       stem: "workflow-definition",
       tags: ["workflow-definition", "workflow", "system"],
+    },
+    {
+      nameSpace: "core",
+      name: "WorkflowSchedule",
+      version: "1.0.0",
+      component: WorkflowSchedule,
+      domain: "model",
+      overwrite: true,
+      roles: [],
+      features: [],
+      description:
+        "Stores workflow schedules kept in the database, such as user-owned schedules, with their run counters",
+      stem: "workflow-schedule",
+      tags: ["workflow-schedule", "workflow", "system"],
     },
     {
       nameSpace: "core",
