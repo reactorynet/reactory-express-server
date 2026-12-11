@@ -28,8 +28,11 @@ import { selectWorkflowByName } from '../workflowAccess';
 import {
   scheduleAccessResource,
   scheduleTargetWorkflow,
+  unversionedWorkflowIdParts,
   withoutAdminOnlySettings,
 } from '../scheduleAccess';
+import mongoose from 'mongoose';
+import { toStoredSchedule } from '../../../workflow/Scheduler/MongoScheduleStore';
 import { WORKFLOW_ACCESS_SERVICE_ID, WorkflowAccessService } from '../../../workflow/access/WorkflowAccessService';
 
 const CLIENT_A = { _id: 'ca0000000000000000000000', key: 'client-a' };
@@ -66,6 +69,31 @@ const scheduled = (id: string, workflowId: string, extra: Record<string, any> = 
   errorCount: 0,
   isRunning: false,
 });
+
+/**
+ * A database schedule as the scheduler holds it: the configuration and the
+ * owner and client exactly as `MongoScheduleStore.toStoredSchedule` produces
+ * them (its `workflow.id` is `nameSpace.name`, or `nameSpace.name@version`
+ * when a version is pinned), plus the scheduler's run state.
+ */
+const databaseScheduled = (
+  workflow: { nameSpace: string; name: string; version?: string },
+  options: { ownerId?: string | null; client?: { _id: string; key: string } } = {},
+) => {
+  const client = options.client ?? CLIENT_A;
+  const stored = toStoredSchedule({
+    _id: new mongoose.Types.ObjectId(),
+    name: `${workflow.name} from the database`,
+    workflow,
+    schedule: { cron: '0 * * * *', enabled: true },
+    properties: { ...SECRET },
+    ownerId: options.ownerId ? new mongoose.Types.ObjectId(options.ownerId) : null,
+    clientId: new mongoose.Types.ObjectId(client._id),
+    clientKey: client.key,
+    revision: 1,
+  } as any);
+  return { ...stored, task: { stop: jest.fn() }, runCount: 0, errorCount: 0, isRunning: false };
+};
 
 describe('ReactoryWorkflowService: access to schedules', () => {
   let registry: any[];
@@ -251,10 +279,126 @@ describe('ReactoryWorkflowService: access to schedules', () => {
   });
 });
 
+describe('ReactoryWorkflowService: the workflow a schedule starts, by id shape', () => {
+  /** Version 1.0.0 is open; the newest, 2.0.0, is locked to administrators. */
+  const registry = [
+    { nameSpace: 'core', name: 'Sample', version: '1.0.0', category: 'workflow', component: { id: 'core.Sample@1.0.0' } },
+    { nameSpace: 'core', name: 'Sample', version: '2.0.0', category: 'workflow', roles: ['ADMIN'], component: { id: 'core.Sample@2.0.0' } },
+  ];
+  let entries: any[];
+
+  const contextFor = (user: any, partner: any = CLIENT_A): any => {
+    const context: any = { user, partner, log: jest.fn(), hasRole: () => true, colors: { green: (t: string) => t } };
+    context.getService = (id: string) => (id === WORKFLOW_ACCESS_SERVICE_ID
+      ? new WorkflowAccessService({ platformDefault: 'legacy-open', findTeamIds: async (): Promise<string[]> => [], findBusinessUnits: async (): Promise<any[]> => [] }, context)
+      : undefined);
+    return context;
+  };
+
+  beforeEach(() => {
+    entries = [];
+    Object.assign(mockRunner, {
+      isInitialized: () => true,
+      initialize: jest.fn(),
+      getRegisteredWorkflows: () => [...registry],
+      getWorkflowByName: (nameSpace: string, name: string, version?: string) => selectWorkflowByName(registry, nameSpace, name, version),
+      getWorkflowWithId: (id: string) => registry.find((w) => `${w.nameSpace}.${w.name}@${w.version}` === id),
+      getScheduler: () => ({
+        getSchedules: () => new Map(entries.map((e) => [e.config.id, e])),
+        getSchedule: (id: string) => entries.find((e) => e.config.id === id),
+      }),
+    });
+  });
+
+  /** The ids of the schedules `user` is listed, and whether each came with its properties. */
+  const listed = async (user: any, partner?: any) => {
+    const service = new ReactoryWorkflowService({}, contextFor(user, partner));
+    const { schedules } = await service.getWorkflowSchedules({ page: 1, limit: 50 });
+    return Object.fromEntries((schedules as any[]).map((s) => [s.id, s.properties !== null]));
+  };
+
+  it.each([
+    ['a full versioned id', { id: 'core.Sample@1.0.0' }, true],
+    ['a bare name', { id: 'Sample' }, true],
+    ['nameSpace.name with the version pinned and no name field', { id: 'core.Sample', nameSpace: 'core', version: '1.0.0' }, true],
+    ['nameSpace.name with nothing else: the newest version, locked', { id: 'core.Sample' }, false],
+    ['nameSpace.name pinned to the locked newest version', { id: 'core.Sample', version: '2.0.0' }, false],
+    ['nameSpace.name pinned to a version that is not registered', { id: 'core.Sample', version: '9.9.9' }, false],
+    ['a workflow that is not registered', { id: 'core.Missing' }, false],
+  ])('%s: an operator sees it only when it resolves to a workflow it may view', async (_label, workflow, visible) => {
+    entries = [scheduled('s', 'unused', { workflow })];
+    expect(await listed(OPERATOR)).toEqual(visible ? { s: false } : {});
+    // A workflow admin sees it in every case, with its properties.
+    expect(await listed(WORKFLOW_ADMIN)).toEqual({ s: true });
+  });
+
+  it('resolves a database schedule without a pinned version to the newest registered version', async () => {
+    const unpinned = databaseScheduled({ nameSpace: 'core', name: 'Sample' });
+    const pinned = databaseScheduled({ nameSpace: 'core', name: 'Sample', version: '1.0.0' });
+    expect(unpinned.config.workflow.id).toBe('core.Sample');
+    expect(pinned.config.workflow.id).toBe('core.Sample@1.0.0');
+    entries = [unpinned, pinned];
+
+    // The newest version is locked, so an operator sees only the pinned one.
+    expect(await listed(OPERATOR)).toEqual({ [pinned.config.id]: false });
+    expect(await listed(WORKFLOW_ADMIN)).toEqual({ [unpinned.config.id]: true, [pinned.config.id]: true });
+  });
+
+  it('keeps a database schedule unpinned to an open workflow visible to an operator', async () => {
+    registry.splice(1, 1);
+    try {
+      const unpinned = databaseScheduled({ nameSpace: 'core', name: 'Sample' });
+      entries = [unpinned];
+      expect(await listed(OPERATOR)).toEqual({ [unpinned.config.id]: false });
+    } finally {
+      registry.push({ nameSpace: 'core', name: 'Sample', version: '2.0.0', category: 'workflow', roles: ['ADMIN'], component: { id: 'core.Sample@2.0.0' } });
+    }
+  });
+
+  it('applies a database schedule\'s owner and client to its settings', async () => {
+    const ownedInA = databaseScheduled({ nameSpace: 'core', name: 'Sample', version: '1.0.0' }, { ownerId: USER._id });
+    const ownedInB = databaseScheduled({ nameSpace: 'core', name: 'Sample', version: '1.0.0' }, { ownerId: ADMIN_B._id, client: CLIENT_B });
+    entries = [ownedInA, ownedInB];
+
+    // The owner gets their own schedule's settings, not another one's.
+    expect((await listed(USER))[ownedInA.config.id]).toBe(true);
+    // A workflow admin gets the settings of their own client's schedule only.
+    expect(await listed(WORKFLOW_ADMIN)).toEqual({ [ownedInA.config.id]: true, [ownedInB.config.id]: false });
+    expect(await listed(ADMIN_B, CLIENT_B)).toEqual({ [ownedInA.config.id]: false, [ownedInB.config.id]: true });
+  });
+});
+
 describe('scheduleAccess helpers', () => {
   it('describes a file schedule as a schedule with no owner and no client', () => {
     expect(scheduleAccessResource(scheduled('s1', 'core.Open@1.0.0'))).toEqual({ kind: 'schedule', id: 's1', ownerId: null, clientId: null });
     expect(scheduleAccessResource({ id: 's2', ownerId: 'u1', clientId: 'c1' })).toEqual({ kind: 'schedule', id: 's2', ownerId: 'u1', clientId: 'c1' });
+  });
+
+  it('describes a database schedule with the owner and client the scheduler entry carries', () => {
+    const entry = databaseScheduled({ nameSpace: 'core', name: 'Open' }, { ownerId: USER._id });
+    expect(scheduleAccessResource(entry)).toEqual({ kind: 'schedule', id: entry.config.id, ownerId: USER._id, clientId: CLIENT_A._id });
+  });
+
+  it('reads nameSpace and name from an unversioned id only', () => {
+    expect(unversionedWorkflowIdParts('core.Sample')).toEqual({ nameSpace: 'core', name: 'Sample' });
+    expect(unversionedWorkflowIdParts('reactory-dev.Some.Name')).toEqual({ nameSpace: 'reactory-dev', name: 'Some.Name' });
+    expect(unversionedWorkflowIdParts('core.Sample@1.0.0')).toBeNull();
+    expect(unversionedWorkflowIdParts('Sample')).toBeNull();
+    expect(unversionedWorkflowIdParts('.Sample')).toBeNull();
+    expect(unversionedWorkflowIdParts('core.')).toBeNull();
+    expect(unversionedWorkflowIdParts(null)).toBeNull();
+  });
+
+  it('finds the target of an unversioned id: the pinned version, else the newest', () => {
+    const registry = [
+      { nameSpace: 'core', name: 'Open', version: '1.0.0' },
+      { nameSpace: 'core', name: 'Open', version: '2.0.0' },
+    ];
+    expect(scheduleTargetWorkflow(registry, { workflow: { id: 'core.Open' } })?.version).toBe('2.0.0');
+    expect(scheduleTargetWorkflow(registry, { workflow: { id: 'core.Open', version: '1.0.0' } })?.version).toBe('1.0.0');
+    expect(scheduleTargetWorkflow(registry, { workflow: { id: 'core.Open', nameSpace: 'core', version: '1.0.0' } })?.version).toBe('1.0.0');
+    expect(scheduleTargetWorkflow(registry, { workflow: { id: 'core.Open', version: '3.0.0' } })).toBeUndefined();
+    expect(scheduleTargetWorkflow(registry, { workflow: { id: 'core.Missing' } })).toBeUndefined();
   });
 
   it('finds the target workflow by id, by bare name, and by nameSpace and name', () => {
