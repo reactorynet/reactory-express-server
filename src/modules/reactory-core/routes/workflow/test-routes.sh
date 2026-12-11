@@ -7,6 +7,13 @@
 BASE_URL="http://localhost:4000"
 WORKFLOW_URL="${BASE_URL}/workflow"
 
+# Every workflow route requires a signed-in user: export WORKFLOW_TOKEN with a
+# user JWT (the expected statuses below assume a workflow administrator).
+if [ -z "${WORKFLOW_TOKEN}" ]; then
+    echo "Set WORKFLOW_TOKEN to a signed-in user's JWT; without it every route answers 401."
+fi
+AUTH_HEADER="Authorization: Bearer ${WORKFLOW_TOKEN}"
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -50,11 +57,13 @@ test_endpoint() {
             -H "Content-Type: application/json" \
             -H "x-client-key: reactory" \
             -H "x-client-pwd: reactory" \
+            -H "$AUTH_HEADER" \
             -d "$data" 2>/dev/null)
     else
         response=$(curl -s -w "HTTP_STATUS:%{http_code}" -X "$method" "$endpoint" \
             -H "x-client-key: reactory" \
-            -H "x-client-pwd: reactory" 2>/dev/null)
+            -H "x-client-pwd: reactory" \
+            -H "$AUTH_HEADER" 2>/dev/null)
     fi
     
     http_status=$(echo "$response" | grep -o "HTTP_STATUS:[0-9]*" | cut -d: -f2)
@@ -71,6 +80,15 @@ echo "=========================================="
 echo "      Workflow Routes Test Suite"
 echo "=========================================="
 echo
+
+# Test 0: Without a user token every route answers 401
+unauthenticated_status=$(curl -s -o /dev/null -w "%{http_code}" "${WORKFLOW_URL}/status" \
+    -H "x-client-key: reactory" -H "x-client-pwd: reactory")
+if [ "$unauthenticated_status" = "401" ]; then
+    print_result "Refuses a request without a user token" "PASS" ""
+else
+    print_result "Refuses a request without a user token (Expected: 401, Got: $unauthenticated_status)" "FAIL" ""
+fi
 
 # Test 1: System Status
 test_endpoint "GET" "${WORKFLOW_URL}/status" "200" "Get system status"
@@ -91,7 +109,7 @@ test_endpoint "GET" "${WORKFLOW_URL}/workflows/reactory/test-workflow" "404" "Ge
 test_endpoint "POST" "${WORKFLOW_URL}/start/" "404" "Start workflow with missing ID (should fail)"
 
 # Test 7: Start a workflow (may fail if workflow doesn't exist, but should validate request)
-test_endpoint "POST" "${WORKFLOW_URL}/start/test-workflow" "500" "Start test workflow (expected to fail - no such workflow)" '{"test": "data"}'
+test_endpoint "POST" "${WORKFLOW_URL}/start/test-workflow" "404" "Start test workflow (expected not found - no such workflow)" '{"test": "data"}'
 
 # Test 8: Get non-existent workflow instance
 test_endpoint "GET" "${WORKFLOW_URL}/instance/non-existent" "404" "Get non-existent workflow instance"

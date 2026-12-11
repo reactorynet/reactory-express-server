@@ -8,48 +8,77 @@ All workflow endpoints are prefixed with `/workflow`.
 
 ## Authentication
 
-All endpoints require authentication using either:
-- Bearer token in the Authorization header
-- Client key and password in headers: `x-client-key` and `x-client-pwd`
+Every endpoint requires a signed-in user. Send the user's JWT as a bearer
+token (`Authorization: Bearer <token>`), together with the client headers the
+server expects on every request (`x-client-key`, `x-client-pwd`). The token
+the client holds before sign-in (the anonymous token) is refused. A request
+without a valid user token is answered with `401 Unauthorized`.
+
+## Authorization
+
+Each endpoint needs at least one of the roles listed for it, held in the
+current client. These are the roles the equivalent GraphQL operation needs
+(`resolvers/Workflow/WorkflowResolver.ts`). A caller without them gets
+`403 Forbidden`.
+
+Every handler then goes through `core.ReactoryWorkflowService@1.0.0` with the
+caller's own context, so the same per-workflow and per-run checks apply as
+for GraphQL:
+
+- Workflows are listed, read and started only when the caller may see and
+  start them. A workflow the caller may not see is answered for exactly like
+  an unknown one (`404`).
+- A run is visible to the user who started it, and to workflow administrators
+  and operators of the client it belongs to. Anyone else gets `404`, as for
+  an unknown run.
 
 ## Endpoints Overview
 
-### System Status
-- `GET /workflow/status` - Get comprehensive system status
+| Endpoint | Roles (any of) | GraphQL equivalent |
+| --- | --- | --- |
+| `GET /workflow/status` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `workflowSystemStatus` |
+| `GET /workflow/workflows` | USER | `workflows` |
+| `GET /workflow/workflows/{nameSpace}/{name}` | USER | `workflow` |
+| `POST /workflow/start/{workflowId}` | USER | `startWorkflow` |
+| `GET /workflow/instance/{instanceId}` | USER | `workflowInstance` |
+| `POST /workflow/instance/{instanceId}/pause` | WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `pauseWorkflowInstance` |
+| `POST /workflow/instance/{instanceId}/resume` | WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `resumeWorkflowInstance` |
+| `DELETE /workflow/instance/{instanceId}` | WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `cancelWorkflowInstance` |
+| `GET /workflow/schedules` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `workflowSchedules` |
+| `POST /workflow/schedules` | ADMIN, WORKFLOW_ADMIN | `createWorkflowSchedule` (answers `501`) |
+| `GET /workflow/schedules/{scheduleId}` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `workflowSchedules` |
+| `PUT /workflow/schedules/{scheduleId}` | ADMIN, WORKFLOW_ADMIN | `updateWorkflowSchedule` (answers `501`) |
+| `DELETE /workflow/schedules/{scheduleId}` | ADMIN, WORKFLOW_ADMIN | `stopSchedule` (stops it; the file stays) |
+| `POST /workflow/schedules/{scheduleId}/start` | ADMIN, WORKFLOW_ADMIN | `startSchedule` |
+| `POST /workflow/schedules/{scheduleId}/stop` | ADMIN, WORKFLOW_ADMIN | `stopSchedule` |
+| `POST /workflow/schedules/reload` | ADMIN, WORKFLOW_ADMIN | `reloadSchedules` |
+| `GET /workflow/audit` | ADMIN, WORKFLOW_ADMIN | `workflowAuditLog` |
+| `GET /workflow/metrics` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR | `workflowMetrics` |
+| `GET /workflow/configs` | ADMIN, WORKFLOW_ADMIN | `workflowConfigurations` |
 
-### Workflow Execution
-- `POST /workflow/start/{workflowId}` - Start a new workflow instance
+Notes:
 
-### Instance Management
-- `GET /workflow/instance/{instanceId}` - Get workflow instance details
-- `POST /workflow/instance/{instanceId}/pause` - Pause a workflow instance
-- `POST /workflow/instance/{instanceId}/resume` - Resume a paused workflow instance
-- `DELETE /workflow/instance/{instanceId}` - Cancel a workflow instance
-
-### Schedule Management
-- `GET /workflow/schedules` - List all workflow schedules
-- `POST /workflow/schedules` - Create a new schedule (file-based)
-- `GET /workflow/schedules/{scheduleId}` - Get schedule details
-- `PUT /workflow/schedules/{scheduleId}` - Update a schedule (file-based)
-- `DELETE /workflow/schedules/{scheduleId}` - Stop/delete a schedule
-- `POST /workflow/schedules/{scheduleId}/start` - Start a schedule
-- `POST /workflow/schedules/{scheduleId}/stop` - Stop a schedule
-- `POST /workflow/schedules/reload` - Reload all schedules from files
-
-### Monitoring & Audit
-- `GET /workflow/audit` - Get audit logs with filtering and pagination
-- `GET /workflow/metrics` - Get system metrics and statistics
-
-### Configuration Management
-- `GET /workflow/configs` - Get workflow configurations
+- `GET /workflow/workflows` lists only the workflows the caller may see. The
+  `search` filter matches the name, namespace, description, version, tags and
+  author. `stats.total` is the number of workflows returned.
+- `GET /workflow/audit` answers from the workflow service's audit log, which
+  is the same source as the `workflowAuditLog` query.
 
 ## Usage Examples
 
 ### Starting a Workflow
 
+The run belongs to the caller: it is recorded with the caller's identity and
+client, and with the origin `api`. The request body is the workflow's start
+data; it cannot change the run's identity or origin. Give the version as part
+of the id (`nameSpace.name@version`), or as the `version` query parameter when
+the id has none.
+
 ```bash
 curl -X POST http://localhost:4000/workflow/start/my-workflow \
   -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "x-client-key: YOUR_CLIENT_KEY" \
+  -H "x-client-pwd: YOUR_CLIENT_PASSWORD" \
   -H "Content-Type: application/json" \
   -d '{
     "inputData": "test",
@@ -62,7 +91,7 @@ Response:
 {
   "instanceId": "abc123",
   "workflowId": "my-workflow",
-  "version": "1",
+  "version": "1.0.0",
   "status": "started",
   "timestamp": "2025-08-30T10:00:00.000Z"
 }
@@ -214,12 +243,12 @@ All endpoints return consistent error responses:
 Common HTTP status codes:
 - `200` - Success
 - `201` - Created
-- `400` - Bad Request (validation failed)
-- `404` - Not Found
-- `409` - Conflict (resource already exists)
+- `400` - Bad Request (validation failed, or the operation could not be carried out)
+- `401` - Unauthorized (no signed-in user)
+- `403` - Forbidden (the caller lacks the endpoint's roles)
+- `404` - Not Found (unknown, or not visible to the caller)
 - `500` - Internal Server Error
-- `501` - Not Implemented (for file-based operations)
-- `503` - Service Unavailable (scheduler not initialized)
+- `501` - Not Implemented (creating and updating schedules)
 
 ## Schedule Management Notes
 
@@ -284,14 +313,11 @@ Workflows can have the following priorities:
 
 ## Security Features
 
-The workflow engine includes comprehensive security features:
-- Authentication and authorization
-- Input validation
-- Rate limiting
-- Audit logging
-- Security event monitoring
-
-All workflow operations are logged for compliance and security analysis.
+- Every endpoint requires a signed-in user and the roles listed above.
+- Access to workflows and runs is decided by `core.WorkflowAccessService`
+  through the workflow service, the same decision GraphQL uses.
+- Starts through this API are recorded with the caller's identity and the
+  origin `api`.
 
 ## Development and Testing
 
@@ -303,7 +329,8 @@ To test the workflow routes locally:
    bin/start.sh
    ```
 
-2. Use curl, Postman, or similar tools to test the endpoints
+2. Sign in to get a user token, then use curl, Postman, or similar tools to
+   test the endpoints (`test-routes.sh` reads the token from `WORKFLOW_TOKEN`)
 3. Check the swagger documentation at the API explorer
 
 For development, refer to the workflow engine documentation in the `src/workflow/README.md` file for detailed architecture information.

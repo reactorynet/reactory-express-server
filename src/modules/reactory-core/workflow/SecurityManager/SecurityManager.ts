@@ -20,20 +20,6 @@ export interface ISecurityStats {
   securityEvents: ISecurityEvent[];
 }
 
-export interface IWorkflowPermission {
-  workflowId: string;
-  version: string;
-  permissions: string[];
-  allowedUsers: string[];
-  allowedRoles: string[];
-  requireAuth: boolean;
-  ipWhitelist?: string[];
-  rateLimit?: {
-    requests: number;
-    window: number; // milliseconds
-  };
-}
-
 export interface IAuditLogEntry {
   id: string;
   timestamp: Date;
@@ -99,7 +85,6 @@ export interface IRateLimitInfo {
 
 export class SecurityManager extends EventEmitter {
   private users: Map<string, IUser> = new Map();
-  private workflowPermissions: Map<string, IWorkflowPermission> = new Map();
   private auditLog: IAuditLogEntry[] = [];
   private securityEvents: ISecurityEvent[] = [];
   private rateLimitStore: Map<string, { count: number; resetTime: Date }> = new Map();
@@ -124,10 +109,6 @@ export class SecurityManager extends EventEmitter {
     try {
       logger.info('Initializing SecurityManager');
 
-      // Load users and permissions
-      await this.loadUsers();
-      await this.loadWorkflowPermissions();
-
       // Set up cleanup timers
       this.setupCleanupTimers();
 
@@ -140,7 +121,13 @@ export class SecurityManager extends EventEmitter {
   }
 
   /**
-   * Check if user has permission to execute workflow
+   * Retired: always denies.
+   *
+   * Who may see, start and control a workflow is decided by
+   * `core.WorkflowAccessService@1.0.0`, which `ReactoryWorkflowService` asks
+   * on every door (GraphQL, REST, CLI). This method never had a caller and
+   * decided from sample data; it is kept, denying, only because
+   * `WorkflowRunner.checkWorkflowPermission` still delegates to it.
    */
   public async checkWorkflowPermission(
     userId: string,
@@ -148,86 +135,11 @@ export class SecurityManager extends EventEmitter {
     version: string,
     action: string = 'execute'
   ): Promise<boolean> {
-    try {
-      const user = this.users.get(userId);
-      if (!user || !user.active) {
-        await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-          action,
-          result: 'denied',
-          reason: 'user_not_found_or_inactive'
-        });
-        return false;
-      }
-
-      const permissionKey = `${workflowId}@${version}`;
-      const workflowPermission = this.workflowPermissions.get(permissionKey);
-
-      if (!workflowPermission) {
-        // No specific permissions defined, allow if user is authenticated
-        await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-          action,
-          result: 'allowed',
-          reason: 'no_specific_permissions'
-        });
-        return true;
-      }
-
-      // Check if authentication is required
-      if (workflowPermission.requireAuth && !user) {
-        await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-          action,
-          result: 'denied',
-          reason: 'authentication_required'
-        });
-        return false;
-      }
-
-      // Check user-specific permissions
-      if (workflowPermission.allowedUsers.includes(userId)) {
-        await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-          action,
-          result: 'allowed',
-          reason: 'user_specific_permission'
-        });
-        return true;
-      }
-
-      // Check role-based permissions
-      const hasRolePermission = user.roles.some(role => 
-        workflowPermission.allowedRoles.includes(role)
-      );
-      if (hasRolePermission) {
-        await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-          action,
-          result: 'allowed',
-          reason: 'role_based_permission'
-        });
-        return true;
-      }
-
-      // Check general permissions
-      const hasPermission = workflowPermission.permissions.some(permission =>
-        user.permissions.includes(permission)
-      );
-      if (hasPermission) {
-        await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-          action,
-          result: 'allowed',
-          reason: 'general_permission'
-        });
-        return true;
-      }
-
-      await this.logAuditEvent(userId, 'permission_check', 'workflow', `${workflowId}@${version}`, {
-        action,
-        result: 'denied',
-        reason: 'insufficient_permissions'
-      });
-      return false;
-    } catch (error) {
-      logger.error(`Error checking workflow permission: ${workflowId}@${version}`, error);
-      return false;
-    }
+    logger.warn(
+      `SecurityManager.checkWorkflowPermission is retired and denies (${action} ${workflowId}@${version}); ` +
+      'use core.WorkflowAccessService through ReactoryWorkflowService'
+    );
+    return false;
   }
 
   /**
@@ -430,24 +342,6 @@ export class SecurityManager extends EventEmitter {
   }
 
   /**
-   * Add workflow permission
-   */
-  public addWorkflowPermission(permission: IWorkflowPermission): void {
-    const key = `${permission.workflowId}@${permission.version}`;
-    this.workflowPermissions.set(key, permission);
-    logger.info(`Added workflow permission: ${key}`);
-  }
-
-  /**
-   * Remove workflow permission
-   */
-  public removeWorkflowPermission(workflowId: string, version: string): void {
-    const key = `${workflowId}@${version}`;
-    this.workflowPermissions.delete(key);
-    logger.info(`Removed workflow permission: ${key}`);
-  }
-
-  /**
    * Get audit logs
    */
   public getAuditLogs(
@@ -537,7 +431,8 @@ export class SecurityManager extends EventEmitter {
       authenticatedRequests: this.auditLog.filter(log => log.success).length,
       unauthorizedAttempts: this.auditLog.filter(log => !log.success).length,
       permissionDenials: this.auditLog.filter(log => log.details.result === 'denied').length,
-      activePermissions: Array.from(this.workflowPermissions.values()).flatMap(p => p.permissions),
+      // Workflow permissions are no longer kept here (see checkWorkflowPermission).
+      activePermissions: [],
       securityEvents: this.securityEvents,     
     };
   }
@@ -571,69 +466,6 @@ export class SecurityManager extends EventEmitter {
   }
 
   // Private methods
-
-  private async loadUsers(): Promise<void> {
-    // In a real implementation, this would load from a database
-    // For now, we'll create some sample users
-    const sampleUsers: IUser[] = [
-      {
-        id: 'admin',
-        username: 'admin',
-        email: 'admin@example.com',
-        roles: ['admin'],
-        permissions: ['workflow.execute', 'workflow.create', 'workflow.delete', 'security.manage'],
-        active: true
-      },
-      {
-        id: 'user1',
-        username: 'user1',
-        email: 'user1@example.com',
-        roles: ['user'],
-        permissions: ['workflow.execute'],
-        active: true
-      },
-      {
-        id: 'user2',
-        username: 'user2',
-        email: 'user2@example.com',
-        roles: ['user'],
-        permissions: ['workflow.execute'],
-        active: false
-      }
-    ];
-
-    for (const user of sampleUsers) {
-      this.users.set(user.id, user);
-    }
-
-    logger.info(`Loaded ${sampleUsers.length} users`);
-  }
-
-  private async loadWorkflowPermissions(): Promise<void> {
-    // In a real implementation, this would load from a database
-    // For now, we'll create some sample permissions
-    const samplePermissions: IWorkflowPermission[] = [     
-      {
-        workflowId: 'reactory.DataProcessingWorkflow',
-        version: '1.0.0',
-        permissions: ['workflow.execute'],
-        allowedUsers: ['admin', 'user1'],
-        allowedRoles: ['admin', 'user'],
-        requireAuth: true,
-        rateLimit: {
-          requests: 10,
-          window: 60000 // 1 minute
-        }
-      }
-    ];
-
-    for (const permission of samplePermissions) {
-      const key = `${permission.workflowId}@${permission.version}`;
-      this.workflowPermissions.set(key, permission);
-    }
-
-    logger.info(`Loaded ${samplePermissions.length} workflow permissions`);
-  }
 
   private setupCleanupTimers(): void {
     // Clean up old audit logs

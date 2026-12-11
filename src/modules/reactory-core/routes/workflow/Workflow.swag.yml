@@ -2,7 +2,7 @@ paths:
   /workflow/status:
     get:
       summary: "Get workflow system status"
-      description: "Retrieve comprehensive status information about the workflow system including lifecycle, error, configuration, and security statistics."
+      description: "Retrieve comprehensive status information about the workflow system including lifecycle, error, configuration, and security statistics. Requires a signed-in user holding ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client."
       tags: ['Workflow System']
       security:
         - bearer: []
@@ -38,6 +38,18 @@ paths:
                     $ref: "#components/schemas/ConfigurationStats"
                   security:
                     $ref: "#components/schemas/SecurityStats"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -48,7 +60,7 @@ paths:
   /workflow/workflows:
     get:
       summary: "List registered workflows"
-      description: "Retrieve a list of all workflows registered in the system with optional filtering by namespace, category, or search term."
+      description: "Retrieve a list of all workflows registered in the system with optional filtering by namespace, category, or search term. Requires a signed-in user holding USER in the current client. Lists only the workflows the caller may see."
       tags: ['Workflow Registry']
       security:
         - bearer: []
@@ -69,7 +81,7 @@ paths:
           name: search
           schema:
             type: string
-          description: "Search workflows by name or namespace"
+          description: "Search workflows by name, namespace, description, version, tags or author"
       responses:
         "200":
           description: "List of registered workflows"
@@ -99,6 +111,18 @@ paths:
                   timestamp:
                     type: string
                     format: date-time
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -109,7 +133,7 @@ paths:
   /workflow/workflows/{nameSpace}/{name}:
     get:
       summary: "Get specific workflow details"
-      description: "Retrieve detailed information about a specific workflow by namespace and name."
+      description: "Retrieve detailed information about a specific workflow by namespace and name. Requires a signed-in user holding USER in the current client. A workflow the caller may not see is answered for as an unknown one (404)."
       tags: ['Workflow Registry']
       security:
         - bearer: []
@@ -152,6 +176,18 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -162,7 +198,7 @@ paths:
   /workflow/start/{workflowId}:
     post:
       summary: "Start a workflow"
-      description: "Start a new workflow instance with the specified ID and version."
+      description: "Start a new workflow instance with the specified ID and version. Requires a signed-in user holding USER in the current client. The caller must be allowed to start the workflow; one they may not see is answered for as an unknown one (404). The run is recorded with the caller's identity and the origin `api`; the body cannot change either."
       tags: ['Workflow Execution']
       security:
         - bearer: []
@@ -214,6 +250,24 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "404":
+          description: "Workflow not registered, or not visible to the caller"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -224,7 +278,7 @@ paths:
   /workflow/instance/{instanceId}:
     get:
       summary: "Get workflow instance status"
-      description: "Retrieve the current status and details of a specific workflow instance."
+      description: "Retrieve the current status and details of a specific workflow instance. Requires a signed-in user holding USER in the current client. A run is visible to the user who started it and to workflow administrators and operators of its client; any other run is answered for as an unknown one (404)."
       tags: ['Workflow Instance Management']
       security:
         - bearer: []
@@ -256,6 +310,18 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -264,7 +330,7 @@ paths:
                 $ref: "#components/schemas/ErrorResponse"
     delete:
       summary: "Cancel workflow instance"
-      description: "Cancel a running or paused workflow instance."
+      description: "Cancel a running or paused workflow instance. Requires a signed-in user holding WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client. Only runs of the caller's client; any other run is answered for as an unknown one (404)."
       tags: ['Workflow Instance Management']
       security:
         - bearer: []
@@ -317,6 +383,18 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -327,7 +405,7 @@ paths:
   /workflow/instance/{instanceId}/pause:
     post:
       summary: "Pause workflow instance"
-      description: "Pause a running workflow instance."
+      description: "Pause a running workflow instance. Requires a signed-in user holding WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client. Only runs of the caller's client; any other run is answered for as an unknown one (404)."
       tags: ['Workflow Instance Management']
       security:
         - bearer: []
@@ -368,6 +446,18 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -378,7 +468,7 @@ paths:
   /workflow/instance/{instanceId}/resume:
     post:
       summary: "Resume workflow instance"
-      description: "Resume a paused workflow instance."
+      description: "Resume a paused workflow instance. Requires a signed-in user holding WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client. Only runs of the caller's client; any other run is answered for as an unknown one (404)."
       tags: ['Workflow Instance Management']
       security:
         - bearer: []
@@ -419,6 +509,18 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -429,7 +531,7 @@ paths:
   /workflow/schedules:
     get:
       summary: "List all workflow schedules"
-      description: "Retrieve a list of all workflow schedules with their current status and statistics."
+      description: "Retrieve a list of all workflow schedules with their current status and statistics. Requires a signed-in user holding ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -453,8 +555,14 @@ paths:
                   timestamp:
                     type: string
                     format: date-time
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -467,7 +575,7 @@ paths:
                 $ref: "#components/schemas/ErrorResponse"
     post:
       summary: "Create a new workflow schedule"
-      description: "Create a new cron-based schedule for workflow execution. Note: This endpoint currently returns 501 as schedule creation requires file system access."
+      description: "Create a new cron-based schedule for workflow execution. Note: This endpoint currently returns 501 as schedule creation requires file system access. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -500,14 +608,14 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "409":
-          description: "Conflict - schedule already exists"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
           content:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -522,7 +630,7 @@ paths:
   /workflow/schedules/{scheduleId}:
     get:
       summary: "Get workflow schedule details"
-      description: "Retrieve detailed information about a specific workflow schedule."
+      description: "Retrieve detailed information about a specific workflow schedule. Requires a signed-in user holding ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -554,8 +662,14 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -568,7 +682,7 @@ paths:
                 $ref: "#components/schemas/ErrorResponse"
     put:
       summary: "Update workflow schedule"
-      description: "Update an existing workflow schedule. Note: This endpoint currently returns 501 as schedule updates require file system access."
+      description: "Update an existing workflow schedule. Note: This endpoint currently returns 501 as schedule updates require file system access. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -613,8 +727,14 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -627,7 +747,7 @@ paths:
                 $ref: "#components/schemas/ErrorResponse"
     delete:
       summary: "Delete workflow schedule"
-      description: "Stop and remove a workflow schedule. This only stops the schedule; to permanently delete, the configuration file must be removed."
+      description: "Stop and remove a workflow schedule. This only stops the schedule; to permanently delete, the configuration file must be removed. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -670,8 +790,14 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -686,7 +812,7 @@ paths:
   /workflow/schedules/{scheduleId}/start:
     post:
       summary: "Start workflow schedule"
-      description: "Start a stopped workflow schedule."
+      description: "Start a stopped workflow schedule. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -727,8 +853,14 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -743,7 +875,7 @@ paths:
   /workflow/schedules/{scheduleId}/stop:
     post:
       summary: "Stop workflow schedule"
-      description: "Stop a running workflow schedule."
+      description: "Stop a running workflow schedule. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -784,8 +916,14 @@ paths:
             application/json:
               schema:
                 $ref: "#components/schemas/ErrorResponse"
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -800,7 +938,7 @@ paths:
   /workflow/schedules/reload:
     post:
       summary: "Reload workflow schedules"
-      description: "Reload all workflow schedules from configuration files."
+      description: "Reload all workflow schedules from configuration files. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Schedule Management']
       security:
         - bearer: []
@@ -823,8 +961,14 @@ paths:
                   timestamp:
                     type: string
                     format: date-time
-        "503":
-          description: "Service unavailable - scheduler not initialized"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:
@@ -839,7 +983,7 @@ paths:
   /workflow/audit:
     get:
       summary: "Get workflow audit logs"
-      description: "Retrieve paginated audit logs for workflow operations with optional filtering."
+      description: "Retrieve paginated audit logs for workflow operations with optional filtering. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Audit and Monitoring']
       security:
         - bearer: []
@@ -911,6 +1055,18 @@ paths:
                   timestamp:
                     type: string
                     format: date-time
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -921,7 +1077,7 @@ paths:
   /workflow/metrics:
     get:
       summary: "Get workflow system metrics"
-      description: "Retrieve comprehensive system metrics including performance, error rates, and usage statistics."
+      description: "Retrieve comprehensive system metrics including performance, error rates, and usage statistics. Requires a signed-in user holding ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the current client."
       tags: ['Audit and Monitoring']
       security:
         - bearer: []
@@ -961,6 +1117,18 @@ paths:
                     $ref: "#components/schemas/ConfigurationStats"
                   security:
                     $ref: "#components/schemas/SecurityStats"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
         "500":
           description: "Internal server error"
           content:
@@ -971,7 +1139,7 @@ paths:
   /workflow/configs:
     get:
       summary: "Get workflow configurations"
-      description: "Retrieve workflow configurations. Can get a specific configuration or export all configurations in JSON or YAML format."
+      description: "Retrieve workflow configurations. Can get a specific configuration or export all configurations in JSON or YAML format. Requires a signed-in user holding ADMIN or WORKFLOW_ADMIN in the current client."
       tags: ['Configuration Management']
       security:
         - bearer: []
@@ -1017,6 +1185,18 @@ paths:
                 type: string
         "404":
           description: "Configuration not found"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "401":
+          description: "No signed-in user: the bearer token is missing, invalid, expired or anonymous"
+          content:
+            application/json:
+              schema:
+                $ref: "#components/schemas/ErrorResponse"
+        "403":
+          description: "The caller does not hold the roles this endpoint requires"
           content:
             application/json:
               schema:

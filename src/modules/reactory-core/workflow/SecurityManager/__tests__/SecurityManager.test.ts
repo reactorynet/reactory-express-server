@@ -1,4 +1,4 @@
-import { SecurityManager, IUser, IWorkflowPermission, IInputValidationResult } from '../SecurityManager';
+import { SecurityManager, IUser, IInputValidationResult } from '../SecurityManager';
 
 // Mock logging
 jest.mock('../../../../../logging', () => ({
@@ -78,73 +78,42 @@ describe('SecurityManager', () => {
       expect(securityManager.isInitialized()).toBe(true);
     });
 
-    // ISecurityStats no longer carries totalUsers/totalWorkflowPermissions —
-    // these assertions used to read those removed counters and got `undefined`.
-    // The sample data is now observed through behaviour instead.
-    it('should load sample users and permissions', async () => {
+    it('loads no built-in users or workflow permissions', async () => {
       await securityManager.initialize();
 
-      // A sample user against a sample workflow permission is authorised...
-      await expect(
-        securityManager.checkWorkflowPermission('admin', 'reactory.StartupWorkflow', '1.0.0')
-      ).resolves.toBe(true);
-      // ...and an unknown user is not.
-      await expect(
-        securityManager.checkWorkflowPermission('nobody', 'reactory.StartupWorkflow', '1.0.0')
-      ).resolves.toBe(false);
-      // Sample workflow permissions are reflected in the active permission set.
-      expect(securityManager.getSecurityStats().activePermissions).toContain('workflow.execute');
+      // Audit entries name the user only when the manager knows them; with no
+      // built-in users, none of the former sample ids is known.
+      for (const userId of ['admin', 'user1', 'user2']) {
+        await securityManager.logAuditEvent(userId, 'probe', 'workflow', 'x', {});
+      }
+      expect(securityManager.getAuditLogs().every((log) => log.username === undefined)).toBe(true);
+      expect(securityManager.getSecurityStats().activePermissions).toEqual([]);
     });
   });
 
-  describe('workflow permission checking', () => {
+  describe('checkWorkflowPermission (retired)', () => {
     beforeEach(async () => {
       await securityManager.initialize();
     });
 
-    it('should allow admin user to execute workflow', async () => {
-      const hasPermission = await securityManager.checkWorkflowPermission(
-        'admin',
-        'reactory.StartupWorkflow',
-        '1.0.0'
-      );
-      expect(hasPermission).toBe(true);
+    it.each([
+      ['admin', 'reactory.StartupWorkflow', 'execute'],
+      ['user1', 'reactory.DataProcessingWorkflow', 'execute'],
+      ['someone', 'workflow.without.permissions', 'view'],
+    ])('denies %s on %s (%s)', async (userId, workflowId, action) => {
+      await expect(securityManager.checkWorkflowPermission(userId, workflowId, '1.0.0', action)).resolves.toBe(false);
     });
 
-    it('should allow user with specific permission', async () => {
-      const hasPermission = await securityManager.checkWorkflowPermission(
-        'user1',
-        'reactory.DataProcessingWorkflow',
-        '1.0.0'
-      );
-      expect(hasPermission).toBe(true);
+    it('denies a user that was added', async () => {
+      securityManager.addUser({
+        id: 'known', username: 'known', email: 'known@example.test', roles: ['admin'], permissions: ['workflow.execute'], active: true,
+      });
+      await expect(securityManager.checkWorkflowPermission('known', 'any.workflow', '1.0.0')).resolves.toBe(false);
     });
 
-    it('should deny inactive user', async () => {
-      const hasPermission = await securityManager.checkWorkflowPermission(
-        'user2', // inactive user
-        'reactory.StartupWorkflow',
-        '1.0.0'
-      );
-      expect(hasPermission).toBe(false);
-    });
-
-    it('should deny non-existent user', async () => {
-      const hasPermission = await securityManager.checkWorkflowPermission(
-        'non-existent',
-        'reactory.StartupWorkflow',
-        '1.0.0'
-      );
-      expect(hasPermission).toBe(false);
-    });
-
-    it('should allow workflow without specific permissions', async () => {
-      const hasPermission = await securityManager.checkWorkflowPermission(
-        'user1',
-        'workflow.without.permissions',
-        '1.0.0'
-      );
-      expect(hasPermission).toBe(true);
+    it('records nothing in the audit log', async () => {
+      await securityManager.checkWorkflowPermission('user1', 'any.workflow', '1.0.0');
+      expect(securityManager.getAuditLogs()).toEqual([]);
     });
   });
 
@@ -437,96 +406,26 @@ describe('SecurityManager', () => {
       await securityManager.initialize();
     });
 
-    it('should add user', async () => {
-      const newUser: IUser = {
-        id: 'newuser',
-        username: 'newuser',
-        email: 'newuser@example.com',
-        roles: ['user'],
-        permissions: ['workflow.execute'],
-        active: true
-      };
+    const newUser: IUser = {
+      id: 'newuser',
+      username: 'newuser',
+      email: 'newuser@example.test',
+      roles: ['user'],
+      permissions: ['workflow.execute'],
+      active: true
+    };
 
+    it('names an added user in audit entries', async () => {
       securityManager.addUser(newUser);
-
-      // Observed through behaviour rather than a removed user counter. An
-      // unknown id is denied for "user_not_found_or_inactive"; a user that was
-      // added is looked up successfully and evaluated against the workflow's
-      // permission instead, which is what distinguishes the two.
-      const denials = securityManager.getSecurityStats().permissionDenials;
-      await securityManager.checkWorkflowPermission(newUser.id, 'reactory.StartupWorkflow', '1.0.0');
-      const auditLogs = securityManager.getAuditLogs({ userId: newUser.id });
-
-      expect(auditLogs.length).toBeGreaterThan(0);
-      expect(auditLogs.some((log: any) => log.details?.reason === 'user_not_found_or_inactive')).toBe(false);
-      expect(securityManager.getSecurityStats().permissionDenials).toBeGreaterThanOrEqual(denials);
+      await securityManager.logAuditEvent(newUser.id, 'probe', 'workflow', 'x', {});
+      expect(securityManager.getAuditLogs({ userId: newUser.id })[0].username).toBe('newuser');
     });
 
-    it('should remove user', async () => {
-      // user1 is a sample user; once removed it can no longer be authorised.
-      securityManager.removeUser('user1');
-
-      await expect(
-        securityManager.checkWorkflowPermission('user1', 'reactory.StartupWorkflow', '1.0.0')
-      ).resolves.toBe(false);
-    });
-  });
-
-  describe('workflow permission management', () => {
-    beforeEach(async () => {
-      await securityManager.initialize();
-    });
-
-    it('should add workflow permission', async () => {
-      const permission: IWorkflowPermission = {
-        workflowId: 'test.workflow',
-        version: '1.0.0',
-        permissions: ['workflow.execute'],
-        allowedUsers: ['user1'],
-        allowedRoles: ['user'],
-        requireAuth: true
-      };
-
-      securityManager.addWorkflowPermission(permission);
-
-      // activePermissions is the union of permissions across all registered
-      // workflow permissions, so the new entry shows up there.
-      expect(securityManager.getSecurityStats().activePermissions).toContain('workflow.execute');
-      await expect(
-        securityManager.checkWorkflowPermission('user1', 'test.workflow', '1.0.0')
-      ).resolves.toBe(true);
-    });
-
-    it('should remove workflow permission', async () => {
-      // Asserted through the audit trail rather than a count: activePermissions
-      // is the flattened union across entries (so removing one of two entries
-      // that both grant 'workflow.execute' leaves it unchanged), and
-      // checkWorkflowPermission is *permissive* when no entry exists — it
-      // records 'no_specific_permissions' and allows. That reason is exactly
-      // what distinguishes "entry removed" from "entry present".
-      const restricted: IWorkflowPermission = {
-        workflowId: 'restricted.workflow',
-        version: '1.0.0',
-        // A permission the sample users do not hold — they all have
-        // 'workflow.execute', which would otherwise satisfy the general-
-        // permission branch and allow the call.
-        permissions: ['workflow.admin'],
-        allowedUsers: ['someone-else'],
-        allowedRoles: ['nobody'],
-        requireAuth: true
-      };
-      securityManager.addWorkflowPermission(restricted);
-
-      await expect(
-        securityManager.checkWorkflowPermission('user1', 'restricted.workflow', '1.0.0')
-      ).resolves.toBe(false);
-
-      securityManager.removeWorkflowPermission('restricted.workflow', '1.0.0');
-
-      // With the entry gone the workflow is unrestricted again.
-      await expect(
-        securityManager.checkWorkflowPermission('user1', 'restricted.workflow', '1.0.0')
-      ).resolves.toBe(true);
+    it('no longer names a removed user', async () => {
+      securityManager.addUser(newUser);
+      securityManager.removeUser(newUser.id);
+      await securityManager.logAuditEvent(newUser.id, 'probe', 'workflow', 'x', {});
+      expect(securityManager.getAuditLogs({ userId: newUser.id })[0].username).toBeUndefined();
     });
   });
 
