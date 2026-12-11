@@ -358,7 +358,7 @@ Each built YAML definition has a tier, passed as the optional second argument of
 | `api_call` | `fetch`, any URL | Outbound policy (`YamlFlow/policy/OutboundPolicy.ts`): `http`/`https`, public addresses and default ports unless the client setting `workflow.restricted.outbound` lists the host, connection pinned to the checked address, redirects re-checked, timeout and response size cap |
 | `service_invoke` | Any method of any service | Only methods a service opted in with `allowServiceMethodForRestrictedWorkflows` (`YamlFlow/policy/ServiceInvokeAllowlist.ts`); none by default |
 | `invoke_workflow` | Started through `core.ReactoryWorkflowService` as the run identity | Same |
-| `delay` | Any duration | At most `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` (default one hour) |
+| `delay` | Any duration | At most `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` (default 30 days) |
 | `validation` patterns | `RegExp` | Length limits and a time bound per test and per step (`YamlFlow/policy/BoundedRegex.ts`) |
 
 The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".

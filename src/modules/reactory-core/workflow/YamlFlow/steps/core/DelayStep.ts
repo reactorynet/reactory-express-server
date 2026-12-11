@@ -1,11 +1,52 @@
 /**
  * DelayStep - Adds delays between workflow steps
  * Useful for rate limiting, testing, or waiting for external systems
+ *
+ * How it waits:
+ *
+ *   - Up to the durable threshold (REACTORY_WORKFLOW_DELAY_DURABLE_THRESHOLD_MS,
+ *     default one minute), with an in-process timer, as it always has. The engine
+ *     wakes a sleeping run on its poll tick (every 10 seconds by default), so a
+ *     durable sleep would turn a half-second pause into several seconds.
+ *   - Above it, when the engine can suspend the run (`context.control.supportsSuspend`),
+ *     with the engine's durable sleep: the step returns a sleep directive with the
+ *     wake-up instant, the engine stores it on the execution pointer, and runs this
+ *     step again when it is due, also after a restart. The second run finds its own
+ *     marker in `context.control.persistenceData` and completes.
+ *   - The standalone executor cannot suspend, so it always uses the timer.
+ *
+ * An in-process timer cannot wait longer than Node's limit (about 24.8 days; a
+ * larger value fires at once), so a longer delay on that path fails the step.
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
 import { ENV_RESTRICTED_MAX_DELAY_MS, restrictedMaxDelayMs } from '../../policy/RestrictedLimits';
+
+/** The longest a Node timer can wait: 2^31 - 1 ms, about 24.8 days. */
+export const MAX_IN_PROCESS_DELAY_MS = 2_147_483_647;
+
+/** Delays up to this length use the in-process timer even when the engine could sleep durably. */
+export const DEFAULT_DELAY_DURABLE_THRESHOLD_MS = 60_000;
+export const ENV_DELAY_DURABLE_THRESHOLD_MS = 'REACTORY_WORKFLOW_DELAY_DURABLE_THRESHOLD_MS';
+
+/** Key under which the step keeps its own state in the engine's persistence data. */
+const RESUME_KEY = '__delay';
+
+interface DelayResumeState {
+  stepId: string;
+  startedAt: number;
+  wakeAt: number;
+  duration: number;
+}
+
+/** Threshold from the environment; a missing, non-numeric or negative value means the default. Zero is allowed. */
+export function delayDurableThresholdMs(): number {
+  const raw = process.env[ENV_DELAY_DURABLE_THRESHOLD_MS];
+  if (raw === undefined || String(raw).trim() === '') return DEFAULT_DELAY_DURABLE_THRESHOLD_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : DEFAULT_DELAY_DURABLE_THRESHOLD_MS;
+}
 
 /**
  * Configuration interface for DelayStep
@@ -37,24 +78,52 @@ export class DelayStep extends BaseYamlStep {
    */
   protected async executeStep(context: StepExecutionContext): Promise<StepExecutionResult> {
     const config = this.config as DelayStepConfig;
-    const duration = this.calculateDuration(config);
     const message = config.message ? this.resolveTemplate(config.message, context) : null;
+    const delayType = config.durationText ? 'text' : 'numeric';
 
-    // A restricted run holds the timer in this process, so its length is capped.
+    // The engine woke this step from a durable sleep it asked for earlier. The
+    // limits were checked when the sleep began, so they are not checked again: an
+    // operator lowering the maximum must not fail a delay that has already passed.
+    const resumed = this.readResumeState(context);
+    if (resumed) {
+      const now = Date.now();
+      if (now < resumed.wakeAt && context.control?.supportsSuspend === true) {
+        return this.sleepUntil(resumed, message, delayType, context);
+      }
+      const actualDuration = now - resumed.startedAt;
+      context.logger.debug(`Delay of ${resumed.duration}ms finished after ${actualDuration}ms (durable)`);
+      return {
+        success: true,
+        outputs: {
+          delayDuration: resumed.duration,
+          actualDuration,
+          message: message || undefined
+        },
+        metadata: {
+          requestedDelay: resumed.duration,
+          actualDelay: actualDuration,
+          delayAccuracy: Math.abs(actualDuration - resumed.duration),
+          delayType,
+          durable: true
+        }
+      };
+    }
+
+    const duration = this.calculateDuration(config);
+    if (!Number.isFinite(duration)) {
+      return this.failure(context, `Delay duration ${String(duration)} is not a finite number of milliseconds`, { requestedDelay: duration });
+    }
+
     // Over the cap the step fails rather than silently waiting less than asked.
     if (context.trustTier === 'restricted') {
       const maxDelay = restrictedMaxDelayMs();
       if (!(duration <= maxDelay)) {
-        const error =
+        return this.failure(
+          context,
           `Delay of ${duration}ms exceeds the ${maxDelay}ms maximum for restricted workflows ` +
-          `(${ENV_RESTRICTED_MAX_DELAY_MS})`;
-        context.logger.error(error);
-        return {
-          success: false,
-          error,
-          outputs: {},
-          metadata: { requestedDelay: duration, maxDelay }
-        };
+            `(${ENV_RESTRICTED_MAX_DELAY_MS})`,
+          { requestedDelay: duration, maxDelay },
+        );
       }
     }
     
@@ -62,6 +131,21 @@ export class DelayStep extends BaseYamlStep {
       context.logger.info(`Delaying execution: ${message} (${duration}ms)`);
     } else {
       context.logger.debug(`Delaying execution for ${duration}ms`);
+    }
+
+    if (context.control?.supportsSuspend === true && duration > delayDurableThresholdMs()) {
+      const startedAt = Date.now();
+      return this.sleepUntil({ stepId: this.id, startedAt, wakeAt: startedAt + duration, duration }, message, delayType, context);
+    }
+
+    // A Node timer longer than its limit fires at once; refuse instead.
+    if (duration > MAX_IN_PROCESS_DELAY_MS) {
+      return this.failure(
+        context,
+        `Delay of ${duration}ms is longer than an in-process timer can wait (${MAX_IN_PROCESS_DELAY_MS}ms); ` +
+          'it needs the durable workflow engine',
+        { requestedDelay: duration, maxInProcessDelay: MAX_IN_PROCESS_DELAY_MS },
+      );
     }
     
     const startTime = Date.now();
@@ -82,9 +166,53 @@ export class DelayStep extends BaseYamlStep {
         requestedDelay: duration,
         actualDelay: actualDuration,
         delayAccuracy: Math.abs(actualDuration - duration),
-        delayType: config.durationText ? 'text' : 'numeric'
+        delayType
       }
     };
+  }
+
+  /** Ask the engine to suspend the run until `state.wakeAt` and run this step again. */
+  private sleepUntil(
+    state: DelayResumeState,
+    message: string | null,
+    delayType: string,
+    context: StepExecutionContext,
+  ): StepExecutionResult {
+    const wakeAt = new Date(state.wakeAt).toISOString();
+    context.logger.info(`Delay of ${state.duration}ms suspends the run until ${wakeAt}`);
+    return {
+      success: true,
+      outputs: {
+        delayDuration: state.duration,
+        wakeAt,
+        message: message || undefined
+      },
+      metadata: {
+        requestedDelay: state.duration,
+        delayType,
+        durable: true
+      },
+      control: {
+        sleep: { until: wakeAt },
+        persist: { [RESUME_KEY]: { ...state } },
+      },
+    };
+  }
+
+  /** This step's own state from a durable sleep, when the engine is waking it from one. */
+  private readResumeState(context: StepExecutionContext): DelayResumeState | null {
+    const data = context.control?.persistenceData;
+    const state = data && typeof data === 'object' ? (data as any)[RESUME_KEY] : undefined;
+    if (!state || typeof state !== 'object') return null;
+    if (state.stepId !== this.id) return null;
+    const { startedAt, wakeAt, duration } = state;
+    if (![startedAt, wakeAt, duration].every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+    return { stepId: this.id, startedAt, wakeAt, duration };
+  }
+
+  private failure(context: StepExecutionContext, error: string, metadata: Record<string, any>): StepExecutionResult {
+    context.logger.error(error);
+    return { success: false, error, outputs: {}, metadata };
   }
   
   /**

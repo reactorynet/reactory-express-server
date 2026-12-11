@@ -231,16 +231,26 @@ describe('delay', () => {
     delete process.env[ENV_RESTRICTED_MAX_DELAY_MS];
   });
 
-  it('a restricted run may not wait longer than the maximum', async () => {
-    const step = new DelayStep('wait', { durationText: '2h' });
+  it('a restricted run may not wait longer than the maximum, 30 days by default', async () => {
+    const step = new DelayStep('wait', { durationText: '31d' });
     const started = Date.now();
     const result = await step.execute(makeContext('restricted'));
 
     expect(result.success).toBe(false);
     expect(result.error).toBe(
-      'Delay of 7200000ms exceeds the 3600000ms maximum for restricted workflows (REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS)',
+      'Delay of 2678400000ms exceeds the 2592000000ms maximum for restricted workflows (REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS)',
     );
     expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it('a restricted run may wait 30 days on the durable engine', async () => {
+    const context = makeContext('restricted');
+    (context as any).control = { supportsSuspend: true, eventPublished: false };
+    const result = await new DelayStep('wait', { durationText: '30d' }).execute(context);
+
+    expect(result.success).toBe(true);
+    expect((result as any).control.sleep.until).toBeDefined();
+    expect(result.outputs.delayDuration).toBe(2592000000);
   });
 
   it('the maximum is configurable', async () => {

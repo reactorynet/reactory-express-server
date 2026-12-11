@@ -343,8 +343,9 @@ export class YamlStepRegistry implements IStepTrustLookup {
       trust: 'safe',
     });
 
-    // In-process timer. Restricted runs are capped at
-    // REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS (default one hour).
+    // Waits in-process up to a minute, longer in the engine's durable sleep.
+    // Restricted runs are capped at REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS
+    // (default 30 days).
     this.registerStep('delay', DelayStep, {
       description: 'Add delays between workflow steps',
       version: '1.0.0',
