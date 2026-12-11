@@ -413,12 +413,40 @@ type WorkflowStatistics {
 }
 
 # Workflow Schedule Types
+
+"""
+What kind of schedule it is.
+
+- PLATFORM: kept by workflow administrators, as a schedule file. Runs as the
+  file's runAs user, or the system account.
+- PERSONAL: owned by the user who created it, in the client it was created in.
+  Always runs as its owner. Visible only to its owner and to workflow
+  administrators of its client.
+"""
+enum WorkflowScheduleKind {
+  PLATFORM
+  PERSONAL
+}
+
+"""Where a schedule is kept."""
+enum WorkflowScheduleSource {
+  """A YAML file in the server's schedules folder."""
+  FILE
+  """The reactory_workflow_schedules collection. Its id starts with db:."""
+  DATABASE
+}
+
 type WorkflowSchedule {
   id: String!
   name: String!
   description: String
   workflow: WorkflowReference!
   schedule: ScheduleSettings!
+  """
+  Merged into each run's input. Returned only to the schedule's owner and to
+  workflow administrators. A value { "$secret": "NAME" } refers to a secret in
+  the owner's keychain; the reference is stored and returned, never the value.
+  """
   properties: JSON
   propertiesFormId: String
   retry: RetrySettings
@@ -431,6 +459,16 @@ type WorkflowSchedule {
   errorCount: Int
   isRunning: Boolean
   enabled: Boolean
+  kind: WorkflowScheduleKind
+  source: WorkflowScheduleSource
+  """The owner of a personal schedule; null for a platform schedule."""
+  owner: User
+  """Whether the caller owns the schedule."""
+  isMine: Boolean
+  """Names of the keychain secrets the properties refer to. Names only."""
+  secretNames: [String!]
+  """Why the system disabled the schedule, when it did. Cleared when it is enabled again."""
+  disabledReason: String
 }
 
 type WorkflowReference {
@@ -530,9 +568,21 @@ input ScheduleRetryInput {
 }
 
 input ScheduleConfigInput {
+  """Platform schedules only. A personal schedule's id is assigned (db:<id>)."""
   id: String
   name: String!
   description: String
+  """
+  PLATFORM needs a workflow administrator. Omitted: PLATFORM for a workflow
+  administrator, PERSONAL for everyone else. A personal schedule needs the
+  schedule permission on the workflow, and keeps within the client's limits
+  (setting workflow.schedules.limits) unless its owner administers workflows.
+  """
+  kind: WorkflowScheduleKind
+  """
+  For a personal schedule, nameSpace and name (or an id nameSpace.name or
+  nameSpace.name@version). Without a version it runs the newest registered one.
+  """
   workflow: ScheduleWorkflowInput!
   schedule: ScheduleSettingsInput!
   properties: JSON
@@ -1387,6 +1437,12 @@ extend type Query {
 
   workflowSchedule(id: String!): [WorkflowSchedule]
 
+  """The caller's own (personal) schedules in their current client, newest change first."""
+  myWorkflowSchedules(pagination: PaginationInput): PaginatedSchedules @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """One of the caller's own schedules in their current client; null for any other id."""
+  myWorkflowSchedule(id: String!): WorkflowSchedule @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
   # Audit and Monitoring
   workflowAuditLog(
     filter: AuditFilterInput
@@ -1482,19 +1538,27 @@ extend type Mutation {
   ): WorkflowOperationResult @auth(roles: ["WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"])
 
   # Schedule Management
+  #
+  # Open to every signed-in user; the workflow service decides. Platform
+  # schedules: workflow administrators only, as before. Personal schedules:
+  # created by holders of the schedule permission on the workflow, changed,
+  # started, stopped and deleted by their owner or a workflow administrator of
+  # their client. A personal schedule the caller may not manage is "not found".
   createWorkflowSchedule(
     config: ScheduleConfigInput!
-  ): WorkflowSchedule @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  ): WorkflowSchedule @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
 
   updateWorkflowSchedule(
     scheduleId: String!
     updates: UpdateScheduleInput!
-  ): WorkflowSchedule @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  ): WorkflowSchedule @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
 
-  deleteWorkflowSchedule(scheduleId: String!): WorkflowOperationResult @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  deleteWorkflowSchedule(scheduleId: String!): WorkflowOperationResult @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
 
-  startSchedule(scheduleId: String!): WorkflowOperationResult @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
-  stopSchedule(scheduleId: String!): WorkflowOperationResult @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  """A platform schedule's task starts on this server. A database schedule is enabled everywhere."""
+  startSchedule(scheduleId: String!): WorkflowOperationResult @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+  """A platform schedule's task stops on this server. A database schedule is disabled everywhere."""
+  stopSchedule(scheduleId: String!): WorkflowOperationResult @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
   reloadSchedules: WorkflowOperationResult @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
 
   # Workflow Execution History Management

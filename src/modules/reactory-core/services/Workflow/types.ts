@@ -67,9 +67,16 @@ export interface IScheduleConfigInput {
   id?: string;
   name: string;
   description?: string;
+  /**
+   * `PLATFORM` (a schedule file, workflow administrators only) or `PERSONAL`
+   * (a database schedule owned by the caller). Omitted: platform for a workflow
+   * administrator, personal for everyone else. See `ownedSchedules.ts`.
+   */
+  kind?: 'PLATFORM' | 'PERSONAL' | string;
   workflow: {
     id: string;
     version?: string;
+    name?: string;
     nameSpace?: string;
   };
   schedule: {
@@ -93,6 +100,7 @@ export interface IUpdateScheduleInput {
   workflow?: {
     id: string;
     version?: string;
+    name?: string;
     nameSpace?: string;
   };
   schedule?: {
@@ -686,6 +694,10 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   startSchedule(scheduleId: string): Promise<IWorkflowOperationResult>;
   stopSchedule(scheduleId: string): Promise<IWorkflowOperationResult>;
   reloadSchedules(): Promise<IWorkflowOperationResult>;
+  /** The caller's own schedules in their current client. */
+  getMyWorkflowSchedules(pagination?: IPaginationInput): Promise<IPaginatedSchedules>;
+  /** One of the caller's own schedules in their current client, or null. */
+  getMyWorkflowSchedule(scheduleId: string): Promise<any | null>;
   filterSchedulesByWorkflowProperties(
     nameSpace?: string,
     name?: string,

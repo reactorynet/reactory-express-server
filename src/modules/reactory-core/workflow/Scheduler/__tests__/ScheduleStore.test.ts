@@ -75,18 +75,22 @@ describe('schedule store helpers', () => {
     expect(scheduleSyncIntervalMs({ REACTORY_SCHEDULE_SYNC_INTERVAL_MS: ' ' })).toBe(DEFAULT_SCHEDULE_SYNC_INTERVAL_MS);
   });
 
-  it('allows every firing until WP-41 adds the checks', async () => {
-    await expect(
-      checkScheduleMayFire({
-        scheduleId: 'db:64b000000000000000000001',
-        source: 'database',
-        ownerId: '64b000000000000000000002',
-        clientId: null,
-        clientKey: null,
-        workflow: {},
-        slot: new Date(),
-      }),
-    ).resolves.toEqual({ allow: true });
+  it('fires a schedule without an owner without checking anything (owned schedules: firingChecks.test.ts)', async () => {
+    const untouchable = () => { throw new Error('not consulted for a schedule without an owner'); };
+    const dependencies = { findWorkflow: untouchable, mayExecute: untouchable, loadOwner: untouchable, countActiveRuns: untouchable } as any;
+    for (const source of ['database', 'file'] as const) {
+      await expect(
+        checkScheduleMayFire({
+          scheduleId: source === 'database' ? 'db:64b000000000000000000001' : 'nightly',
+          source,
+          ownerId: null,
+          clientId: null,
+          clientKey: null,
+          workflow: {},
+          slot: new Date(),
+        }, dependencies),
+      ).resolves.toEqual({ allow: true });
+    }
   });
 
   it('uses the WorkflowSchedule model when none is injected', () => {

@@ -48,6 +48,10 @@ const INTEGRATION_SUITES = [
     path: 'src/modules/reactory-core/workflow/Scheduler/__tests__/ScheduleStore.mongo.test.ts',
     needs: 'a live MongoDB, from WORKFLOW_SCHEDULE_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-schedule-store-<random>), never the one the URI names, runs the schedule store and scheduler scenarios against real reactory_workflow_schedules and SchedulerLock collections there, and drops that database at the end.',
   },
+  {
+    path: 'src/modules/reactory-core/services/Workflow/__tests__/ReactoryWorkflowService.ownedSchedules.mongo.test.ts',
+    needs: 'a live MongoDB, from WORKFLOW_SCHEDULE_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-owned-schedules-<random>), never the one the URI names, runs the personal schedule scenarios of the workflow service against a real reactory_workflow_schedules collection there, and drops that database at the end.',
+  },
 ];
 
 // Both projects derive their patterns from this list, so a path that is not a

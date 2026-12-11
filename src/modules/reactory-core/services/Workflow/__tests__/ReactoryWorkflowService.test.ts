@@ -1059,6 +1059,12 @@ describe('ReactoryWorkflowService', () => {
     beforeEach(async () => {
       await service.onStartup();
       mockScheduler = getMockRunner().getScheduler();
+      // The schedule the change operations act on: a platform (file) schedule,
+      // which the caller (a workflow admin) may change.
+      mockScheduler.getSchedule.mockReturnValue({
+        config: { id: 'schedule-123', name: 'Nightly', workflow: { id: 'core.Nightly@1.0.0' }, schedule: { cron: '0 0 * * *', enabled: true } },
+        task: null, runCount: 0, errorCount: 0, isRunning: false, source: 'file',
+      });
     });
 
     describe('getWorkflowSchedules', () => {

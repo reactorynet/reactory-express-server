@@ -26,6 +26,7 @@ import {
 } from '@reactory/server-modules/reactory-core/workflow/ArchiveManager';
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
 import Helpers from '@reactory/server-core/authentication/strategies/helpers';
+import { ownershipFields } from '../../services/Workflow/ownedSchedules';
 
 
 
@@ -36,6 +37,17 @@ import Helpers from '@reactory/server-core/authentication/strategies/helpers';
 const getWorkflowService = (context: Reactory.Server.IReactoryContext): IReactoryWorkflowService => {
   return context.getService("core.ReactoryWorkflowService@1.0.0") as IReactoryWorkflowService;
 }
+
+/**
+ * Roles that reach the schedule mutations and the caller's own schedule
+ * queries: every signed-in user, plus the administrator roles for accounts
+ * that hold them without USER. The workflow service makes the real decision.
+ */
+export const SCHEDULE_CHANGE_ROLES: string[] = ['USER', 'ADMIN', 'WORKFLOW_ADMIN'];
+
+/** What a schedule says about its ownership, for the caller, whatever shape the service returned. */
+const scheduleOwnership = (obj: any, context: Reactory.Server.IReactoryContext) =>
+  ownershipFields(obj, (context as any)?.user?._id ? String((context as any).user._id) : null);
 
 /**
  * The persisted termination code is a lower-case kebab token ('provider-error')
@@ -526,6 +538,26 @@ class WorkflowResolver {
     return workflowService.getWorkflowSchedulesForWorkflowId(params.id);
   }
 
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
+  @query("myWorkflowSchedules")
+  async getMyWorkflowSchedules(
+    obj: any,
+    params: { pagination?: IPaginationInput },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).getMyWorkflowSchedules(params?.pagination);
+  }
+
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
+  @query("myWorkflowSchedule")
+  async getMyWorkflowSchedule(
+    obj: any,
+    params: { id: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).getMyWorkflowSchedule(params.id);
+  }
+
   // Audit and Monitoring Queries
   @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
   @query("workflowAuditLog")
@@ -724,7 +756,10 @@ class WorkflowResolver {
   }
 
   // Schedule Management Mutations
-  @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
+  //
+  // Open to every signed-in user (SCHEDULE_CHANGE_ROLES); the workflow service
+  // decides who may create, change, start, stop or delete which schedule.
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
   @mutation("createWorkflowSchedule")
   async createWorkflowSchedule(
     obj: any,
@@ -740,7 +775,7 @@ class WorkflowResolver {
     }
   }
 
-  @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
   @mutation("updateWorkflowSchedule")
   async updateWorkflowSchedule(
     obj: any,
@@ -759,7 +794,7 @@ class WorkflowResolver {
     }
   }
 
-  @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
   @mutation("deleteWorkflowSchedule")
   async deleteWorkflowSchedule(
     obj: any,
@@ -778,7 +813,7 @@ class WorkflowResolver {
     }
   }
 
-  @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
   @mutation("startSchedule")
   async startSchedule(
     obj: any,
@@ -797,7 +832,7 @@ class WorkflowResolver {
     }
   }
 
-  @roles(["ADMIN", "WORKFLOW_ADMIN"], 'args.context')
+  @roles(SCHEDULE_CHANGE_ROLES, 'args.context')
   @mutation("stopSchedule")
   async stopSchedule(
     obj: any,
@@ -1167,6 +1202,44 @@ class WorkflowResolver {
     if (obj.config?.enabled !== undefined) return obj.config.enabled;
     if (obj.config?.schedule?.enabled !== undefined) return obj.config.schedule.enabled;
     return true;
+  }
+
+  @property("WorkflowSchedule", "kind")
+  scheduleKind(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
+    return scheduleOwnership(obj, context).kind;
+  }
+
+  @property("WorkflowSchedule", "source")
+  scheduleSource(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
+    return scheduleOwnership(obj, context).source;
+  }
+
+  @property("WorkflowSchedule", "isMine")
+  scheduleIsMine(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
+    return scheduleOwnership(obj, context).isMine;
+  }
+
+  @property("WorkflowSchedule", "secretNames")
+  scheduleSecretNames(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
+    return scheduleOwnership(obj, context).secretNames;
+  }
+
+  @property("WorkflowSchedule", "disabledReason")
+  scheduleDisabledReason(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
+    return scheduleOwnership(obj, context).disabledReason;
+  }
+
+  /**
+   * The owner of a personal schedule. Whoever sees the schedule may see its
+   * owner: the owner, or a workflow administrator of its client.
+   */
+  @property("WorkflowSchedule", "owner")
+  async scheduleOwner(obj: any, args: any, context: Reactory.Server.IReactoryContext) {
+    const { ownerId } = scheduleOwnership(obj, context);
+    if (!ownerId) return null;
+    if (String((context as any)?.user?._id ?? '') === ownerId) return context.user;
+    const userService = context.getService<Reactory.Service.IReactoryUserService>('core.UserService@1.0.0');
+    return userService ? userService.findUserById(ownerId) : null;
   }
 
   @property("WorkflowSchedule", "createdBy")

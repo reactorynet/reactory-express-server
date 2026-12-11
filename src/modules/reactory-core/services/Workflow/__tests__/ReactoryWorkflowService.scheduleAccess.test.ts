@@ -254,7 +254,9 @@ describe('ReactoryWorkflowService: access to schedules', () => {
   it('a stored schedule of another client keeps its settings from a workflow admin of this client', async () => {
     entries.push(scheduled('owned', 'core.Open@1.0.0', { ownerId: USER._id, clientId: CLIENT_B._id }));
     const [, owned] = await serviceFor(WORKFLOW_ADMIN).getWorkflowSchedulesForWorkflowId('core.Open@1.0.0');
-    expect(owned).toMatchObject({ id: 'owned', properties: null });
+    // Not a database schedule, so not a personal one: listed like any platform
+    // schedule, with the settings kept from a client it does not name.
+    expect(owned).toMatchObject({ id: 'owned', properties: null, kind: 'PLATFORM', ownerId: null });
   });
 
   it('does not change the scheduler\'s own entries', async () => {
@@ -355,16 +357,18 @@ describe('ReactoryWorkflowService: the workflow a schedule starts, by id shape',
     }
   });
 
-  it('applies a database schedule\'s owner and client to its settings', async () => {
+  it('shows an owned database schedule, with its settings, only to its owner and the workflow admins of its client', async () => {
     const ownedInA = databaseScheduled({ nameSpace: 'core', name: 'Sample', version: '1.0.0' }, { ownerId: USER._id });
     const ownedInB = databaseScheduled({ nameSpace: 'core', name: 'Sample', version: '1.0.0' }, { ownerId: ADMIN_B._id, client: CLIENT_B });
     entries = [ownedInA, ownedInB];
 
-    // The owner gets their own schedule's settings, not another one's.
-    expect((await listed(USER))[ownedInA.config.id]).toBe(true);
-    // A workflow admin gets the settings of their own client's schedule only.
-    expect(await listed(WORKFLOW_ADMIN)).toEqual({ [ownedInA.config.id]: true, [ownedInB.config.id]: false });
-    expect(await listed(ADMIN_B, CLIENT_B)).toEqual({ [ownedInA.config.id]: false, [ownedInB.config.id]: true });
+    // The owner sees their own schedule with its settings, and not another one.
+    expect(await listed(USER)).toEqual({ [ownedInA.config.id]: true });
+    // Another user of the client, an operator included, does not learn it exists.
+    expect(await listed(OPERATOR)).toEqual({});
+    // A workflow admin sees their own client's schedule only.
+    expect(await listed(WORKFLOW_ADMIN)).toEqual({ [ownedInA.config.id]: true });
+    expect(await listed(ADMIN_B, CLIENT_B)).toEqual({ [ownedInB.config.id]: true });
   });
 });
 

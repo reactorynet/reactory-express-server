@@ -140,6 +140,26 @@ export default [
     data: { allowedHosts: [] as string[] },
     roles: ['ADMIN'],
   },
+  // Limits on the personal workflow schedules of users who do not administer
+  // workflows in this client. Read by
+  // workflow/Scheduler/scheduleLimits.ts; see
+  // docs/ENVIRONMENT_CONFIGURATION.md, "Client setting workflow.schedules.limits".
+  {
+    title: 'Personal workflow schedule limits',
+    name: 'workflow.schedules.limits',
+    componentFqn: 'core.Setting@1.0.0',
+    formSchema: {
+      type: 'object',
+      title: 'Personal workflow schedule limits',
+      properties: {
+        maxSchedulesPerUser: { type: 'integer', minimum: 0, title: 'Schedules per user' },
+        minIntervalMinutes: { type: 'integer', minimum: 0, title: 'Minimum minutes between firings' },
+        maxConcurrent: { type: 'integer', minimum: 1, title: 'Runs of one schedule at once' },
+      },
+    },
+    data: { maxSchedulesPerUser: 10, minIntervalMinutes: 15, maxConcurrent: 1 },
+    roles: ['ADMIN'],
+  },
   // Route exemptions and per-route IP allow-lists. Consumed by the tenant-auth
   // and CORS middleware via src/express/routeAccess.ts.
   RouteAccessSetting,

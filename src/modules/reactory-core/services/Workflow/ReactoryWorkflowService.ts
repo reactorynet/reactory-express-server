@@ -17,6 +17,39 @@ import {
   scheduleWorkflowId,
   withoutAdminOnlySettings,
 } from './scheduleAccess';
+import cron from 'node-cron';
+import { BadRequestError, InsufficientPermissions } from '@reactory/server-core/exceptions';
+import {
+  assertNoRunAs,
+  assertOwnerHasSecrets,
+  auditScheduleChange,
+  isOwnedSchedule,
+  kindOfSchedule,
+  ownershipFields,
+  parseScheduleKind,
+  personalScheduleTarget,
+  requiredWorkflowSecrets,
+  scheduleSecretNames,
+  storedAsEntry,
+} from './ownedSchedules';
+import {
+  MongoScheduleStore,
+  type WorkflowScheduleChanges,
+} from '@reactory/server-modules/reactory-core/workflow/Scheduler/MongoScheduleStore';
+import {
+  isDatabaseScheduleId,
+  ScheduleStoreError,
+  type IStoredSchedule,
+} from '@reactory/server-modules/reactory-core/workflow/Scheduler/ScheduleStore';
+import {
+  cronIntervalViolation,
+  readClientScheduleLimits,
+  type IScheduleLimits,
+} from '@reactory/server-modules/reactory-core/workflow/Scheduler/scheduleLimits';
+import {
+  isWorkflowAdminPrincipal,
+  loadScheduleOwner,
+} from '@reactory/server-modules/reactory-core/workflow/Scheduler/scheduleOwner';
 import {
   findStartTarget,
   isHiddenWorkflow,
@@ -132,6 +165,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
   /** Access to runs for the current context; see `runAccess`. */
   private workflowRunAccess: WorkflowRunAccess | null = null;
+
+  /** The database schedule store; see `scheduleStore`. */
+  private ownedScheduleStore: MongoScheduleStore | null = null;
 
   constructor(props: any, context: Reactory.Server.IReactoryContext) {
     this.props = props;
@@ -306,6 +342,14 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     const visible: T[] = [];
     for (const item of list) {
       const schedule = entryOf(item);
+      // A personal schedule is for its owner and the workflow administrators of
+      // its client only; nobody else learns that it exists. Its owner keeps
+      // seeing it after losing access to the workflow, to read why it was
+      // disabled and to delete it.
+      if (isOwnedSchedule(schedule)) {
+        if (await access.can('view', scheduleAccessResource(schedule))) visible.push(item);
+        continue;
+      }
       if (!(await mayViewWorkflow(schedule))) continue;
       const seesSettings = await access.can('view', scheduleAccessResource(schedule));
       visible.push(seesSettings ? item : redact(item));
@@ -607,8 +651,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         let isActive = false;
         let hasSchedule = false;
 
-        // Check if workflow has active schedules
-        const schedules = scheduler?.getSchedulesForWorkflow(workflowId) || [];
+        // Check if workflow has active schedules. Only schedules the caller may
+        // see count: a personal schedule of someone else is not revealed here.
+        const schedules = await this.visibleSchedules(workflowRunner, scheduler?.getSchedulesForWorkflow(workflowId) || []);
         if (schedules.length > 0) {
           hasSchedule = true;
           // Check if any schedule is enabled
@@ -2227,6 +2272,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         (entry) => entry?.[1],
         ([key, value]) => [key, withoutAdminOnlySettings(value)],
       );
+      const callerId = (await this.getWorkflowAccess().getPrincipal()).userId;
       const schedules = rawEntries.map((entry: any) => {
         const key = entry[0];
         const val = entry[1];
@@ -2250,6 +2296,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
           errorCount: val.errorCount || 0,
           isRunning: val.isRunning || false,
           enabled: val.enabled !== undefined ? val.enabled : (config.enabled !== undefined ? config.enabled : (config.schedule?.enabled ?? true)),
+          ...ownershipFields(val, callerId),
         };
       }).filter(Boolean);
       
@@ -2315,14 +2362,99 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     };
   }
 
+  // ── Changing schedules ───────────────────────────────────────────────────
+  //
+  // Two kinds (see `ownedSchedules.ts`): platform schedules are files, for
+  // workflow administrators only, as before; personal schedules are database
+  // schedules owned by their creator. Every create, change, start, stop and
+  // delete is authorised here, in front of the scheduler and the schedule
+  // store, so GraphQL, the REST routes and any other caller get the same rules.
+  // A personal schedule the caller may not manage is answered for exactly as
+  // an unknown one.
+
+  /** The database schedule store; replaceable through `props.scheduleStore`. */
+  private scheduleStore(): MongoScheduleStore {
+    if (!this.ownedScheduleStore) {
+      this.ownedScheduleStore = (this.props?.scheduleStore as MongoScheduleStore) || new MongoScheduleStore();
+    }
+    return this.ownedScheduleStore;
+  }
+
+  private scheduleClock(): Date {
+    return typeof this.props?.now === 'function' ? this.props.now() : new Date();
+  }
+
+  private async requireScheduler(): Promise<{ runner: WorkflowRunner; scheduler: any }> {
+    const runner = await this.getWorkflowRunner();
+    const scheduler = runner?.getScheduler();
+    if (!scheduler) throw new Error('Workflow scheduler is not available');
+    return { runner, scheduler };
+  }
+
+  private scheduleNotFound(scheduleId: string): Error {
+    return new Error(`Workflow schedule ${scheduleId} not found`);
+  }
+
+  /** A store error as the caller should see it: invalid input is a bad request. */
+  private scheduleStoreFailure(error: unknown, scheduleId?: string): unknown {
+    if (error instanceof ScheduleStoreError) {
+      if (error.code === 'INVALID_SCHEDULE') return new BadRequestError(error.message, { errors: error.errors });
+      if (error.code === 'NOT_FOUND' || error.code === 'INVALID_ID') return this.scheduleNotFound(scheduleId ?? '');
+    }
+    return error as Error;
+  }
+
+  /**
+   * The schedule with this id: the scheduler's entry, or, for a database
+   * schedule this server does not hold yet (written on another server since
+   * its last sync), the stored one. Throws "not found" when there is none.
+   */
+  private async resolveScheduleEntry(scheduler: any, scheduleId: string): Promise<any> {
+    const held = await scheduler?.getSchedule?.(scheduleId);
+    if (held) return held;
+    if (isDatabaseScheduleId(scheduleId)) {
+      const stored = await this.scheduleStore().get(scheduleId).catch((): null => null);
+      if (stored && !stored.deletedAt) return storedAsEntry(stored);
+    }
+    throw this.scheduleNotFound(scheduleId);
+  }
+
+  /**
+   * Throws unless the caller may change the schedule: for a personal schedule,
+   * its owner or a workflow administrator of its client ("not found" for anyone
+   * else); for a platform schedule, a workflow administrator ("insufficient
+   * permissions" for a caller who sees it, "not found" for one who does not).
+   */
+  private async authorizeScheduleChange(runner: WorkflowRunner, entry: any, scheduleId: string): Promise<void> {
+    const access = this.getWorkflowAccess();
+    if (isOwnedSchedule(entry)) {
+      if (await access.can('manage', scheduleAccessResource(entry))) return;
+      throw this.scheduleNotFound(scheduleId);
+    }
+    if (isWorkflowAdminPrincipal(await access.getPrincipal())) return;
+    const [visible] = await this.visibleSchedules(runner, [entry]);
+    if (!visible) throw this.scheduleNotFound(scheduleId);
+    throw new InsufficientPermissions('Only workflow administrators change platform schedules', { scheduleId });
+  }
+
+  /** A schedule as the API returns it: flattened, with what it says about ownership. */
+  private async presentSchedule(entry: any): Promise<any> {
+    const principal = await this.getWorkflowAccess().getPrincipal();
+    return { ...this.flattenScheduledWorkflow(entry), ...ownershipFields(entry, principal.userId) };
+  }
+
   async createWorkflowSchedule(config: IScheduleConfigInput): Promise<any> {
     try {
-      const workflowRunner = await this.getWorkflowRunner();
-      const scheduler = workflowRunner?.getScheduler();
+      const principal = await this.getWorkflowAccess().getPrincipal();
+      const isAdmin = isWorkflowAdminPrincipal(principal);
+      const kind = parseScheduleKind(config?.kind) ?? (isAdmin ? 'platform' : 'personal');
+      assertNoRunAs(config, kind);
+      if (kind === 'personal') return await this.createPersonalSchedule(config, principal, isAdmin);
 
-      if (!scheduler) {
-        throw new Error('Workflow scheduler is not available');
+      if (!isAdmin) {
+        throw new InsufficientPermissions('Only workflow administrators create platform schedules');
       }
+      const { scheduler } = await this.requireScheduler();
 
       // Build the full IScheduleConfig from the input
       const scheduleConfig: IScheduleConfig = {
@@ -2347,21 +2479,123 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       };
 
       const newSchedule = await scheduler.createSchedule(scheduleConfig);
-      return this.flattenScheduledWorkflow(newSchedule);
+      await auditScheduleChange(this.context, 'create', { scheduleId: scheduleConfig.id, kind: 'platform' });
+      return await this.presentSchedule(newSchedule);
     } catch (error) {
-      this.context.log('Error creating workflow schedule', { error, config }, 'error');
+      this.context.log('Error creating workflow schedule', { error, name: config?.name, workflow: config?.workflow }, 'error');
       throw error;
     }
   }
 
+  /** A personal schedule: owned by the caller, in the caller's current client. */
+  private async createPersonalSchedule(config: IScheduleConfigInput, principal: any, isAdmin: boolean): Promise<any> {
+    if (!principal.userId) throw new InsufficientPermissions('Sign in to create a schedule');
+    const partner: any = (this.context as any)?.partner;
+    if (!principal.clientId || !principal.clientKey) throw new BadRequestError('A schedule needs a current client');
+    const { runner, scheduler } = await this.requireScheduler();
+
+    const target = personalScheduleTarget(config.workflow);
+    const workflow = await this.scheduleTargetFor(runner, target, principal);
+    const timing = config.schedule || ({} as IScheduleConfigInput['schedule']);
+    this.assertCron(timing.cron);
+
+    const secretRefs = scheduleSecretNames(config.properties);
+    await assertOwnerHasSecrets(principal.userId, principal.clientId, secretRefs, requiredWorkflowSecrets(workflow));
+
+    let maxConcurrent: number | null = config.maxConcurrent ?? null;
+    if (!isAdmin) {
+      const limits = readClientScheduleLimits(partner);
+      const store = this.scheduleStore();
+      const live = (await store.listByOwner(principal.userId)).filter((stored) => stored.clientId === principal.clientId);
+      if (live.length >= limits.maxSchedulesPerUser) {
+        throw new BadRequestError(`You have ${live.length} schedule(s) in this client; the limit is ${limits.maxSchedulesPerUser}`);
+      }
+      maxConcurrent = this.limitedConcurrency(maxConcurrent, limits);
+      this.assertInterval(timing.cron, timing.timezone, limits);
+    }
+
+    let stored: IStoredSchedule;
+    try {
+      stored = await this.scheduleStore().create({
+        name: config.name,
+        description: config.description ?? null,
+        workflow: { nameSpace: target.nameSpace, name: target.name, version: target.version ?? null },
+        schedule: { cron: timing.cron, timezone: timing.timezone ?? null, enabled: timing.enabled !== false },
+        properties: config.properties ?? {},
+        propertiesFormId: config.propertiesFormId ?? null,
+        ownerId: principal.userId,
+        clientId: principal.clientId,
+        clientKey: principal.clientKey,
+        retry: config.retry ?? null,
+        timeout: config.timeout ?? null,
+        maxConcurrent,
+        secretRefs,
+      }, principal.userId);
+    } catch (error) {
+      throw this.scheduleStoreFailure(error);
+    }
+    const held = await scheduler.refreshDatabaseSchedule(stored.config.id);
+    await auditScheduleChange(this.context, 'create', {
+      scheduleId: stored.config.id, ownerId: principal.userId, clientId: principal.clientId, kind: 'personal',
+    });
+    return this.presentSchedule(held ?? storedAsEntry(stored));
+  }
+
+  /**
+   * The registered workflow a personal schedule would run (its pinned version,
+   * else the newest), which `principal` must hold `schedule` on. A workflow the
+   * principal may not even view is reported as not registered.
+   */
+  private async scheduleTargetFor(
+    runner: WorkflowRunner,
+    target: { nameSpace: string; name: string; version?: string },
+    principal: any,
+  ): Promise<any> {
+    const label = `${target.nameSpace}.${target.name}`;
+    const workflow: any = runner?.getWorkflowByName(target.nameSpace, target.name, target.version);
+    const access = this.getWorkflowAccess();
+    if (!workflow || isHiddenWorkflow(workflow) || !(await access.can('view', workflowAccessResource(workflow), principal))) {
+      throw workflowNotRegisteredError(label, target.version || 'latest');
+    }
+    if (!(await access.can('schedule', workflowAccessResource(workflow), principal))) {
+      throw new InsufficientPermissions(`Scheduling workflow ${registeredWorkflowId(workflow)} is not permitted`, {
+        workflowId: registeredWorkflowId(workflow),
+      });
+    }
+    return workflow;
+  }
+
+  private assertCron(expression: unknown): void {
+    if (typeof expression !== 'string' || !expression.trim() || !cron.validate(expression)) {
+      throw new BadRequestError(`Invalid cron expression: ${String(expression ?? '')}`);
+    }
+  }
+
+  private assertInterval(expression: string, timezone: string | null | undefined, limits: IScheduleLimits): void {
+    let violation: string | null;
+    try {
+      violation = cronIntervalViolation(expression, timezone, limits.minIntervalMinutes, this.scheduleClock());
+    } catch (error) {
+      throw new BadRequestError((error as Error).message);
+    }
+    if (violation) throw new BadRequestError(violation);
+  }
+
+  private limitedConcurrency(requested: number | null | undefined, limits: IScheduleLimits): number {
+    if (requested !== null && requested !== undefined && requested > limits.maxConcurrent) {
+      throw new BadRequestError(`At most ${limits.maxConcurrent} run(s) of a schedule may be in progress at once in this client`);
+    }
+    return requested ?? limits.maxConcurrent;
+  }
+
   async updateWorkflowSchedule(scheduleId: string, updates: IUpdateScheduleInput): Promise<any> {
     try {
-      const workflowRunner = await this.getWorkflowRunner();
-      const scheduler = workflowRunner?.getScheduler();
-
-      if (!scheduler) {
-        throw new Error('Workflow scheduler is not available');
-      }
+      const { runner, scheduler } = await this.requireScheduler();
+      const entry = await this.resolveScheduleEntry(scheduler, scheduleId);
+      await this.authorizeScheduleChange(runner, entry, scheduleId);
+      const kind = kindOfSchedule(entry);
+      assertNoRunAs(updates, kind);
+      if (kind === 'personal') return await this.changePersonalSchedule(runner, scheduler, entry, this.personalChanges(updates));
 
       // Build partial IScheduleConfig from the update input
       const configUpdates: Partial<IScheduleConfig> = {};
@@ -2376,24 +2610,124 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       if (updates.maxConcurrent !== undefined) configUpdates.maxConcurrent = updates.maxConcurrent;
 
       const schedule = await scheduler.updateScheduleConfig(scheduleId, configUpdates);
-      return this.flattenScheduledWorkflow(schedule);
+      await auditScheduleChange(this.context, 'update', { scheduleId, kind: 'platform', changed: Object.keys(configUpdates).sort() });
+      return await this.presentSchedule(schedule);
     } catch (error) {
-      this.context.log('Error updating workflow schedule', { error, scheduleId, updates }, 'error');
+      this.context.log('Error updating workflow schedule', { error, scheduleId }, 'error');
       throw error;
     }
   }
 
-  async deleteWorkflowSchedule(scheduleId: string): Promise<IWorkflowOperationResult> {
-    try {
-      const workflowRunner = await this.getWorkflowRunner();
-      const scheduler = workflowRunner?.getScheduler();
+  /** The changes an update input asks of a personal schedule; fields left out are not changed. */
+  private personalChanges(updates: IUpdateScheduleInput): WorkflowScheduleChanges {
+    const changes: WorkflowScheduleChanges = {};
+    const input: any = updates || {};
+    for (const key of ['name', 'description', 'properties', 'propertiesFormId', 'retry', 'timeout', 'maxConcurrent'] as const) {
+      if (input[key] !== undefined) (changes as any)[key] = input[key];
+    }
+    if (input.workflow) {
+      const target = personalScheduleTarget(input.workflow);
+      changes.workflow = { nameSpace: target.nameSpace, name: target.name, version: target.version ?? null };
+    }
+    if (input.schedule) {
+      const schedule: WorkflowScheduleChanges['schedule'] = {};
+      if (input.schedule.cron !== undefined) schedule.cron = input.schedule.cron;
+      if (input.schedule.timezone !== undefined) schedule.timezone = input.schedule.timezone;
+      if (input.schedule.enabled !== undefined && input.schedule.enabled !== null) schedule.enabled = input.schedule.enabled;
+      changes.schedule = schedule;
+    }
+    return changes;
+  }
 
-      if (!scheduler) {
-        throw new Error('Workflow scheduler is not available');
+  /**
+   * Apply changes to a personal schedule. Unless the change only disables it,
+   * the owner must still hold `schedule` on the workflow it will run, have every
+   * secret it refers to and every secret the workflow requires, and keep within
+   * the client's limits (unless the owner administers workflows there). The
+   * checks are the owner's, whoever makes the change.
+   */
+  private async changePersonalSchedule(
+    runner: WorkflowRunner,
+    scheduler: any,
+    entry: any,
+    changes: WorkflowScheduleChanges,
+  ): Promise<any> {
+    const access = this.getWorkflowAccess();
+    const caller = await access.getPrincipal();
+    const config = scheduleConfigOf(entry);
+    const scheduleId: string = config.id;
+    const ownerId = String(entry.ownerId);
+    const clientId = String(entry.clientId);
+    const changed = Object.keys(changes).sort();
+    const onlyDisables = changed.length === 1 && changed[0] === 'schedule'
+      && Object.keys(changes.schedule || {}).length === 1 && changes.schedule?.enabled === false;
+
+    if (!onlyDisables) {
+      let owner: { principal: any; isWorkflowAdmin: boolean; client: any };
+      if (caller.userId === ownerId) {
+        owner = { principal: caller, isWorkflowAdmin: isWorkflowAdminPrincipal(caller), client: (this.context as any)?.partner };
+      } else {
+        try {
+          owner = await loadScheduleOwner({ ownerId, clientId, clientKey: entry.clientKey ?? null });
+        } catch (error) {
+          throw new BadRequestError(`The schedule can only be disabled or deleted: ${(error as Error).message}`);
+        }
       }
 
-      await scheduler.removeSchedule(scheduleId);
-      
+      const target = changes.workflow
+        ? { nameSpace: changes.workflow.nameSpace as string, name: changes.workflow.name as string, ...(changes.workflow.version ? { version: changes.workflow.version } : {}) }
+        : { nameSpace: config.workflow.nameSpace, name: config.workflow.name, ...(config.workflow.version ? { version: config.workflow.version } : {}) };
+      const workflow = await this.scheduleTargetFor(runner, target, owner.principal);
+
+      const properties = changes.properties !== undefined ? changes.properties : config.properties;
+      const secretRefs = scheduleSecretNames(properties);
+      await assertOwnerHasSecrets(ownerId, clientId, secretRefs, requiredWorkflowSecrets(workflow));
+      changes.secretRefs = secretRefs;
+
+      const cronExpression = changes.schedule?.cron ?? config.schedule.cron;
+      const timezone = changes.schedule?.timezone !== undefined ? changes.schedule.timezone : config.schedule.timezone;
+      this.assertCron(cronExpression);
+      if (!owner.isWorkflowAdmin) {
+        const limits = readClientScheduleLimits(owner.client);
+        this.assertInterval(cronExpression, timezone, limits);
+        const requested = changes.maxConcurrent !== undefined ? changes.maxConcurrent : config.maxConcurrent;
+        const limited = this.limitedConcurrency(requested ?? null, limits);
+        if (changes.maxConcurrent !== undefined || config.maxConcurrent === undefined) changes.maxConcurrent = limited;
+      }
+    }
+
+    let stored: IStoredSchedule;
+    try {
+      stored = await this.scheduleStore().update(scheduleId, changes, caller.userId);
+    } catch (error) {
+      throw this.scheduleStoreFailure(error, scheduleId);
+    }
+    const held = await scheduler.refreshDatabaseSchedule(scheduleId);
+    await auditScheduleChange(this.context, 'update', { scheduleId, ownerId, clientId, kind: 'personal', changed });
+    return this.presentSchedule(held ?? storedAsEntry(stored));
+  }
+
+  async deleteWorkflowSchedule(scheduleId: string): Promise<IWorkflowOperationResult> {
+    try {
+      const { runner, scheduler } = await this.requireScheduler();
+      const entry = await this.resolveScheduleEntry(scheduler, scheduleId);
+      await this.authorizeScheduleChange(runner, entry, scheduleId);
+
+      if (entry.source === 'database') {
+        const caller = await this.getWorkflowAccess().getPrincipal();
+        try {
+          await this.scheduleStore().remove(scheduleId, caller.userId);
+        } catch (error) {
+          throw this.scheduleStoreFailure(error, scheduleId);
+        }
+        await scheduler.refreshDatabaseSchedule(scheduleId);
+      } else {
+        await scheduler.removeSchedule(scheduleId);
+      }
+      await auditScheduleChange(this.context, 'delete', {
+        scheduleId, ownerId: entry.ownerId ?? null, clientId: entry.clientId ?? null, kind: kindOfSchedule(entry),
+      });
+
       return {
         success: true,
         message: `Workflow schedule ${scheduleId} deleted successfully`
@@ -2407,11 +2741,38 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
+  /**
+   * Start or stop a schedule. A file schedule's cron task is started or
+   * stopped on this server, as before. A database schedule is enabled or
+   * disabled in the store, so the change holds on every server and across
+   * restarts; enabling a personal schedule repeats the checks of a change.
+   */
+  private async setScheduleRunning(scheduleId: string, running: boolean): Promise<void> {
+    const { runner, scheduler } = await this.requireScheduler();
+    const entry = await this.resolveScheduleEntry(scheduler, scheduleId);
+    await this.authorizeScheduleChange(runner, entry, scheduleId);
+    if (entry.source !== 'database') {
+      if (running) await scheduler.startSchedule(scheduleId);
+      else await scheduler.stopSchedule(scheduleId);
+      return;
+    }
+    if (isOwnedSchedule(entry)) {
+      await this.changePersonalSchedule(runner, scheduler, entry, { schedule: { enabled: running } });
+      return;
+    }
+    const caller = await this.getWorkflowAccess().getPrincipal();
+    try {
+      await this.scheduleStore().setEnabled(scheduleId, running, caller.userId);
+    } catch (error) {
+      throw this.scheduleStoreFailure(error, scheduleId);
+    }
+    await scheduler.refreshDatabaseSchedule(scheduleId);
+    await auditScheduleChange(this.context, 'update', { scheduleId, clientId: entry.clientId ?? null, kind: 'platform', changed: ['schedule'] });
+  }
+
   async startSchedule(scheduleId: string): Promise<IWorkflowOperationResult> {
     try {
-      const workflowRunner = await this.getWorkflowRunner();
-      const scheduler = workflowRunner?.getScheduler();
-      await scheduler?.startSchedule(scheduleId); // Corrected from resumeSchedule to startSchedule
+      await this.setScheduleRunning(scheduleId, true);
       
       return {
         success: true,
@@ -2428,9 +2789,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
   async stopSchedule(scheduleId: string): Promise<IWorkflowOperationResult> {
     try {
-      const workflowRunner = await this.getWorkflowRunner();
-      const scheduler = workflowRunner?.getScheduler();
-      await scheduler?.stopSchedule(scheduleId); // Corrected from pauseSchedule to stopSchedule
+      await this.setScheduleRunning(scheduleId, false);
       
       return {
         success: true,
@@ -2447,6 +2806,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
   async reloadSchedules(): Promise<IWorkflowOperationResult> {
     try {
+      if (!isWorkflowAdminPrincipal(await this.getWorkflowAccess().getPrincipal())) {
+        throw new InsufficientPermissions('Only workflow administrators reload schedules');
+      }
       const workflowRunner = await this.getWorkflowRunner();
       const scheduler = workflowRunner?.getScheduler();
       await scheduler?.reloadSchedules();
@@ -2462,6 +2824,55 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         message: `Failed to reload workflow schedules: ${error.message}`
       };
     }
+  }
+
+  /**
+   * The caller's own schedules in their current client, newest change first,
+   * from the schedule store (so a schedule written on another server is listed
+   * before this server's next sync), with this server's run state where it
+   * holds the schedule. Falls back to the schedules this server holds when the
+   * store cannot be read.
+   */
+  async getMyWorkflowSchedules(pagination?: IPaginationInput): Promise<IPaginatedSchedules> {
+    const page = pagination?.page || 1;
+    const limit = pagination?.limit || 10;
+    const principal = await this.getWorkflowAccess().getPrincipal();
+    let entries: any[] = [];
+    if (principal.userId && principal.clientId) {
+      const runner = await this.getWorkflowRunner();
+      const scheduler: any = runner?.getScheduler();
+      try {
+        const stored = await this.scheduleStore().listByOwner(principal.userId);
+        entries = stored
+          .filter((schedule) => schedule.clientId === principal.clientId)
+          .map((schedule) => storedAsEntry(schedule, scheduler?.getSchedule?.(schedule.config.id)));
+      } catch (error) {
+        this.context.log('Schedule store unavailable; listing the schedules this server holds', { error }, 'warn');
+        entries = Array.from((scheduler?.getSchedules?.() || new Map()).values())
+          .filter((held: any) => held?.ownerId === principal.userId && held?.clientId === principal.clientId);
+      }
+    }
+    const schedules = await Promise.all(entries.map((entry) => this.presentSchedule(entry)));
+    const startIndex = (page - 1) * limit;
+    return {
+      schedules: schedules.slice(startIndex, startIndex + limit),
+      pagination: { page, pages: Math.ceil(schedules.length / limit), limit, total: schedules.length },
+    };
+  }
+
+  /** One of the caller's own schedules in their current client, or null. */
+  async getMyWorkflowSchedule(scheduleId: string): Promise<any | null> {
+    const principal = await this.getWorkflowAccess().getPrincipal();
+    if (!principal.userId || !principal.clientId || !isDatabaseScheduleId(scheduleId)) return null;
+    const runner = await this.getWorkflowRunner();
+    const scheduler: any = runner?.getScheduler();
+    let entry: any = scheduler?.getSchedule?.(scheduleId);
+    if (!entry) {
+      const stored = await this.scheduleStore().get(scheduleId).catch((): null => null);
+      entry = stored && !stored.deletedAt ? storedAsEntry(stored) : null;
+    }
+    if (!entry || entry.ownerId !== principal.userId || entry.clientId !== principal.clientId) return null;
+    return this.presentSchedule(entry);
   }
 
   /**
@@ -2483,6 +2894,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       );
 
       const visible = await this.visibleSchedules(workflowRunner, schedules);
+      const callerId = (await this.getWorkflowAccess().getPrincipal()).userId;
       return visible.map((schedule: IScheduledWorkflow) => {
         return {
           ...schedule.config,
@@ -2494,6 +2906,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
           // `config` is optional-chained like its nested `schedule` — a
           // scheduler entry without one should not throw here.
           enabled: schedule.config?.schedule?.enabled !== false,
+          ...ownershipFields(schedule, callerId),
         };
       }) || [];
     } catch (error) {

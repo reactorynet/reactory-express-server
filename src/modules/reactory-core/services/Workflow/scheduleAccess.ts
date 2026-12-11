@@ -19,6 +19,12 @@
  * of a platform role. A database schedule is described with its owner and
  * client, so the owner and the client boundary apply as the rule states.
  *
+ * A personal schedule (a database schedule with an owner, see
+ * `ownedSchedules.ts`) skips the first decision: the schedule rule alone
+ * decides whether the caller sees it at all, so it is shown, with its
+ * settings, to its owner and the workflow administrators of its client and to
+ * nobody else, and its owner still sees it after losing access to the workflow.
+ *
  * Nothing here loads anything: the service hands in the registry and the
  * scheduler's entries.
  */

@@ -349,3 +349,35 @@ Details of the sync pass:
 - A failed sync pass is logged as a warning and retried at the next interval. Every schedule the server holds keeps running with the configuration it last loaded.
 - A time slot whose lock cannot be taken is skipped and logged, for file and database schedules alike: without the lock no server may run it, so it is not run twice.
 - If the lock is taken but the run counter cannot be written, the run still starts; that firing is missing from the stored count.
+
+### Personal schedules
+
+A user who holds the `schedule` permission on a workflow can create a schedule of their own through the workflow service (GraphQL `createWorkflowSchedule`). It is a database schedule owned by them, in the client they are signed in to. Today that permission comes from a workflow whose roles the user holds (a role lock); a platform workflow with no roles lets any user view and start it but not schedule it.
+
+- **Platform or personal.** `createWorkflowSchedule` takes `kind: PLATFORM | PERSONAL`. Left out, a workflow administrator (ADMIN or WORKFLOW_ADMIN of the client, or a platform role) gets a platform schedule file, as before, and everyone else a personal schedule. A platform schedule stays for workflow administrators only.
+- **Always as the owner.** A personal schedule runs as its owner in its client. It cannot carry `runAs`; the service refuses one. A platform schedule's `runAs` is still set by editing its file, and the API refuses it there too.
+- **Private.** A personal schedule, its properties included, is visible to its owner and to workflow administrators of its client, and to nobody else, not even to know it exists. Changing, starting, stopping and deleting it is for the same people. Starting and stopping a database schedule enables or disables it in the database, so it holds on every server. The REST schedule routes keep their roles (operators read, administrators change); owners use GraphQL.
+- **Secrets.** A property value `{ "$secret": "NAME" }` refers to a secret in the owner's keychain. On every create and change, each such name, and each secret the workflow declares as required, must be in the owner's keychain for that client. Only the reference is stored and returned.
+- **Checked at each firing.** Before each run the scheduler checks that the owner exists and is not deleted, still has an enabled membership in the schedule's client, and may still run the workflow. If not, nothing runs, the schedule is disabled with the reason (shown as `disabledReason`), the owner gets an in-app notification (a `reactory_notifications` document), and an audit event `workflow_schedule.system_disable` is written. There is no fallback to another user. A lookup that fails, or a workflow not yet registered on that server, only skips the slot. Enabling the schedule again clears the reason, and is refused unless the owner again passes the checks made on any change: the `schedule` permission, the secrets and the limits.
+- **Audit.** Creating, changing (including start and stop) and deleting a schedule through the service writes `workflow_schedule.create`, `workflow_schedule.update` and `workflow_schedule.delete` to the audit log, with the acting user and the owner.
+
+### Client setting `workflow.schedules.limits`
+
+Limits on the personal schedules of owners who do not administer workflows in the client. It is read with `partner.getSetting`, never created when absent, and any missing or malformed field takes its default. The `reactory` client ships the defaults (`src/data/clientConfigs/reactory/settings/settings.ts`).
+
+```json
+{
+  "name": "workflow.schedules.limits",
+  "componentFqn": "core.Setting@1.0.0",
+  "data": { "maxSchedulesPerUser": 10, "minIntervalMinutes": 15, "maxConcurrent": 1 },
+  "roles": ["ADMIN"]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `maxSchedulesPerUser` | `10` | Personal schedules one user may have in the client, deleted ones not counted. `0` stops non-administrators creating any. Checked when a schedule is created. |
+| `minIntervalMinutes` | `15` | Shortest time the cron expression may leave between two firings, in its own timezone, over the coming year (a daily schedule in a zone with summer time is 23 hours apart once a year). Checked on create and change; a firing sooner than this after the last one is also skipped. `0` means no minimum. |
+| `maxConcurrent` | `1` | Runs of one schedule that may be in progress at once. A schedule may ask for fewer, not more. A firing while that many of its runs are running or suspended is skipped. |
+
+The limits belong to the owner: a schedule whose owner is a workflow administrator of the client is not limited, and a workflow administrator who changes someone else's schedule is held to that person's limits. A slot skipped for a limit is logged; the schedule stays enabled and nobody is notified.

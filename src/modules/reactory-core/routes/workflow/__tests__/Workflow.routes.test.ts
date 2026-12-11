@@ -42,6 +42,9 @@ import { WORKFLOW_ACCESS_SERVICE_ID, WorkflowAccessService } from '../../../work
 import { WorkflowRunner } from '../../../workflow/WorkflowRunner/WorkflowRunner';
 import { WorkflowLifecycleManager } from '../../../workflow/LifecycleManager/LifecycleManager';
 import { fakeMongoInstanceProvider, IFakeInstanceDoc } from '../../../workflow/LifecycleManager/__tests__/support/fakeMongoInstanceProvider';
+import { MongoScheduleStore } from '../../../workflow/Scheduler/MongoScheduleStore';
+import { createInMemoryWorkflowScheduleModel } from '../../../workflow/Scheduler/__tests__/support/inMemoryScheduleModels';
+import { storedAsEntry } from '../../../services/Workflow/ownedSchedules';
 
 const SECRET = 'workflow-route-test-secret';
 
@@ -129,6 +132,11 @@ describe('/workflow REST router', () => {
   let lifecycleManager: WorkflowLifecycleManager;
   let hostStart: jest.Mock;
   let scheduler: any;
+  /** The schedules the scheduler stand-in holds, by id. */
+  let heldSchedules: Map<string, any>;
+  /** Database schedules, on the in-memory model. */
+  let scheduleModel: ReturnType<typeof createInMemoryWorkflowScheduleModel>;
+  let scheduleStore: MongoScheduleStore;
 
   const contextFor = (partner: any): any => {
     const context: any = {
@@ -145,7 +153,7 @@ describe('/workflow REST router', () => {
       if (id === WORKFLOW_ACCESS_SERVICE_ID) {
         return new WorkflowAccessService({ platformDefault: 'legacy-open', findTeamIds: async () => [], findBusinessUnits: async () => [] }, context);
       }
-      if (id === WORKFLOW_SERVICE_ID) return new ReactoryWorkflowService({}, context);
+      if (id === WORKFLOW_SERVICE_ID) return new ReactoryWorkflowService({ scheduleStore }, context);
       return undefined;
     };
     return context;
@@ -187,8 +195,13 @@ describe('/workflow REST router', () => {
     (runner as any).state.host = { startWorkflow: hostStart, registerWorkflow: jest.fn() };
     (runner as any).trackInFlightInstance = jest.fn();
 
+    heldSchedules = new Map<string, any>([['nightly', SCHEDULE]]);
+    scheduleModel = createInMemoryWorkflowScheduleModel();
+    scheduleStore = new MongoScheduleStore({ model: scheduleModel });
     scheduler = {
-      getSchedules: jest.fn(() => new Map([['nightly', SCHEDULE]])),
+      getSchedules: jest.fn(() => new Map(heldSchedules)),
+      getSchedule: jest.fn((id: string) => heldSchedules.get(id)),
+      refreshDatabaseSchedule: jest.fn(async (id: string) => heldSchedules.get(id)),
       getSchedulesForWorkflow: jest.fn(() => []),
       getStats: jest.fn(() => ({ activeSchedules: 1, totalSchedules: 1, totalRuns: 0, totalErrors: 0 })),
       startSchedule: jest.fn(async () => undefined),
@@ -405,6 +418,69 @@ describe('/workflow REST router', () => {
       expect((await call('delete', '/instance/run-bob', ADMIN_B, CLIENT_B)).status).toBe(404);
       expect((runner as any).pauseWorkflowInstance).not.toHaveBeenCalled();
       expect((runner as any).cancelWorkflowInstance).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a personal schedule', () => {
+    let ownedId: string;
+
+    beforeEach(async () => {
+      const stored = await scheduleStore.create({
+        name: 'Alice\'s report',
+        workflow: { nameSpace: 'core', name: 'Sample' },
+        schedule: { cron: '0 9 * * 1' },
+        properties: { token: { $secret: 'report.token' } },
+        ownerId: ALICE._id,
+        clientId: CLIENT_A._id,
+        clientKey: CLIENT_A.key,
+        secretRefs: ['report.token'],
+      });
+      ownedId = stored.config.id;
+      heldSchedules.set(ownedId, storedAsEntry(stored));
+    });
+
+    const storedDoc = () => scheduleModel.all()[0];
+
+    it('is not listed or readable for an operator of the client', async () => {
+      const list = await call('get', '/schedules', OPERATOR);
+      expect(list.status).toBe(200);
+      expect(list.body.schedules.map((s: any) => s.id)).toEqual(['nightly']);
+      expect((await call('get', `/schedules/${ownedId}`, OPERATOR)).status).toBe(404);
+    });
+
+    it('is listed with its properties for a workflow administrator of the client, who may stop it', async () => {
+      const list = await call('get', '/schedules', WF_ADMIN);
+      const owned = list.body.schedules.find((s: any) => s.id === ownedId);
+      expect(owned).toMatchObject({ ownerId: ALICE._id, kind: 'PERSONAL', source: 'DATABASE', isMine: false, secretNames: ['report.token'] });
+      expect(owned.properties).toEqual({ token: { $secret: 'report.token' } });
+      expect((await call('get', `/schedules/${ownedId}`, WF_ADMIN)).body.id).toBe(ownedId);
+
+      expect((await call('post', `/schedules/${ownedId}/stop`, WF_ADMIN)).status).toBe(200);
+      // A database schedule is disabled in the store, not only on this server.
+      expect(storedDoc().schedule.enabled).toBe(false);
+      expect(scheduler.refreshDatabaseSchedule).toHaveBeenCalledWith(ownedId);
+      expect(scheduler.stopSchedule).not.toHaveBeenCalled();
+      expect((await call('delete', `/schedules/${ownedId}`, WF_ADMIN)).body.status).toBe('stopped');
+    });
+
+    it('is not found for an administrator of another client, who can neither read, start, stop nor delete it', async () => {
+      expect((await call('get', '/schedules', ADMIN_B, CLIENT_B)).body.schedules.map((s: any) => s.id)).not.toContain(ownedId);
+      for (const [method, path] of [
+        ['get', `/schedules/${ownedId}`],
+        ['post', `/schedules/${ownedId}/start`],
+        ['post', `/schedules/${ownedId}/stop`],
+        ['delete', `/schedules/${ownedId}`],
+      ] as const) {
+        expect((await call(method, path, ADMIN_B, CLIENT_B)).status).toBe(404);
+      }
+      expect(storedDoc()).toMatchObject({ revision: 1, deletedAt: null, schedule: expect.objectContaining({ enabled: true }) });
+      expect(scheduler.refreshDatabaseSchedule).not.toHaveBeenCalled();
+    });
+
+    it('keeps the REST schedule routes\' roles: other users, its owner included, use GraphQL', async () => {
+      expect((await call('get', '/schedules', BOB)).status).toBe(403);
+      expect((await call('post', `/schedules/${ownedId}/stop`, ALICE)).status).toBe(403);
+      expect(storedDoc().schedule.enabled).toBe(true);
     });
   });
 
