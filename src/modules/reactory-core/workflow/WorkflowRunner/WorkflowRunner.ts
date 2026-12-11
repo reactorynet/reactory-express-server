@@ -51,6 +51,7 @@ import {
 import { configureYamlFlowRuntime, type WorkflowIdentity } from '../YamlFlow/execution/YamlFlowRuntime';
 import { resolveIdentityOverride, userIdOf } from '../YamlFlow/execution/WorkflowIdentity';
 import { finalizeInstanceIfTerminal } from '../YamlFlow/execution/YamlStepBody';
+import { buildRunIdentity, resolveCodeRunOverride, resolveRunOrigin, runTenantId, stampRunData, RUN_ORIGIN_KEY, type IWorkflowRunOrigin } from './runStamp';
 import {
   WorkflowInstanceLifecycleRecorder,
   type ISalvageRecordInput,
@@ -566,7 +567,7 @@ export class WorkflowRunner {
         try {
           logger.debug('Reactory workflow starting via amq', payload);
           const { id, version, data, src } = payload;
-          const startResult = await this.startWorkflow(id, version, data);
+          const startResult = await this.startWorkflow(id, version, data, undefined, undefined, { kind: 'bus' });
           logger.debug(`Workflow ${id} has been started`, startResult);
           amq.raiseWorkFlowEvent(`reactory.workflow.started:${src}`, startResult);
         } catch (error) {
@@ -1186,7 +1187,14 @@ export class WorkflowRunner {
    * Start a specific workflow with enhanced error handling.
    * Routes YAML workflows to YamlWorkflowExecutor and CODE workflows to the workflow-es host.
    */
-  public async startWorkflow(id: string, version: string, data: any, context?: Reactory.Server.IReactoryContext, identity?: WorkflowIdentity): Promise<any> {
+  public async startWorkflow(
+    id: string,
+    version: string,
+    data: any,
+    context?: Reactory.Server.IReactoryContext,
+    identity?: WorkflowIdentity,
+    origin?: IWorkflowRunOrigin,
+  ): Promise<any> {
     // Check if this is a YAML workflow
     const workflow = this.state.workflows.find(w => {
       const workflowId = `${w.nameSpace}.${w.name}@${w.version}`;
@@ -1194,8 +1202,15 @@ export class WorkflowRunner {
     });
 
     if (workflow?.workflowType === 'YAML') {
-      return this.startYamlWorkflow(workflow, data, context, identity);
+      return this.startYamlWorkflow(workflow, data, context, identity, origin);
     }
+
+    // Identity, origin and tenant, stamped the same way as for YAML runs
+    // (see runStamp.ts).
+    const runOrigin = resolveRunOrigin(origin, { context, data });
+    const runIdentity = buildRunIdentity(context || this.context, await resolveCodeRunOverride(identity));
+    const { data: runData } = stampRunData(data, runIdentity, runOrigin);
+    const tenantId = runTenantId(runIdentity);
 
     const errorContext: IErrorContext = {
       workflowId: id,
@@ -1220,7 +1235,7 @@ export class WorkflowRunner {
 
       return await this.errorHandler.executeWithRetry(
         async () => {
-          const startResult = await this.state.host!.startWorkflow(id, version, data);
+          const startResult = await this.state.host!.startWorkflow(id, version, runData, tenantId);
           logger.debug(`Workflow ${id}@${version} started successfully`, startResult);
           // Type-guard: the engine returns an instance id, but a mocked/older host
           // may return a non-string. Never let bookkeeping break a workflow start.
@@ -1345,6 +1360,7 @@ export class WorkflowRunner {
     data: any,
     context?: Reactory.Server.IReactoryContext,
     identityOverride?: WorkflowIdentity,
+    origin?: IWorkflowRunOrigin,
   ): Promise<string> {
     if (!this.state.host) {
       throw new Error('Workflow host not initialized');
@@ -1360,7 +1376,6 @@ export class WorkflowRunner {
     // M11 — the definition's semantic version is the engine version, verbatim.
     const version = definition.version;
     const ctx = context || this.context;
-    const tenantId = (ctx?.partner as any)?.key || undefined;
 
     // The GraphQL startWorkflow mutation wraps the caller payload inside
     // WorkflowExecutionInput.input. Unwrap it so a workflow's `${input.X}`
@@ -1370,6 +1385,9 @@ export class WorkflowRunner {
         ? data.input
         : data;
     const tdata = this.buildYamlWorkflowData(definition, payload, ctx, resolvedOverride);
+    tdata[RUN_ORIGIN_KEY] = resolveRunOrigin(origin, { context, data });
+    // The engine tenant is the client the run belongs to (see runStamp.ts).
+    const tenantId = runTenantId(tdata.__identity);
 
     const instanceId = await this.state.host.startWorkflow(engineId, version, tdata, tenantId);
     logger.info(`YAML workflow ${engineId} started via engine (instance: ${instanceId})`);

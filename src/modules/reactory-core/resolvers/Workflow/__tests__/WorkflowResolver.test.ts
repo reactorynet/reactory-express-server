@@ -2,6 +2,8 @@ import WorkflowResolver from '../WorkflowResolver';
 import ReactoryWorkflowService from '../../../services/Workflow/ReactoryWorkflowService';
 import { selectWorkflowByName } from '../../../services/Workflow/workflowAccess';
 import { WORKFLOW_ACCESS_SERVICE_ID, WorkflowAccessService } from '../../../workflow/access/WorkflowAccessService';
+import { WorkflowLifecycleManager } from '../../../workflow/LifecycleManager/LifecycleManager';
+import { fakeMongoInstanceProvider } from '../../../workflow/LifecycleManager/__tests__/support/fakeMongoInstanceProvider';
 import * as fs from 'fs';
 import * as path from 'path';
 import { 
@@ -47,6 +49,7 @@ describe('WorkflowResolver', () => {
       cancelWorkflowInstance: jest.fn(),
       getWorkflowHistory: jest.fn(),
       getWorkflowHistoryById: jest.fn(),
+      getWorkflowInstanceLogAccess: jest.fn(),
       getWorkflowHistoryByDefinitionId: jest.fn(),
       getWorkflowHistoryByStatus: jest.fn(),
       getWorkflowExecutionStats: jest.fn(),
@@ -306,8 +309,9 @@ describe('WorkflowResolver', () => {
         fs.mkdirSync(logDir, { recursive: true });
         fs.writeFileSync(logPath, '[2026-01-01T00:00:00.000Z] [INFO] hello\n');
 
-        mockWorkflowService.getWorkflowHistoryById.mockResolvedValue({
-          workflowDefinitionId: `${nameSpace}.${name}@${version}`,
+        mockWorkflowService.getWorkflowInstanceLogAccess.mockResolvedValue({
+          permitted: true,
+          definitionId: `${nameSpace}.${name}@${version}`,
         });
 
         const ctx: any = {
@@ -337,9 +341,28 @@ describe('WorkflowResolver', () => {
         fs.unlinkSync(logPath);
       });
 
+      it('returns null, and builds no URL, for a run the caller may not see', async () => {
+        const dataRoot = process.env.REACTORY_DATA || process.env.APP_DATA_ROOT;
+        const instanceId = `hidden-${Date.now()}`;
+        const logDir = path.join(dataRoot, 'workflows', 'catalog', 'demo', 'LoggingWorkflow', '1.0.0', 'logs');
+        const logPath = path.join(logDir, `${instanceId}.log`);
+        fs.mkdirSync(logDir, { recursive: true });
+        fs.writeFileSync(logPath, '[2026-01-01T00:00:00.000Z] [INFO] hello\n');
+        mockWorkflowService.getWorkflowInstanceLogAccess.mockResolvedValue({ permitted: false, definitionId: null });
+
+        try {
+          const url = await resolver.getWorkflowInstanceLogFileUrl({}, { instanceId }, mockContext);
+          expect(url).toBeNull();
+          expect(mockWorkflowService.getWorkflowInstanceLogAccess).toHaveBeenCalledWith(instanceId);
+        } finally {
+          fs.unlinkSync(logPath);
+        }
+      });
+
       it('returns null when the instance has no log file', async () => {
-        mockWorkflowService.getWorkflowHistoryById.mockResolvedValue({
-          workflowDefinitionId: 'demo.LoggingWorkflow@1.0.0',
+        mockWorkflowService.getWorkflowInstanceLogAccess.mockResolvedValue({
+          permitted: true,
+          definitionId: 'demo.LoggingWorkflow@1.0.0',
         });
 
         const url = await resolver.getWorkflowInstanceLogFileUrl(
@@ -1143,9 +1166,56 @@ describe('WorkflowResolver with workflow access enforced by the service', () => 
       .resolves.toMatchObject({ id: 'instance-9' });
   });
 
+  describe('runs hung off a workflow, and run logs', () => {
+    const OTHER_USER = { _id: 'b00000000000000000000003', memberships: [membership(['USER'])] };
+    const runOf = (id: string, user: any) => ({
+      _id: id,
+      workflowDefinitionId: 'core.OpenWorkflow@1.0.0',
+      version: '1.0.0',
+      status: 2,
+      createTime: new Date('2026-12-01T12:00:00Z'),
+      tenantId: CLIENT.key,
+      data: { __identity: { userId: user._id, partnerKey: CLIENT.key } },
+      executionPointers: [] as any[],
+    });
+    let lifecycleManager: WorkflowLifecycleManager;
+
+    beforeEach(() => {
+      lifecycleManager = new WorkflowLifecycleManager();
+      lifecycleManager.setPersistence(fakeMongoInstanceProvider([runOf('run-user', USER), runOf('run-other', OTHER_USER)]));
+      jest.spyOn(lifecycleManager, 'getInstancesByWorkflowId').mockReturnValue([
+        { id: 'mem-user', workflowId: 'core.OpenWorkflow@1.0.0', metadata: { __identity: { userId: USER._id, partnerKey: CLIENT.key } } },
+        { id: 'mem-other', workflowId: 'core.OpenWorkflow@1.0.0', metadata: { __identity: { userId: OTHER_USER._id, partnerKey: CLIENT.key } } },
+      ] as any);
+      runner.getLifecycleManager = () => lifecycleManager;
+    });
+
+    afterEach(async () => {
+      await lifecycleManager.stop();
+    });
+
+    const workflowObj = { id: 'core.OpenWorkflow@1.0.0', nameSpace: 'core', name: 'OpenWorkflow', version: '1.0.0' };
+
+    it('RegisteredWorkflow.executionHistory lists only the caller\'s runs to a USER, all to a workflow admin', async () => {
+      expect((await resolver.workflowExecutionHistory(workflowObj, {}, contextFor(USER))).map((r: any) => r.id)).toEqual(['run-user']);
+      expect((await resolver.workflowExecutionHistory(workflowObj, {}, contextFor(WORKFLOW_ADMIN))).map((r: any) => r.id).sort())
+        .toEqual(['run-other', 'run-user']);
+    });
+
+    it('RegisteredWorkflow.instances lists only the caller\'s runs to a USER, all to a workflow admin', async () => {
+      expect((await resolver.workflowInstances(workflowObj, {}, contextFor(USER))).map((r: any) => r.id)).toEqual(['mem-user']);
+      expect((await resolver.workflowInstances(workflowObj, {}, contextFor(WORKFLOW_ADMIN))).map((r: any) => r.id))
+        .toEqual(['mem-user', 'mem-other']);
+    });
+
+    it('workflowInstanceLogFileUrl builds no URL for another user\'s run', async () => {
+      expect(await resolver.getWorkflowInstanceLogFileUrl({}, { instanceId: 'run-other' }, contextFor(USER))).toBeNull();
+    });
+  });
+
   it('startWorkflow: a workflow admin starts the locked workflow', async () => {
     await expect(resolver.startWorkflow({}, { workflowId: 'core.DeployLike@1.0.0', input: { input: {} } as any }, contextFor(WORKFLOW_ADMIN)))
       .resolves.toMatchObject({ id: 'instance-9' });
-    expect(runner.startWorkflow).toHaveBeenCalledWith('core.DeployLike@1.0.0', '1.0.0', { input: {} }, expect.anything());
+    expect(runner.startWorkflow).toHaveBeenCalledWith('core.DeployLike@1.0.0', '1.0.0', { input: {} }, expect.anything(), undefined, { kind: 'manual' });
   });
 });
