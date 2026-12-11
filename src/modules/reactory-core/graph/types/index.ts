@@ -28,7 +28,6 @@ const CoreTypeDefinitions = loadGraphQLTypeDefinitions([
   'User/Team',
   'User/Profile',
   'User/UserImport',
-  'User/Keychain',
   'User/Support', 
   'Organization/Organization',
   // Loaded after the Organization base type because it extends it with

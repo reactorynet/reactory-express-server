@@ -27,12 +27,6 @@ version: 1.0.0
 description: "Run the reactory-pwa-client Jest test suite. Accepts an optional file-pattern for scoped runs."
 tags: [dev, test, jest, client, pwa]
 metadata:
-  # Role lock, enforced by the workflow service: who may see and start this
-  # workflow. ADMIN and WORKFLOW_ADMIN of the client always may; DEVELOPER is
-  # the role the agent tool that runs dev workflows is declared for; SYSTEM
-  # keeps the system identity working.
-  security:
-    roles: [ADMIN, WORKFLOW_ADMIN, SYSADMIN, SYSTEM, DEVELOPER]
   timeout: 600000
 
 inputs:
