@@ -16,6 +16,7 @@ import {
   SUPPORT_TICKET_REFERENCE_PROP,
   SUPPORT_TICKET_REFERENCE_PARAM,
 } from '@reactory/server-core/modules/reactory-core/forms/Support/shared/ticketReference';
+import { codeCosmosLocation, codeCosmosRoute } from '@reactory/server-core/data/clientConfigs/helpers/codeCosmos';
 
 
 
@@ -732,6 +733,13 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
   // Opt-in per client; see the note on the export in defaultRoutes.
   communicatortemplatesroute,
 ];
+
+// Code Cosmos (the 3D system navigator) in an iframe, only when
+// REACTORY_NAVIGATOR_URL is set. See helpers/codeCosmos.
+const codeCosmos = codeCosmosLocation();
+if (codeCosmos) {
+  routes.push(codeCosmosRoute(codeCosmos));
+}
 
 
 // staticContentMappings.forEach((mapping) => {

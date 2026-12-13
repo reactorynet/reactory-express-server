@@ -122,6 +122,14 @@ describe('JWT Strategy', () => {
 
       setImmediate(() => {
         expect(mockDone).toHaveBeenCalledWith(null, false);
+        // The `['jwt', 'anonymous']` chain continues and answers as a guest,
+        // so the failure must be recorded for ApiStatus.authReason; otherwise
+        // the client cannot distinguish an expired session from a normal
+        // anonymous visitor and renders "No route matched" over the page the
+        // user was on instead of redirecting to /login.
+        expect(mockRequest.context.authFailure).toEqual(
+          expect.objectContaining({ reason: 'token_expired' }),
+        );
         done();
       });
     });

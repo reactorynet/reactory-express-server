@@ -117,6 +117,20 @@ const JWTAuthentication = new JwtStrategy(JwtOptions, (request: Reactory.Server.
   if (moment(payload.exp).isBefore(moment())) {
     const duration = (Date.now() - startTime) / 1000;
     AuthTelemetry.recordFailure('jwt', clientKey, 'token_expired', duration);
+
+    // `passport.authenticate(['jwt', 'anonymous'])` falls through to the
+    // anonymous strategy when this one fails, so the request still completes
+    // with HTTP 200 as a guest. Record *why* the bearer token was refused on
+    // the request context — exactly as the session-revocation path below does —
+    // so `ApiStatus.authReason` can tell the client "your session expired" and
+    // it can route to /login instead of rendering the anonymous route catalog
+    // over the page the user was on.
+    const authFailure = { state: 'token_expired', reason: 'token_expired', clientKey, userId: payload.userId };
+    (request as any).authFailure = authFailure;
+    if (request.context) {
+      (request.context as any).authFailure = authFailure;
+    }
+
     return done(null, false);
   }
 
