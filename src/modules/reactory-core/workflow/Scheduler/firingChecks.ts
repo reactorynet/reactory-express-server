@@ -13,7 +13,10 @@
  * 2. the schedule's client still exists and the owner still has an enabled
  *    membership in it;
  * 3. the workflow it starts is registered, and the owner may still `execute`
- *    it, as the access service decides for the owner in that client;
+ *    it, as the access service decides for the owner in that client. A
+ *    user-owned workflow (or the pinned version of one) that was disabled or
+ *    deleted after this server registered it counts as one the owner may no
+ *    longer run;
  * 4. for an owner who does not administer workflows in the client, the client's
  *    limits (`scheduleLimits.ts`) allow it: the previous firing was at least the
  *    minimum interval ago, and fewer runs of this schedule are in progress than
@@ -31,6 +34,7 @@ import { loadScheduleOwner, ScheduleOwnerError, type IScheduleOwner } from './sc
 import { readClientScheduleLimits } from './scheduleLimits';
 import { WorkflowAccessService } from '../access/WorkflowAccessService';
 import type { IWorkflowAccessResource, IWorkflowPrincipal } from '../access/types';
+import { isRetiredWorkflowEntry } from '../definitions/userWorkflowEntry';
 import {
   isHiddenWorkflow,
   workflowAccessResource,
@@ -77,6 +81,12 @@ export interface IScheduleFiringCheckDependencies {
   loadOwner: (input: IScheduleFiringCheckInput & { ownerId: string }) => Promise<IScheduleOwner>;
   /** Runs of this schedule not yet finished. */
   countActiveRuns: (input: IScheduleFiringCheckInput, workflow: IRegisteredWorkflowEntry) => Promise<number>;
+  /**
+   * A registered version of the workflow (the pinned one, else any) that was
+   * disabled or deleted after registration, when `findWorkflow` finds none
+   * still usable.
+   */
+  findRetiredWorkflow?: (nameSpace: string, name: string, version?: string) => IRegisteredWorkflowEntry | undefined;
 }
 
 const ALLOW: ScheduleFiringDecision = { allow: true };
@@ -110,7 +120,12 @@ export async function checkScheduleMayFire(
   const name = input.workflow.name || '';
   const workflowLabel = `${nameSpace}.${name}${input.workflow.version ? `@${input.workflow.version}` : ''}`;
   const workflow = dependencies.findWorkflow(nameSpace, name, input.workflow.version || undefined);
-  if (!workflow) return skip(`Workflow ${workflowLabel} is not registered on this server`);
+  if (!workflow) {
+    // Disabled or deleted, rather than not synced to this server yet.
+    const retired = dependencies.findRetiredWorkflow?.(nameSpace, name, input.workflow.version || undefined);
+    if (retired) return disable(`The owner may no longer run workflow ${workflowLabel}: it was ${retired.retired?.reason ?? 'disabled or deleted'}`);
+    return skip(`Workflow ${workflowLabel} is not registered on this server`);
+  }
   const mayExecute = !isHiddenWorkflow(workflow)
     && await dependencies.mayExecute(workflowAccessResource(workflow), owner.principal);
   if (!mayExecute) return disable(`The owner may no longer run workflow ${workflowLabel}`);
@@ -142,6 +157,7 @@ const ACTIVE_RUN_QUERY_LIMIT = 500;
 /** The runner members the default dependencies use. */
 export interface IFiringCheckRunner {
   getWorkflowByName(nameSpace: string, name: string, version?: string): any;
+  getRegisteredWorkflows?(): any[];
 }
 
 /**
@@ -183,6 +199,9 @@ export function defaultFiringCheckDependencies(runner: IFiringCheckRunner): ISch
     },
     loadOwner: (input) => loadScheduleOwner(input),
     countActiveRuns: countActiveScheduleRuns(runner),
+    findRetiredWorkflow: (nameSpace, name, version) => (runner.getRegisteredWorkflows?.() || [])
+      .find((entry: any) => entry?.nameSpace === nameSpace && entry?.name === name
+        && (!version || entry?.version === version) && isRetiredWorkflowEntry(entry)),
   };
 }
 

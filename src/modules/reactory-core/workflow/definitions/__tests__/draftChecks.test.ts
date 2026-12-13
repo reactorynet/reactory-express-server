@@ -1,0 +1,141 @@
+/**
+ * WP-32: the checks a draft goes through on save and before publish, and the
+ * per-client limits for authors who are not workflow administrators.
+ */
+jest.mock('../../../../../logging', () => ({ debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
+
+import { YamlStepRegistry } from '../../YamlFlow/steps/registry/YamlStepRegistry';
+import { STEP_NOT_ALLOWED_CODE } from '../../YamlFlow/validators/StepTrustValidator';
+import { EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_CODE } from '../../YamlFlow/validators/ExpressionSafetyValidator';
+import { SECRET_REFERENCE_INVALID_CODE } from '../../YamlFlow/validators/SecretReferenceValidator';
+import {
+  DRAFT_PROBLEM_CODES,
+  checkWorkflowDraft,
+  countDefinitionSteps,
+  declaredSecrets,
+} from '../draftChecks';
+import {
+  DEFAULT_DEFINITION_LIMITS,
+  DEFINITION_LIMITS_SETTING_NAME,
+  definitionSourceBytes,
+  normaliseDefinitionLimits,
+  readClientDefinitionLimits,
+} from '../definitionLimits';
+import { privilegedYaml, refusedExpressionYaml, safeYaml, secretYaml } from './support/runnerScenarios';
+
+const OWNER = 'a40000000000000000000001';
+const record = (yaml: string) => ({
+  nameSpace: `user-${OWNER}`,
+  name: 'Draft',
+  yaml,
+  ownerId: OWNER,
+  clientId: 'ca4000000000000000000000',
+  clientKey: 'client-a',
+}) as any;
+
+describe('checkWorkflowDraft', () => {
+  const steps = new YamlStepRegistry();
+  const check = (yaml: string, maxSteps: number | null = null) => checkWorkflowDraft({ record: record(yaml), steps, maxSteps });
+
+  it('passes a draft of safe steps, whatever namespace, name and version its YAML names', () => {
+    const result = check(safeYaml());
+    expect(result).toMatchObject({ ok: true, problems: [], stepCount: 1, secrets: [] });
+  });
+
+  it.each([
+    ['a privileged step', privilegedYaml, STEP_NOT_ALLOWED_CODE],
+    ['an expression the safe evaluator refuses', refusedExpressionYaml, EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_CODE],
+    ['a secret in a step that cannot take one', secretYaml, SECRET_REFERENCE_INVALID_CODE],
+  ])('reports %s, as the runner would', (_label, yaml, code) => {
+    const result = check(yaml);
+    expect(result.ok).toBe(false);
+    expect(result.problems.map((problem) => problem.code)).toContain(code);
+  });
+
+  it('reports YAML that does not parse, and YAML that is not a mapping', () => {
+    expect(check('steps: [unclosed').problems[0].code).toBe(DRAFT_PROBLEM_CODES.YAML_PARSE_ERROR);
+    expect(check('- just\n- a list\n').problems[0].code).toBe(DRAFT_PROBLEM_CODES.NOT_A_WORKFLOW);
+    expect(check('').problems[0].code).toBe(DRAFT_PROBLEM_CODES.NOT_A_WORKFLOW);
+  });
+
+  it('reports a schema problem as an invalid definition', () => {
+    const result = check('steps: []\n');
+    expect(result.ok).toBe(false);
+    expect(result.problems[0].code).toBe('USER_WORKFLOW_INVALID_DEFINITION');
+  });
+
+  it('counts nested steps against the step limit', () => {
+    const nested = `steps:
+  - id: branch
+    type: parallel
+    config:
+      branches:
+        - id: left
+          steps:
+            - id: a
+              type: log
+              config: { message: a }
+        - id: right
+          steps:
+            - id: b
+              type: log
+              config: { message: b }
+`;
+    expect(countDefinitionSteps(require('yaml').parse(nested))).toBe(3);
+    expect(check(nested, 3).problems.map((problem) => problem.code)).not.toContain(DRAFT_PROBLEM_CODES.TOO_MANY_STEPS);
+    expect(check(nested, 2).problems).toContainEqual(expect.objectContaining({
+      code: DRAFT_PROBLEM_CODES.TOO_MANY_STEPS,
+      message: 'The definition has 3 steps; the limit is 2',
+    }));
+  });
+
+  it('reads the declared secrets from the YAML', () => {
+    expect(declaredSecrets({ secrets: [
+      { name: 'a.token', description: 'A' },
+      { name: 'b', required: false },
+      { name: 'a.token' },
+      { name: '' },
+    ] })).toEqual([
+      { name: 'a.token', description: 'A', required: true },
+      { name: 'b', description: null, required: false },
+    ]);
+  });
+});
+
+describe('definition limits', () => {
+  it('uses the defaults when the client sets nothing or something malformed', () => {
+    expect(DEFAULT_DEFINITION_LIMITS).toEqual({ maxDefinitionsPerUser: 20, maxVersionsPerWorkflow: 10, maxSourceBytes: 262144, maxSteps: 50 });
+    expect(readClientDefinitionLimits(null)).toEqual(DEFAULT_DEFINITION_LIMITS);
+    expect(normaliseDefinitionLimits({ maxDefinitionsPerUser: 'lots', maxVersionsPerWorkflow: 0, maxSourceBytes: -1, maxSteps: 2.7 }))
+      .toEqual({ ...DEFAULT_DEFINITION_LIMITS, maxSteps: 2 });
+  });
+
+  it('reads the client setting without creating it', () => {
+    const getSetting = jest.fn(() => ({ data: { maxDefinitionsPerUser: '3', maxVersionsPerWorkflow: 1 } }));
+    expect(readClientDefinitionLimits({ getSetting })).toEqual({ ...DEFAULT_DEFINITION_LIMITS, maxDefinitionsPerUser: 3, maxVersionsPerWorkflow: 1 });
+    expect(getSetting).toHaveBeenCalledWith(DEFINITION_LIMITS_SETTING_NAME, null, false);
+  });
+
+  it('measures the source as the UTF-8 bytes of YAML and designer layout', () => {
+    expect(definitionSourceBytes('ab', 'é')).toBe(4);
+    expect(definitionSourceBytes(undefined, null)).toBe(0);
+  });
+});
+
+describe('the shipped client configuration', () => {
+  it('seeds the limits setting with the defaults', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const settings = require('@reactory/server-core/data/clientConfigs/reactory/settings/settings').default as any[];
+    const setting = settings.find((entry) => entry?.name === DEFINITION_LIMITS_SETTING_NAME);
+    expect(setting?.data).toEqual(DEFAULT_DEFINITION_LIMITS);
+    expect(normaliseDefinitionLimits(setting?.data)).toEqual(DEFAULT_DEFINITION_LIMITS);
+  });
+
+  it('offers the author role to the application and declares it in the core module', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const roles = require('@reactory/server-core/data/clientConfigs/reactory/authentication/roles').default as string[];
+    expect(roles).toContain('WORKFLOW_AUTHOR');
+    const source = require('fs').readFileSync(require('path').join(__dirname, '../../../index.ts'), 'utf8');
+    expect(source).toMatch(/'WORKFLOW_AUTHOR',/);
+  });
+});

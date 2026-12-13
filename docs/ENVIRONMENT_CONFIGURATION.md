@@ -352,13 +352,13 @@ Details of the sync pass:
 
 ### Personal schedules
 
-A user who holds the `schedule` permission on a workflow can create a schedule of their own through the workflow service (GraphQL `createWorkflowSchedule`). It is a database schedule owned by them, in the client they are signed in to. Today that permission comes from a workflow whose roles the user holds (a role lock); a platform workflow with no roles lets any user view and start it but not schedule it.
+A user who holds the `schedule` permission on a workflow can create a schedule of their own through the workflow service (GraphQL `createWorkflowSchedule`). It is a database schedule owned by them, in the client they are signed in to. That permission comes from a workflow whose roles the user holds (a role lock), from owning a user-owned workflow, or from a user-owned workflow shared with them (section 11); a platform workflow with no roles lets any user view and start it but not schedule it.
 
 - **Platform or personal.** `createWorkflowSchedule` takes `kind: PLATFORM | PERSONAL`. Left out, a workflow administrator (ADMIN or WORKFLOW_ADMIN of the client, or a platform role) gets a platform schedule file, as before, and everyone else a personal schedule. A platform schedule stays for workflow administrators only.
 - **Always as the owner.** A personal schedule runs as its owner in its client. It cannot carry `runAs`; the service refuses one. A platform schedule's `runAs` is still set by editing its file, and the API refuses it there too.
 - **Private.** A personal schedule, its properties included, is visible to its owner and to workflow administrators of its client, and to nobody else, not even to know it exists. Changing, starting, stopping and deleting it is for the same people. Starting and stopping a database schedule enables or disables it in the database, so it holds on every server. The REST schedule routes keep their roles (operators read, administrators change); owners use GraphQL.
 - **Secrets.** A property value `{ "$secret": "NAME" }` refers to a secret in the owner's keychain. On every create and change, each such name, and each secret the workflow declares as required, must be in the owner's keychain for that client. Only the reference is stored and returned.
-- **Checked at each firing.** Before each run the scheduler checks that the owner exists and is not deleted, still has an enabled membership in the schedule's client, and may still run the workflow. If not, nothing runs, the schedule is disabled with the reason (shown as `disabledReason`), the owner gets an in-app notification (a `reactory_notifications` document), and an audit event `workflow_schedule.system_disable` is written. There is no fallback to another user. A lookup that fails, or a workflow not yet registered on that server, only skips the slot. Enabling the schedule again clears the reason, and is refused unless the owner again passes the checks made on any change: the `schedule` permission, the secrets and the limits.
+- **Checked at each firing.** Before each run the scheduler checks that the owner exists and is not deleted, still has an enabled membership in the schedule's client, and may still run the workflow. If not, nothing runs, the schedule is disabled with the reason (shown as `disabledReason`), the owner gets an in-app notification (a `reactory_notifications` document), and an audit event `workflow_schedule.system_disable` is written. There is no fallback to another user. A user-owned workflow (or the pinned version of one) that was disabled or deleted after the server registered it counts as one the owner may no longer run, so the schedule is disabled; that includes a version removed by the version limit in section 11. A lookup that fails, or a workflow not yet registered on that server, only skips the slot. Enabling the schedule again clears the reason, and is refused unless the owner again passes the checks made on any change: the `schedule` permission, the secrets and the limits.
 - **Audit.** Creating, changing (including start and stop) and deleting a schedule through the service writes `workflow_schedule.create`, `workflow_schedule.update` and `workflow_schedule.delete` to the audit log, with the acting user and the owner.
 
 ### Client setting `workflow.schedules.limits`
@@ -381,3 +381,56 @@ Limits on the personal schedules of owners who do not administer workflows in th
 | `maxConcurrent` | `1` | Runs of one schedule that may be in progress at once. A schedule may ask for fewer, not more. A firing while that many of its runs are running or suspended is skipped. |
 
 The limits belong to the owner: a schedule whose owner is a workflow administrator of the client is not limited, and a workflow administrator who changes someone else's schedule is held to that person's limits. A slot skipped for a limit is logged; the schedule stays enabled and nobody is notified.
+
+## 11. User-owned Workflow Definitions
+
+Users can author their own workflows through GraphQL (`createUserWorkflow`, `saveUserWorkflowDraft`, `publishUserWorkflow`, `disableUserWorkflow`, `enableUserWorkflow`, `deleteUserWorkflow`, `setUserWorkflowAccess`; the queries `userWorkflows` and `userWorkflow`). The definitions are documents in the `reactory_workflow_definitions` collection. `src/modules/reactory-core/workflow/README.md` describes the operations and the sharing rules; `src/modules/reactory-core/workflow/definitions/README.md` describes the store and the runner's side.
+
+### Who may author: the `WORKFLOW_AUTHOR` role
+
+Creating, saving and publishing a definition needs the per-client role `WORKFLOW_AUTHOR`, or a workflow administrator role (ADMIN or WORKFLOW_ADMIN of the client, or a platform role), in the client the user is signed in to. Nobody holds it by default: grant it per user, in each client that should allow authoring. The role is declared by the core module and offered by the `reactory` client (`src/data/clientConfigs/reactory/authentication/roles.ts`). An owner who loses the role keeps their definitions and can still read, disable, enable, share and delete them, but cannot save or publish.
+
+Every user-owned definition runs in the restricted tier (section 8): there is no setting that makes one trusted.
+
+### Keeping servers in step (`REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS`)
+
+A version published, disabled, enabled, deleted or re-shared on one server takes effect there at once. Every other server applies it at its next sync pass.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS` | `30000` (30 seconds) | Time between two sync passes. `0` turns the periodic pass off: definitions are then loaded at start and on the server that publishes them. A missing, non-numeric or negative value means the default. |
+
+Until the pass runs, another server answers "Workflow not registered" for a new version, and can still start one that was disabled, deleted or unshared elsewhere.
+
+### Client setting `workflow.definitions.limits`
+
+Limits on the definitions of authors who are not workflow administrators in the client. It is read with `partner.getSetting`, never created when absent, and any missing or malformed field takes its default. The `reactory` client ships the defaults (`src/data/clientConfigs/reactory/settings/settings.ts`).
+
+```json
+{
+  "name": "workflow.definitions.limits",
+  "componentFqn": "core.Setting@1.0.0",
+  "data": { "maxDefinitionsPerUser": 20, "maxVersionsPerWorkflow": 10, "maxSourceBytes": 262144, "maxSteps": 50 },
+  "roles": ["ADMIN"]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `maxDefinitionsPerUser` | `20` | Workflows one user may own in the client, deleted ones not counted. Creating one more is refused. `0` stops non-administrators creating any. |
+| `maxVersionsPerWorkflow` | `10` | Versions (published or disabled, not deleted) one workflow keeps. When a publish goes over, the oldest versions are deleted until the workflow keeps exactly this many; see below. At least `1`. |
+| `maxSourceBytes` | `262144` (256 KiB) | UTF-8 size of a draft's YAML and designer layout together. A create or draft save over it is refused and stores nothing. |
+| `maxSteps` | `50` | Steps in a definition, nested steps (branches, `thenSteps`, loops) included. A draft over it is saved with a problem, and publishing is refused while the problem remains. |
+
+The limits apply to the caller: a workflow administrator of the client is not limited, also when acting on someone else's definition.
+
+**The oldest version at the limit.** Publishing never fails for the version limit. After the new version is written, every version beyond the newest `maxVersionsPerWorkflow` is soft deleted (it keeps its document, with `deletedAt` set) and an audit event `workflow_definition.publish` lists them in `removedVersions`; the publish result returns them too. A removed version:
+
+- disappears from the registry on that server at once, and from every other server at its next sync pass: it can no longer be seen or started;
+- keeps running where a run of it is already in flight; those runs finish;
+- disables, at its next firing, any personal schedule pinned to it (section 10). A schedule that names the workflow without a version runs the newest version still published and is not affected;
+- keeps its version number: the next publish never reuses it.
+
+### Audit
+
+Create, publish, disable, enable, delete and every sharing change write `workflow_definition.create`, `.publish`, `.disable`, `.enable`, `.delete` and `.share` to the audit log, with the acting user and the owner; a sharing change records the settings before and after. A workflow administrator reading a private definition that is not theirs (its draft through `userWorkflow` or `userWorkflows`, or its published source through `workflowYamlDefinition`) writes `workflow_definition.admin_read`.

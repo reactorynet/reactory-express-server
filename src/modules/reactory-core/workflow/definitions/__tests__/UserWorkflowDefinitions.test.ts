@@ -216,3 +216,28 @@ describe('validateUserWorkflowDefinition', () => {
     expect((result as any).problems.every((problem: any) => problem.code === USER_WORKFLOW_PROBLEM_CODES.NOT_A_STORE_DOCUMENT)).toBe(true);
   });
 });
+
+describe('refreshing sharing settings (WP-32)', () => {
+  it('applies a sharing change written in the same millisecond as the publish', async () => {
+    const owner = 'a50000000000000000000001';
+    const runner = new FakeDefinitionRunner();
+    const fixed = new Date(Date.UTC(2026, 11, 13, 9, 0, 0));
+    // A clock that never moves: publish and the sharing change carry the same updatedAt.
+    const definitions = new UserWorkflowDefinitions(runner, {
+      model: createInMemoryWorkflowDefinitionModel() as any, now: () => fixed, syncIntervalMs: 0, catalogRoot: null,
+    });
+    const store = definitions.getStore();
+    await store.createDraft({ ownerId: owner, clientId: 'ca5000000000000000000000', clientKey: 'client-a', name: 'Shared', yaml: safeYaml() });
+    const { definition } = await store.publish({ ownerId: owner, name: 'Shared' });
+    await definitions.registerPublished(definition);
+    const id = `${USER_WORKFLOW_NAMESPACE_PREFIX}${owner}.Shared@1.0.0`;
+    expect(runner.entry(id)?.access?.visibility).toBe('private');
+
+    await store.setAccess({ ownerId: owner, name: 'Shared' }, { visibility: 'shared', users: ['a50000000000000000000002'] });
+    const results = await definitions.refreshWorkflow(`${USER_WORKFLOW_NAMESPACE_PREFIX}${owner}`, 'Shared');
+    expect(results).toEqual([{ id, change: 'updated' }]);
+    expect(runner.entry(id)?.access).toMatchObject({ visibility: 'shared', users: ['a50000000000000000000002'] });
+    // Nothing changed since: unchanged.
+    expect(await definitions.refreshWorkflow(`${USER_WORKFLOW_NAMESPACE_PREFIX}${owner}`, 'Shared')).toEqual([{ id, change: 'unchanged' }]);
+  });
+});

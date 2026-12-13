@@ -215,6 +215,11 @@ const accessOf = (record: WorkflowDefinitionRecord): IWorkflowAccess => {
   };
 };
 
+/** Whether an entry already carries these owner, client and sharing fields. */
+const sameOwnership = (entry: Partial<IWorkflow>, fields: Partial<IWorkflow>): boolean =>
+  JSON.stringify([entry.ownerId, entry.clientId, entry.clientKey, entry.access])
+  === JSON.stringify([fields.ownerId, fields.clientId, fields.clientKey, fields.access]);
+
 const messageOf = (error: unknown): string =>
   ((error as Error)?.message ? String((error as Error).message) : String(error));
 
@@ -317,6 +322,11 @@ export class UserWorkflowDefinitions {
     const results: IUserDefinitionApplyResult[] = [];
     for (const record of versions) results.push(await this.apply(record));
     return results;
+  }
+
+  /** The step registry the checks read trust and secret acceptance from. */
+  getStepRegistry(): UserWorkflowStepLookup {
+    return this.runner.getStepRegistry();
   }
 
   /** The published version the registry entry was built from, or null when it is no longer published. */
@@ -488,10 +498,16 @@ export class UserWorkflowDefinitions {
 
     if (entry) {
       const wasRetired = isRetiredWorkflowEntry(entry as any);
-      if (!wasRetired && timeOf(entry.definitionUpdatedAt) === timeOf(record.updatedAt)) return { id, change: 'unchanged' };
+      const fields = this.ownershipFields(record);
+      // Two writes in the same millisecond carry the same `updatedAt`, so the
+      // sharing settings are compared as well: a sharing change must never be
+      // skipped.
+      if (!wasRetired && timeOf(entry.definitionUpdatedAt) === timeOf(record.updatedAt) && sameOwnership(entry, fields)) {
+        return { id, change: 'unchanged' };
+      }
       // A version's content never changes, so only its owner, client and
       // sharing settings are refreshed.
-      Object.assign(entry, this.ownershipFields(record), { retired: null });
+      Object.assign(entry, fields, { retired: null });
       if (wasRetired) logger.info(`User-owned workflow ${id} was enabled again`);
       return { id, change: wasRetired ? 'restored' : 'updated' };
     }

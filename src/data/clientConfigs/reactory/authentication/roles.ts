@@ -31,6 +31,9 @@ export default [
   // Provided by reactory-core.
   'ORGANIZATION_ADMIN',
   'WORKFLOW_ADMIN',
+  // May create, save and publish their own workflow definitions in this
+  // client (decision D1 of the user-owned workflows work). Grant it per user.
+  'WORKFLOW_AUTHOR',
   'SUPPORT_ADMIN',
   // Provided by reactory-payment.
   'FINANCE_MANAGER',

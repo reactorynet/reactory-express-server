@@ -61,6 +61,18 @@ import {
   type IRegisteredWorkflowEntry,
 } from './workflowAccess';
 import {
+  UserWorkflowDefinitionOperations,
+  applyWorkflowScope,
+  type ICreateUserWorkflowInput,
+  type IPublishUserWorkflowResult,
+  type ISaveUserWorkflowDraftInput,
+  type IUserWorkflowListFilter,
+  type IUserWorkflowView,
+  type IWorkflowAccessView,
+} from './userDefinitions';
+import type { IWorkflowSharingInput } from './userDefinitionSharing';
+import { isUserOwnedWorkflowEntry } from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowEntry';
+import {
   WAIT_EVENT_TIMEOUT_CODE,
   findWaitEventTimeoutViolations,
   waitEventTimeoutMessage,
@@ -169,6 +181,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   /** The database schedule store; see `scheduleStore`. */
   private ownedScheduleStore: MongoScheduleStore | null = null;
 
+  /** User-owned definitions for the current context; see `userWorkflows`. */
+  private userWorkflowOperations: UserWorkflowDefinitionOperations | null = null;
+
   constructor(props: any, context: Reactory.Server.IReactoryContext) {
     this.props = props;
     this.context = context;    
@@ -206,6 +221,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     if (executionContext !== this.context) {
       this.workflowAccess = null;
       this.workflowRunAccess = null;
+      this.userWorkflowOperations = null;
     }
     this.context = executionContext;
     return true;
@@ -253,6 +269,27 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       this.workflowRunAccess = new WorkflowRunAccess(this.getWorkflowAccess(), this.context);
     }
     return this.workflowRunAccess;
+  }
+
+  /**
+   * Operations on user-owned workflow definitions for the current context
+   * (`userDefinitions.ts`).
+   */
+  private userWorkflows(): UserWorkflowDefinitionOperations {
+    if (!this.userWorkflowOperations) {
+      this.userWorkflowOperations = new UserWorkflowDefinitionOperations({
+        context: this.context,
+        access: () => this.getWorkflowAccess(),
+        definitions: async () => {
+          const runner = await this.getWorkflowRunner();
+          const definitions = runner?.getUserDefinitions?.();
+          if (!definitions) throw new BadRequestError('User-owned workflow definitions are turned off on this server');
+          return definitions;
+        },
+        registry: async () => ((await this.getWorkflowRunner())?.getRegisteredWorkflows() || []) as any[],
+      });
+    }
+    return this.userWorkflowOperations;
   }
 
   /** The registry entries the caller may `permission`, in their original order. */
@@ -385,6 +422,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
     for (const workflow of workflows) {
       if (workflow.workflowType !== 'YAML') continue;
+      // A user-owned definition lives in the definition store, not in a file.
+      if (isUserOwnedWorkflowEntry(workflow as any)) continue;
       const { nameSpace, name, version = '1.0.0' } = workflow;
       const sourceFile = this.resolveYamlSourceFile(workflow, fsDeps);
       if (sourceFile == null) { skipped++; continue; }
@@ -597,7 +636,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // caller may view. Everything below (statistics, filters, pagination
       // totals) is computed over this list.
       const registeredWorkflows = await workflowRunner?.getRegisteredWorkflows() as any as RegisteredWorkflow[] || [];
-      const allWorkflows = await this.permittedWorkflows('view', registeredWorkflows as any[]) as any as RegisteredWorkflow[];
+      const viewable = await this.permittedWorkflows('view', registeredWorkflows as any[]);
+      // The scope (all, mine, shared with me, platform) and owner filters.
+      const principal = await this.getWorkflowAccess().getPrincipal();
+      const allWorkflows = applyWorkflowScope(viewable, filter, principal) as any as RegisteredWorkflow[];
 
       // Statistics are OPT-IN.
       //
@@ -905,6 +947,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
     // Same test as isUserOwnedWorkflowEntry (workflow/definitions/userWorkflowEntry.ts).
     if (loadStatus === 'SUCCESS' && workflow?.origin === 'user') {
+      await this.userWorkflows().auditRegisteredSourceRead(workflow);
       const stored = await this.yamlStageStoreRead(workflow, errors, deps);
       yamlSource = stored.yamlSource;
       parsed = stored.parsed;
@@ -2873,6 +2916,65 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
     if (!entry || entry.ownerId !== principal.userId || entry.clientId !== principal.clientId) return null;
     return this.presentSchedule(entry);
+  }
+
+  // ── User-owned workflow definitions (WP-32) ─────────────────────────────
+  //
+  // Thin methods over `userDefinitions.ts`, which decides who may do what.
+
+  /** Create a workflow and its draft, owned by the caller in their current client. */
+  async createUserWorkflow(input: ICreateUserWorkflowInput): Promise<IUserWorkflowView> {
+    return this.userWorkflows().create(input);
+  }
+
+  /** Save a draft; it is stored whatever the checks find, and the problems are returned. */
+  async saveUserWorkflowDraft(nameSpace: string, name: string, input: ISaveUserWorkflowDraftInput): Promise<IUserWorkflowView> {
+    return this.userWorkflows().saveDraft(nameSpace, name, input);
+  }
+
+  /** Publish a draft as a new version. Refused, writing nothing, while it has problems. */
+  async publishUserWorkflow(nameSpace: string, name: string, version?: string | null): Promise<IPublishUserWorkflowResult> {
+    return this.userWorkflows().publish(nameSpace, name, { version });
+  }
+
+  /** Disable one version of a user-owned workflow, or every version. */
+  async disableUserWorkflow(nameSpace: string, name: string, version?: string | null): Promise<IUserWorkflowView> {
+    return this.userWorkflows().disable(nameSpace, name, version);
+  }
+
+  /** Enable one version of a user-owned workflow, or every version. */
+  async enableUserWorkflow(nameSpace: string, name: string, version?: string | null): Promise<IUserWorkflowView> {
+    return this.userWorkflows().enable(nameSpace, name, version);
+  }
+
+  /** Delete a user-owned workflow: its draft and every version. */
+  async deleteUserWorkflow(nameSpace: string, name: string): Promise<IWorkflowOperationResult> {
+    return this.userWorkflows().remove(nameSpace, name);
+  }
+
+  /** Set who a user-owned workflow is shared with. Takes effect without a new version. */
+  async setUserWorkflowAccess(nameSpace: string, name: string, access: IWorkflowSharingInput): Promise<IUserWorkflowView> {
+    return this.userWorkflows().setAccess(nameSpace, name, access);
+  }
+
+  /** One user-owned workflow in every state, for its owner or a workflow administrator of its client. */
+  async getUserWorkflow(nameSpace: string, name: string): Promise<IUserWorkflowView> {
+    return this.userWorkflows().get(nameSpace, name);
+  }
+
+  /** The caller's own workflows in every state (workflow administrators: another owner's, or all). */
+  async getUserWorkflows(filter?: IUserWorkflowListFilter, pagination?: IPaginationInput): Promise<any> {
+    return this.userWorkflows().list(filter || {}, pagination || {});
+  }
+
+  /** What the caller may do to a registered workflow (GraphQL enum values). */
+  async getRegisteredWorkflowPermissions(workflow: any): Promise<string[]> {
+    return this.userWorkflows().registeredPermissions(workflow);
+  }
+
+  /** A registered workflow's sharing settings, or null unless the caller may manage it. */
+  async getRegisteredWorkflowAccess(workflow: any): Promise<IWorkflowAccessView | null> {
+    return this.userWorkflows().registeredAccess(workflow);
   }
 
   /**

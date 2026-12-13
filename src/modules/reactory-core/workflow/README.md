@@ -1018,6 +1018,63 @@ The `WorkflowResolver` exposes a comprehensive GraphQL API with role-based acces
 | `workflowInstances` | USER | List workflow instances with filter and pagination |
 | `workflowInstance` | USER | Get a specific workflow instance |
 | `workflowExecutionHistory` | USER | Execution history with filtering |
+| `userWorkflows` | any signed-in user; the service decides | The caller's own user-owned workflows in every state (see below) |
+| `userWorkflow` | any signed-in user; the service decides | One user-owned workflow with its draft, versions and problems |
+
+`workflows` takes `filter.scope` (`ALL`, `MINE`, `SHARED_WITH_ME`, `PLATFORM`) and `filter.ownerId`, and each `RegisteredWorkflow` carries `origin`, `owner`, `trustTier` (read-only), `myPermissions`, `requiredSecrets` and `access` (null unless the caller may manage the workflow). `workflowStepCatalog` gives each step its `trust` (`SAFE`, `PRIVILEGED`) and `acceptsSecrets`, so a designer can hide what a restricted definition cannot use.
+
+## User-Owned Workflows
+
+Users author workflows of their own through the workflow service. A user-owned workflow is a document in the definition store, never a file; `definitions/README.md` describes the store and how the runner loads it. The service logic is in `services/Workflow/userDefinitions.ts` (operations), `services/Workflow/userDefinitionSharing.ts` (sharing checks), `definitions/draftChecks.ts` (checks on a draft) and `definitions/definitionLimits.ts` (limits).
+
+### Who may author
+
+Creating, saving and publishing need the per-client role `WORKFLOW_AUTHOR`, or a workflow administrator role (ADMIN, WORKFLOW_ADMIN) or a platform role (SYSADMIN, SYSTEM), in the client the caller is signed in to (decision D1). `WORKFLOW_AUTHOR` counts in any enabled membership of that client. The GraphQL gate on every operation below is any signed-in user (USER, ADMIN or WORKFLOW_ADMIN); the service makes the decision.
+
+### What the server sets
+
+| Field | Value |
+| --- | --- |
+| Namespace | `user-<ownerId>` |
+| Client | the caller's current client; a hard boundary nothing overrides |
+| Owner | the caller who creates it |
+| Trust tier | `restricted`, always; promotion to trusted is not available |
+
+An input that names `nameSpace`, `clientId`, `clientKey`, `ownerId`, `owner`, `trustTier` (or `client`, `partner`, `tier`, `origin`) is refused, and the GraphQL inputs have no such fields. The namespace, name and version written in the YAML are replaced when a version is published. The secrets a definition declares are read from its YAML's `secrets:` block.
+
+### Operations
+
+| Mutation / query | Who | What it does |
+| --- | --- | --- |
+| `createUserWorkflow(input)` | an author | Creates the workflow and its draft. Runs the draft checks and returns the problems; the draft is stored either way. Refused for a reserved namespace (one a module or the catalog uses) and over the limits. |
+| `saveUserWorkflowDraft(nameSpace, name, input)` | the owner or a workflow admin of its client, holding the author role | Saves the draft. Stored even when it has problems, which come back on the result, so an author never loses work. |
+| `publishUserWorkflow(nameSpace, name, version?)` | as for saving | Publishes the draft as a new immutable version (the next patch number, or a higher version given) and registers it on this server at once. Refused while any problem remains: `published: false` with the same problems, and nothing written. Publishing content equal to the newest version writes nothing (`created: false`). |
+| `disableUserWorkflow` / `enableUserWorkflow(nameSpace, name, version?)` | the owner or a workflow admin of its client | One version, or every version. The registry entries are refreshed at once. |
+| `deleteUserWorkflow(nameSpace, name)` | as above | Soft deletes the draft and every version. Runs in flight finish. |
+| `setUserWorkflowAccess(nameSpace, name, access)` | as above | Sets the sharing settings on the draft and every version. Takes effect at once, without a new version. |
+| `userWorkflow(nameSpace, name)` | as above | The draft (source, designer layout), status, versions with their registration state, problems, declared secrets, sharing settings and the caller's permissions. |
+| `userWorkflows(filter, pagination)` | anyone, for their own | The caller's own workflows in their current client, in every state. A workflow admin may pass `ownerId` or `allOwners`; anyone else asking for that gets an empty list. |
+
+Anyone else, including a workflow administrator of another client and a person the workflow is shared with, gets the same "not found" for every one of these, whether or not the workflow exists. Published versions are read and run through the registry as any workflow is (`workflows`, `workflowYamlDefinition`, `startWorkflow`).
+
+**Checks on a draft** (`draftChecks.ts`): the YAML parses and validates against the workflow schema once stamped with the workflow's namespace, name and version, and passes the three checks of the restricted tier (steps, expressions, secret references) exactly as the runner will check it, plus the step limit. A problem is `{ code, message, path, stepId }`.
+
+**Why the runner refused a version**: each version on `userWorkflow` has `registration` (`REGISTERED`, `REJECTED`, `RETIRED`, `NOT_LOADED`) and, when rejected, its problems. The reasons are held in memory by each server (every server checks the same document with the same code), so they are rebuilt at start rather than stored.
+
+### Sharing
+
+The owner, or a workflow administrator of the workflow's client, sets the visibility (decisions D5 and D6):
+
+- `PRIVATE`: the owner and the workflow administrators of its client.
+- `SHARED`: also the roles, organisations, business units, teams and people named. The roles, organisations and business units are locks that must all match on the same membership; teams and people are added regardless. A shared workflow names at least one.
+
+Everything named must exist in the workflow's client: a role of the client, an organisation open to it, a business unit or team of such an organisation, a user with an enabled membership. An owner who is not a workflow administrator may name only organisations, business units and teams they belong to; a workflow administrator may name any in the client.
+
+Sharing grants `view`, `execute` and `schedule` (the person's own schedules), never `edit` or `manage`. A person it is shared with sees and runs its published versions, and never its draft. Unsharing takes effect at once; a person's schedule on it is disabled at its next firing (section 10 of `docs/ENVIRONMENT_CONFIGURATION.md`).
+
+### Limits and audit
+
+Limits for authors who are not workflow administrators come from the client setting `workflow.definitions.limits` (definitions per user, versions kept per workflow, source size, steps); `docs/ENVIRONMENT_CONFIGURATION.md` section 11 lists the defaults and what happens to the oldest version at the limit. Every create, publish, disable, enable, delete and sharing change is audited (`workflow_definition.*`), and so is a workflow administrator reading a private definition that is not theirs (decision D7).
 
 ## Monitoring and Observability
 
