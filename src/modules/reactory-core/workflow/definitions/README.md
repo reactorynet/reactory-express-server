@@ -39,7 +39,8 @@ Before a version is registered, `validateUserWorkflowDefinition` checks:
 
 1. the document is what the store writes: namespace `user-<ownerId>`, a valid name and version, a client id and key;
 2. the YAML parses and validates, and names the same namespace, name and version as the document;
-3. the three save-time validators of the restricted tier pass: steps (`findStepTrustViolations`), expressions (`findUnsafeExpressions`) and secret references (`findSecretReferenceViolations`).
+3. the three save-time validators of the restricted tier pass: steps (`findStepTrustViolations`), expressions (`findUnsafeExpressions`) and secret references (`findSecretReferenceViolations`);
+4. the definition writes no `{ "$secret": "NAME" }` marker anywhere (`findLiteralSecretMarkers`): a marker is how the person starting a workflow hands over a secret, and one written by the author never resolves for anyone the workflow is shared with.
 
 The rules can tighten after a version was published, so this runs on every load. A version whose id a module or catalog workflow already holds is never registered.
 
@@ -48,7 +49,7 @@ The rules can tighten after a version was published, so this runs on every load.
 It is not registered. The reason is logged as a warning and kept on the server:
 
 - `getRejection(nameSpace, name, version)` and `listRejections({ ownerId })` return `{ id, definitionId, nameSpace, name, version, ownerId, clientId, definitionUpdatedAt, at, problems }`.
-- Each problem is `{ code, message, path?, stepId? }`. Codes: `STEP_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`, `EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`, `SECRET_REFERENCE_INVALID`, and `USER_WORKFLOW_NOT_A_STORE_DOCUMENT`, `USER_WORKFLOW_INVALID_DEFINITION`, `USER_WORKFLOW_IDENTITY_MISMATCH`, `USER_WORKFLOW_ID_TAKEN`, `USER_WORKFLOW_BUILD_FAILED`.
+- Each problem is `{ code, message, path?, stepId? }`. Codes: `STEP_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`, `EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`, `SECRET_REFERENCE_INVALID`, `SECRET_MARKER_IN_DEFINITION`, and `USER_WORKFLOW_NOT_A_STORE_DOCUMENT`, `USER_WORKFLOW_INVALID_DEFINITION`, `USER_WORKFLOW_IDENTITY_MISMATCH`, `USER_WORKFLOW_ID_TAKEN`, `USER_WORKFLOW_BUILD_FAILED`.
 - A document is checked once per `updatedAt`; later passes reuse the result. The record is dropped once the version is no longer published.
 
 The record lives in memory. Every server checks the same document with the same code, so every server holds the same record, and it is rebuilt at each start.
@@ -87,6 +88,17 @@ The in-process `startWorkflow` bus event refuses user-owned entries (`busStart.t
 - an entry in a `user-` namespace that did not come from the store (`USER_WORKFLOW_MALFORMED`).
 
 These hold for every path into the runner: the service, schedules, REST, `invoke_workflow`.
+
+## Shared runs
+
+A run of a user-owned definition whose identity is not its owner (someone it is shared with, or a workflow administrator) is a **shared run**, and so is every run a shared run starts through `invoke_workflow`. A shared run acts with no more authority than the owner has, and with no secret the person starting it did not hand over (decision D10). The full rules, for authors and for the people a workflow is shared with, are under "Shared runs" in `../README.md`; in short:
+
+- `${secrets.NAME}` in the definition does not resolve; the step fails before the keychain is read and says the person starting the workflow has to pass the secret in. The owner's own runs resolve it.
+- A `{ "$secret": "NAME" }` marker resolves only where the starter put it: the inputs they passed, or their own schedule's properties. In a run another run started, no secret resolves at all.
+- `invoke_workflow` starts only what the run's user and every owner in the chain may start, each checked in their workflow's client. `service_invoke` calls only methods allowed for shared runs.
+- A person's schedule on someone else's workflow is pinned to a version; one without a version is disabled when it fires.
+
+The runner records this at start as `__authority { shared, owners, starterSecrets, startedByRun }` (`YamlFlow/execution/RunAuthority.ts`, `buildRunAuthority`). The record comes from the registry entry (origin, owner, client), the identity, the origin and, for a start by another run, that run's authority as the engine handed it to the step; never from the start data. The builder also binds the definition's owner into its steps (`buildYamlWorkflowClass(definition, tier, owner)`), so a step of a run by anyone else counts the run as shared even without the record. Platform entries are built with no owner, so their engine graph and fingerprint are unchanged.
 
 ## Disabled and deleted versions
 
@@ -134,3 +146,4 @@ Publishing, disabling, enabling, deleting and changing the sharing settings all 
 - `__tests__/draftChecks.test.ts`: the draft checks and the limits.
 - `workflow/WorkflowRunner/__tests__/WorkflowRunner.userWorkflowAuthoring.engine.test.ts`: author, publish, run, share with a team, schedule, unshare and delete on a real engine host.
 - `resolvers/Workflow/__tests__/WorkflowResolver.userDefinitions.test.ts` (needs the telemetry module, so CI skips it) and `graph/types/__tests__/WorkflowUserDefinitionsSchema.test.ts`.
+- Shared runs: `workflow/YamlFlow/__tests__/execution/SharedRuns.engine.test.ts` (the secret rules, the record and `service_invoke`, on a real engine host), `workflow/WorkflowRunner/__tests__/WorkflowRunner.sharedRuns.engine.test.ts` (stamping, `invoke_workflow` down a chain, pinned schedules and publishing, through the runner on a real engine host) and `workflow/YamlFlow/__tests__/execution/RunAuthority.test.ts`.

@@ -365,3 +365,47 @@ describe('a user-owned workflow disabled or deleted after registration (WP-32)',
     expect(dependencies.findRetiredWorkflow?.('user-a90000000000000000000002', 'Other')).toBeUndefined();
   });
 });
+
+describe('a schedule on a user-owned workflow that belongs to someone else (WP-35)', () => {
+  const SCHEDULE_OWNER = 'a90000000000000000000001';
+  const WORKFLOW_OWNER = 'a90000000000000000000002';
+  const owner = { principal: { userId: SCHEDULE_OWNER }, isWorkflowAdmin: false, client: null } as any;
+  const input = (nameSpace: string, version?: string) => ({
+    scheduleId: 'db:aa0000000000000000000002',
+    source: 'database' as const,
+    ownerId: SCHEDULE_OWNER,
+    clientId: 'ca9000000000000000000000',
+    clientKey: 'client-a',
+    workflow: { nameSpace, name: 'Greeter', ...(version ? { version } : {}) },
+    slot: new Date('2026-12-14T09:00:00.000Z'),
+  });
+  const entry = (ownerId: string | null, version = '1.0.0') => ({
+    nameSpace: ownerId ? `user-${ownerId}` : 'team', name: 'Greeter', version,
+    ...(ownerId ? { origin: 'user', ownerId, clientKey: 'client-a' } : {}),
+  });
+  const deps = (registry: any[]) => ({
+    findWorkflow: (nameSpace: string, name: string, version?: string) => selectWorkflowByName(registry, nameSpace, name, version),
+    mayExecute: jest.fn(async () => true),
+    loadOwner: jest.fn(async () => owner),
+    countActiveRuns: jest.fn(async () => 0),
+  });
+
+  it('disables one that names no version, naming why, and runs nothing', async () => {
+    const registry = [entry(WORKFLOW_OWNER), entry(WORKFLOW_OWNER, '1.0.1')];
+    const dependencies = deps(registry);
+    await expect(checkScheduleMayFire(input(`user-${WORKFLOW_OWNER}`), dependencies)).resolves.toEqual({
+      allow: false,
+      disable: true,
+      reason: `Workflow user-${WORKFLOW_OWNER}.Greeter belongs to someone else and this schedule names no version of it; `
+        + 'its owner has to choose the version it runs before it can fire again',
+    });
+    expect(dependencies.countActiveRuns).not.toHaveBeenCalled();
+  });
+
+  it('fires one pinned to a version, and the owner\'s own and platform schedules without one', async () => {
+    const registry = [entry(WORKFLOW_OWNER), entry(WORKFLOW_OWNER, '1.0.1'), entry(SCHEDULE_OWNER), entry(null)];
+    await expect(checkScheduleMayFire(input(`user-${WORKFLOW_OWNER}`, '1.0.0'), deps(registry))).resolves.toEqual({ allow: true });
+    await expect(checkScheduleMayFire(input(`user-${SCHEDULE_OWNER}`), deps(registry))).resolves.toEqual({ allow: true });
+    await expect(checkScheduleMayFire(input('team'), deps(registry))).resolves.toEqual({ allow: true });
+  });
+});

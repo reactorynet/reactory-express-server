@@ -14,6 +14,10 @@
  * 3. The three save-time validators of the restricted tier pass: steps
  *    (`findStepTrustViolations`), expressions (`findUnsafeExpressions`) and
  *    secret references (`findSecretReferenceViolations`).
+ * 4. The definition writes no `{ "$secret": "NAME" }` marker anywhere
+ *    (`findLiteralSecretMarkers`): only the person starting a workflow hands a
+ *    secret over, and a marker the author wrote never resolves for anyone the
+ *    workflow is shared with.
  *
  * The tier is always `restricted` here; nothing in the document is read to
  * decide it.
@@ -29,6 +33,10 @@ import {
   SECRET_REFERENCE_INVALID_CODE,
   findSecretReferenceViolations,
 } from '../YamlFlow/validators/SecretReferenceValidator';
+import {
+  SECRET_MARKER_IN_DEFINITION_CODE,
+  findLiteralSecretMarkers,
+} from '../YamlFlow/validators/SharedRunSecretValidator';
 import type { IStepTrustLookup } from '../YamlFlow/types/StepTrust';
 import type { ISecretAcceptanceLookup } from '../YamlFlow/secrets/SecretReferences';
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
@@ -45,6 +53,7 @@ export const USER_WORKFLOW_PROBLEM_CODES = {
   STEP_NOT_ALLOWED: STEP_NOT_ALLOWED_CODE,
   EXPRESSION_NOT_ALLOWED: EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_CODE,
   SECRET_REFERENCE_INVALID: SECRET_REFERENCE_INVALID_CODE,
+  SECRET_MARKER_IN_DEFINITION: SECRET_MARKER_IN_DEFINITION_CODE,
 } as const;
 
 /** One reason a definition was not registered. Carries no secret values. */
@@ -137,6 +146,12 @@ export function validateUserWorkflowDefinition(
       message: violation.message,
       path: violation.path,
       ...(violation.stepId ? { stepId: violation.stepId } : {}),
+    })),
+    ...findLiteralSecretMarkers(definition).map((finding) => ({
+      code: SECRET_MARKER_IN_DEFINITION_CODE,
+      message: finding.message,
+      path: finding.path,
+      ...(finding.stepId ? { stepId: finding.stepId } : {}),
     })),
   ];
   return problems.length > 0 ? { ok: false, problems } : { ok: true, definition };

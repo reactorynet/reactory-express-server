@@ -358,7 +358,7 @@ Each built YAML definition has a tier, passed as the optional second argument of
 | `condition`, `while`, `for_each` expressions | JavaScript, run with `new Function` | Interpreted by the safe evaluator; see below |
 | `while` iterations, `for_each` items | Not bounded | Bounded; see `docs/ENVIRONMENT_CONFIGURATION.md` |
 | `api_call` | `fetch`, any URL | Outbound policy (`YamlFlow/policy/OutboundPolicy.ts`): `http`/`https`, public addresses and default ports unless the client setting `workflow.restricted.outbound` lists the host, connection pinned to the checked address, redirects re-checked, timeout and response size cap |
-| `service_invoke` | Any method of any service | Only methods a service opted in with `allowServiceMethodForRestrictedWorkflows` (`YamlFlow/policy/ServiceInvokeAllowlist.ts`); none by default |
+| `service_invoke` | Any method of any service | Only methods a service opted in with `allowServiceMethodForRestrictedWorkflows` (`YamlFlow/policy/ServiceInvokeAllowlist.ts`); none by default. In a shared run, of either tier, only methods opted in with `{ sharedRuns: true }` |
 | `invoke_workflow` | Started through `core.ReactoryWorkflowService` as the run identity | Same |
 | `delay` | Any duration | At most `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` (default 30 days) |
 | `validation` patterns | `RegExp` | Length limits and a time bound per test and per step (`YamlFlow/policy/BoundedRegex.ts`) |
@@ -386,6 +386,7 @@ A step can use a secret from the keychain (`core.UserKeychainService`) without t
 - **In a step's configuration**: `${secrets.NAME}`. Names may contain dots, so everything after `secrets.` is the name (`${secrets.github.token}` names `github.token`).
 - **In a run's inputs**, including a schedule's properties: the value `{ "$secret": "NAME" }`. The run's data keeps the marker. A step template that resolves an input holding a marker (`${input.credentials}`) receives the secret in its place.
 - **Whose secret**: the keychain of the run's own identity, the user and client stamped on the run. A shared workflow never uses its author's secrets; each user who runs or schedules it supplies their own under the same name. A run whose identity names no user has no keychain, and a reference in it fails the step.
+- **Shared runs**: in a run of a user-owned workflow by someone other than its owner, and in every run such a run starts, only what the person starting it handed over resolves: a `${secrets.NAME}` reference fails, and so does a marker they did not pass. See "Shared runs" under User-Owned Workflows.
 - **Which steps**: only step types registered with `acceptsSecrets: true` (off by default). Among the core steps these are `api_call`, `service_invoke`, `graphql`, `graphql_query` and `graphql_mutate`. A reference in any other step fails it. `secrets` is not a name the safe expression evaluator knows, and trusted expressions do not bind it, so no `condition`, `while`, `for_each` or event key can read a secret.
 - **Resolution**: template resolution is synchronous, so `YamlStepBody` resolves the secrets a step refers to before it runs (`execution/StepSecretResolution.ts`), with a keychain capability held privately in that file and a purpose naming the workflow, the run and the step. The values go into a `StepSecretValues` object on the step's execution context, which is not enumerable and serialises to `{}`; `BaseYamlStep` reads from it.
 - **Redaction**: after the step, every resolved value, and its JSON-escaped, URL-encoded and base64 forms, is replaced with `[secret:NAME]` in the step's outputs, metadata, error, stack trace, control directive and log lines, then in the whole of the run's data, before anything is persisted. An error thrown by the step is replaced with a redacted copy before the engine records it. A value shorter than 8 characters is refused (the step fails), because replacing it everywhere would mangle unrelated text and replacing it less would leak it.
@@ -404,7 +405,7 @@ steps:
       auth: { type: bearer, token: "${secrets.github.token}" }
 ```
 
-`validators/SecretReferenceValidator.ts` (`findSecretReferenceViolations`) lists, with step ids and at any nesting depth, every reference in a step that does not accept secrets, every reference to a name the `secrets` block does not declare, every malformed reference, and problems in the block itself, for use when a definition is saved. Input markers can only be checked when the run starts.
+`validators/SecretReferenceValidator.ts` (`findSecretReferenceViolations`) lists, with step ids and at any nesting depth, every reference in a step that does not accept secrets, every reference to a name the `secrets` block does not declare, every malformed reference, and problems in the block itself, for use when a definition is saved. Input markers can only be checked when the run starts. For a user-owned definition, `validators/SharedRunSecretValidator.ts` adds a problem for any marker written in the definition and a warning for each `${secrets.NAME}`.
 
 ### Built-in Step Types
 
@@ -565,9 +566,11 @@ Every change goes through `ReactoryWorkflowService`, which authorises it before 
 
 At each firing, after the slot lock, `Scheduler/firingChecks.ts` checks a personal schedule: the owner exists and is not deleted, has an enabled membership in the schedule's client, and may still `execute` the workflow; then, for an owner who is not a workflow administrator, the minimum interval and the number of runs of the schedule in progress. A failed owner, membership or permission check disables the schedule with a reason and notifies the owner (`Scheduler/scheduleNotices.ts`); nothing runs and no other identity is used. A limit, a failed lookup, or a workflow not yet registered on the server only skips the slot.
 
+A personal schedule on a user-owned workflow that belongs to someone else is stored pinned to a version: the one named, or the newest registered when none is (`services/Workflow/scheduleVersions.ts`). It keeps running that version when the author publishes another; only the schedule's owner moves it, by an update that names the version (an update naming the workflow without a version pins the newest again). Such a schedule that has no version (one made before this rule) is disabled at its next firing with a reason, and nothing runs. The owner's schedules on their own workflow, and schedules on platform workflows, may leave the version out and follow the newest.
+
 Properties may refer to the owner's secrets as `{ "$secret": "NAME" }` (see Secret references above). The schedule stores the names it uses (`secretRefs`, returned as `secretNames`), each must be in the owner's keychain when the schedule is saved, and the value is read from the keychain only inside the step that uses it.
 
-GraphQL: `WorkflowSchedule` carries `kind`, `source` (`FILE` or `DATABASE`), `owner`, `isMine`, `secretNames` and `disabledReason`; `myWorkflowSchedules` and `myWorkflowSchedule(id)` list the caller's own. Operator documentation: `docs/ENVIRONMENT_CONFIGURATION.md`, section 10.
+GraphQL: `WorkflowSchedule` carries `kind`, `source` (`FILE` or `DATABASE`), `owner`, `isMine`, `secretNames`, `disabledReason`, and `pinnedVersion` (null when it follows the newest), `latestVersion` and `newerVersionAvailable`; `myWorkflowSchedules` and `myWorkflowSchedule(id)` list the caller's own. Operator documentation: `docs/ENVIRONMENT_CONFIGURATION.md`, section 10.
 
 ### 3. Event-Driven Execution
 
@@ -1068,9 +1071,35 @@ The owner, or a workflow administrator of the workflow's client, sets the visibi
 - `PRIVATE`: the owner and the workflow administrators of its client.
 - `SHARED`: also the roles, organisations, business units, teams and people named. The roles, organisations and business units are locks that must all match on the same membership; teams and people are added regardless. A shared workflow names at least one.
 
-Everything named must exist in the workflow's client: a role of the client, an organisation open to it, a business unit or team of such an organisation, a user with an enabled membership. An owner who is not a workflow administrator may name only organisations, business units and teams they belong to; a workflow administrator may name any in the client.
+Everything named must exist in the workflow's client: a role of the client, an organisation open to it, a business unit or team of such an organisation, a user with an enabled membership. An owner who is not a workflow administrator may name only organisations, business units and teams they belong to, and may name a role only together with an organisation or business unit, so that a role narrows a group and never opens the workflow to everyone in the client who holds it; a workflow administrator may name any in the client, and roles alone.
 
-Sharing grants `view`, `execute` and `schedule` (the person's own schedules), never `edit` or `manage`. A person it is shared with sees and runs its published versions, and never its draft. Unsharing takes effect at once; a person's schedule on it is disabled at its next firing (section 10 of `docs/ENVIRONMENT_CONFIGURATION.md`).
+Sharing grants `view`, `execute` and `schedule` (the person's own schedules), never `edit` or `manage`. A person it is shared with sees and runs its published versions, and never its draft. Unsharing takes effect at once; a person's schedule on it is disabled at its next firing (section 10 of `docs/ENVIRONMENT_CONFIGURATION.md`). What their runs may do is in "Shared runs" below.
+
+### Shared runs
+
+A **shared run** is a run of a user-owned workflow by someone other than its owner: a person it is shared with, or a workflow administrator. A run that a shared run starts through `invoke_workflow` is a shared run too, whatever workflow it runs, and so is every run further down that chain. The owner's own runs, and runs of module and catalog workflows that no shared run started, are not shared runs and follow the rules above unchanged (decision D10).
+
+A shared run acts with no more authority than the owner of the workflow, and with no secret the person starting it did not hand over (`YamlFlow/execution/RunAuthority.ts`):
+
+| | The owner's own run | A shared run |
+| --- | --- | --- |
+| `${secrets.NAME}` written in the definition | resolves from the owner's keychain | fails the step before the keychain is read; the error names the secret and says the person starting the workflow has to pass it in |
+| `{ "$secret": "NAME" }` in the inputs | resolves | resolves only where the person starting it put it: in the inputs they passed, or in their own schedule's properties |
+| `invoke_workflow` | starts what the owner may start | starts only what the run's user and every owner whose workflow is in the chain may start, each checked by the access service in their workflow's client; an owner who no longer exists, is deleted, or has no enabled membership there may start nothing |
+| `service_invoke` | methods on the restricted allowlist | only methods whose allowlist entry says `sharedRuns: true` (off by default), in either tier |
+| A run it starts | as before | a shared run, in which no secret resolves at all |
+
+**For an author.** Write `${secrets.NAME}` only for a workflow you run yourself; publishing one is allowed, with a warning (`SECRET_REFERENCE_OWNER_ONLY`). For a workflow you share, declare an input and let each person pass their own secret as `{ "$secret": "NAME" }` when they start or schedule it. Never write a marker in the definition: a marker anywhere in it (an input default, a step's configuration, the input of an `invoke_workflow` step, a value a step sets, the designer's JSON for a step's inputs) stops the publish (`SECRET_MARKER_IN_DEFINITION`), and the runner refuses to load such a version. A workflow you share can start only workflows you may start yourself.
+
+**For someone a workflow is shared with.** The workflow runs as you, but only with what its owner could do: it cannot read any secret of yours unless you pass it in as a marker, and the secret you pass reaches only the steps that read that input. A schedule you create on it runs the version it was created on (the newest at the time, unless you name one) and keeps running it when the owner publishes another; `pinnedVersion`, `latestVersion` and `newerVersionAvailable` on the schedule show when a newer one exists, and moving the schedule to it is an update you make. A manual start runs the newest version, and its result names the version that ran.
+
+**How a run is marked.** At start the runner records `__authority { shared, owners, starterSecrets, startedByRun }` in the instance data, beside `__identity` and `__origin`. `owners` are the user ids and client keys whose authority bounds the run; `starterSecrets` are the path and name of each marker in what the starter passed, taken from their payload before any input default the definition adds, and empty for a run another run started. The server writes it and nothing else does: start data goes under `inputs` (and the REST route drops the key), a code run's data is overwritten by the stamp, and steps and expressions are given `inputs`, `variables`, `env` and `stepResults`, never the instance data. The engine also binds a user-owned definition's owner into its steps when it builds the definition, so a run of it by anyone else is shared even if the record were missing. Each step gets the run's authority, frozen, as `runAuthority` on its context; `invoke_workflow` passes it to the workflow service, which checks the owners and has the runner stamp the child.
+
+**Limitations.**
+
+- No secret resolves in a run that a shared run started, by reference or by marker. A shared workflow that needs a secret in a child workflow cannot pass one on; the child has to be started by the person directly.
+- A marker resolves only at the exact place in the inputs where the person starting the run put it. A definition that reads it from somewhere else (an input default, a variable, a step output) gets no secret.
+- The rules bound what a shared run can start and read. They do not change who the run acts as: every step, in the shared workflow and in any platform workflow it starts, runs as the person who started it.
 
 ### Limits and audit
 

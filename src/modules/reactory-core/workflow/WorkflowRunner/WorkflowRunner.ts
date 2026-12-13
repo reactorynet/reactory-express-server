@@ -52,6 +52,7 @@ import { configureYamlFlowRuntime, type WorkflowIdentity } from '../YamlFlow/exe
 import { resolveIdentityOverride, userIdOf } from '../YamlFlow/execution/WorkflowIdentity';
 import { finalizeInstanceIfTerminal } from '../YamlFlow/execution/YamlStepBody';
 import { buildRunIdentity, resolveCodeRunOverride, resolveRunOrigin, runTenantId, stampRunData, RUN_ORIGIN_KEY, type IWorkflowRunOrigin } from './runStamp';
+import { buildRunAuthority, definitionOwnerOf, RUN_AUTHORITY_KEY } from '../YamlFlow/execution/RunAuthority';
 import { busStartTarget } from './busStart';
 import { matchesStartId, workflowNotRegisteredError } from '../../services/Workflow/workflowAccess';
 import {
@@ -306,6 +307,15 @@ let fatalHandlerOwner: WorkflowRunner | null = null;
 /**
  * Workflow runner is a singleton class that manages the workflow engine and the workflow host.
  */
+/** Options for a start that the server alone sets. */
+export interface IWorkflowStartOptions {
+  /**
+   * For a start by another run (`invoke_workflow`): that run's authority, as the
+   * engine gave it to the step. A shared parent makes the child a shared run.
+   */
+  parentAuthority?: unknown;
+}
+
 export class WorkflowRunner {  
   private persistence: IPersistenceProvider | null = null;
   private redis: Redis | null = null;
@@ -1237,6 +1247,7 @@ export class WorkflowRunner {
     context?: Reactory.Server.IReactoryContext,
     identity?: WorkflowIdentity,
     origin?: IWorkflowRunOrigin,
+    options?: IWorkflowStartOptions,
   ): Promise<any> {
     // Check if this is a YAML workflow. A user-owned entry matches its full
     // id only, and a disabled or deleted one cannot be started.
@@ -1246,14 +1257,21 @@ export class WorkflowRunner {
     }
 
     if (workflow?.workflowType === 'YAML') {
-      return this.startYamlWorkflow(workflow, data, context, identity, origin);
+      return this.startYamlWorkflow(workflow, data, context, identity, origin, options);
     }
 
     // Identity, origin and tenant, stamped the same way as for YAML runs
     // (see runStamp.ts).
     const runOrigin = resolveRunOrigin(origin, { context, data });
     const runIdentity = buildRunIdentity(context || this.context, await resolveCodeRunOverride(identity));
-    const { data: runData } = stampRunData(data, runIdentity, runOrigin);
+    const runAuthority = buildRunAuthority({
+      workflow,
+      identityUserId: runIdentity.userId,
+      originKind: runOrigin.kind,
+      parent: options?.parentAuthority,
+      payload: data,
+    });
+    const { data: runData } = stampRunData(data, runIdentity, runOrigin, runAuthority);
     const tenantId = runTenantId(runIdentity);
 
     const errorContext: IErrorContext = {
@@ -1344,7 +1362,9 @@ export class WorkflowRunner {
       return;
     }
     // User-owned definitions build restricted; everything else as before.
-    const WorkflowClass = buildYamlWorkflowClass(definition, workflowBuildTier(workflow));
+    // A user-owned definition's owner is bound into its steps as well, so a run
+    // of it by anyone else is a shared run whatever its data says (RunAuthority.ts).
+    const WorkflowClass = buildYamlWorkflowClass(definition, workflowBuildTier(workflow), definitionOwnerOf(workflow));
     host.registerWorkflow(WorkflowClass as any);
     this.registeredYamlIds.add(engineId);
     logger.debug(`Bridged YAML workflow ${engineId} onto the workflow-es host`);
@@ -1406,6 +1426,7 @@ export class WorkflowRunner {
     context?: Reactory.Server.IReactoryContext,
     identityOverride?: WorkflowIdentity,
     origin?: IWorkflowRunOrigin,
+    options?: IWorkflowStartOptions,
   ): Promise<string> {
     if (!this.state.host) {
       throw new Error('Workflow host not initialized');
@@ -1433,6 +1454,16 @@ export class WorkflowRunner {
     tdata[RUN_ORIGIN_KEY] = resolveRunOrigin(origin, { context, data });
     // A user-owned definition runs as a user, in its own client.
     assertUserWorkflowRunIdentity(workflow, tdata.__identity);
+    // Whether this is a shared run, whose authority bounds it, and which secret
+    // markers the starter passed (from their payload, before any default the
+    // definition adds). Written by the server only; see RunAuthority.ts.
+    tdata[RUN_AUTHORITY_KEY] = buildRunAuthority({
+      workflow,
+      identityUserId: tdata.__identity?.userId,
+      originKind: tdata[RUN_ORIGIN_KEY].kind,
+      parent: options?.parentAuthority,
+      payload,
+    });
     // The engine tenant is the client the run belongs to (see runStamp.ts).
     const tenantId = runTenantId(tdata.__identity);
 

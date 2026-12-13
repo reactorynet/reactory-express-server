@@ -144,7 +144,7 @@ describe('collectStepSecretReferences', () => {
 
   it('is empty for a step with no references', () => {
     expect(collectStepSecretReferences({ id: 'log', type: 'log', config: { message: 'hi ${input.name}' } }, { name: 'x' }))
-      .toEqual({ templateNames: [], inputNames: [], names: [], malformed: [] });
+      .toEqual({ templateNames: [], inputNames: [], inputMarkers: [], names: [], malformed: [] });
   });
 });
 

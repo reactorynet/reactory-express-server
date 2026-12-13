@@ -127,6 +127,9 @@ import { IWorkflowInstance, IWorkflowLifecycleStats, WorkflowStatus, WorkflowPri
 import { RUN_CONTROL, RUN_READ, WorkflowRunAccess, emptyHistoryPage, runNotFound } from './runAccess';
 import { taskEventTenant } from './taskEventTenant';
 import type { IWorkflowRunOrigin } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/runStamp';
+import { normaliseRunAuthority } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/execution/RunAuthority';
+import { assertOwnersMayStart } from './sharedRunStarts';
+import { assertMayMoveScheduleVersion, pinnedScheduleVersion, scheduleVersionFields } from './scheduleVersions';
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
 import { IScheduledWorkflow, ISchedulerStats } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
@@ -1500,11 +1503,17 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
    * @param options.origin How the run was started, for server callers that know
    *   better than `manual` (another workflow passes `{ kind: 'workflow',
    *   parentInstanceId }`). The run's identity is always this service's context.
+   * @param options.parentAuthority For a start by another run: that run's
+   *   authority, as the engine gave it to the step. When it is a shared run,
+   *   every owner whose authority bounds it must also be allowed to start the
+   *   workflow (`sharedRunStarts.ts`), and the new run is a shared run too.
+   *
+   * The result names the version that was started.
    */
   async startWorkflow(
     workflowId: string,
     input?: IWorkflowExecutionInput,
-    options?: { origin?: IWorkflowRunOrigin },
+    options?: { origin?: IWorkflowRunOrigin; parentAuthority?: unknown },
   ): Promise<IWorkflowInstance> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
@@ -1516,16 +1525,32 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
       // The caller must be allowed to start the workflow the runner will start.
       await this.assertMayStart(workflowRunner, workflowId, version);
+
+      // A start by a shared run is bounded by the owners whose workflows it runs.
+      const target = findStartTarget((workflowRunner?.getRegisteredWorkflows() || []) as any[], workflowId);
+      const parentAuthority = normaliseRunAuthority(options?.parentAuthority);
+      if (parentAuthority?.shared) {
+        const access = this.getWorkflowAccess();
+        await assertOwnersMayStart({
+          workflowId,
+          resource: target ? workflowAccessResource(target) : unregisteredWorkflowResource(workflowId),
+          owners: parentAuthority.owners,
+          mayExecute: (resource, principal) => access.can('execute', resource, principal),
+        });
+      }
+      // The version that runs: the registered entry the runner starts for this id.
+      const startedVersion = target?.version ? String(target.version) : version;
     
       // Pass the full workflow ID (with namespace) to the runner
-      const instanceId = await workflowRunner?.startWorkflow(
-        workflowId, version, input, this.context, undefined, options?.origin ?? { kind: 'manual' },
-      );
+      const origin = options?.origin ?? { kind: 'manual' as const };
+      const instanceId = parentAuthority?.shared
+        ? await workflowRunner?.startWorkflow(workflowId, version, input, this.context, undefined, origin, { parentAuthority })
+        : await workflowRunner?.startWorkflow(workflowId, version, input, this.context, undefined, origin);
 
       // Try the lifecycle manager first — populated for YAML workflows.
       const lmInstance = workflowRunner?.getWorkflowInstance(instanceId);
       if (lmInstance) {
-        return lmInstance;
+        return { ...lmInstance, version: startedVersion } as IWorkflowInstance;
       }
 
       // For workflow-es engine instances the LifecycleManager is never informed,
@@ -1533,7 +1558,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       return {
         id: instanceId,
         workflowId,
-        version,
+        version: startedVersion,
         status: WorkflowStatus.RUNNING,
         priority: WorkflowPriority.NORMAL,
         startedAt: new Date(),
@@ -2480,10 +2505,23 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     throw new InsufficientPermissions('Only workflow administrators change platform schedules', { scheduleId });
   }
 
-  /** A schedule as the API returns it: flattened, with what it says about ownership. */
+  /**
+   * A schedule as the API returns it: flattened, with what it says about
+   * ownership and about the version of the workflow it runs.
+   */
   private async presentSchedule(entry: any): Promise<any> {
     const principal = await this.getWorkflowAccess().getPrincipal();
-    return { ...this.flattenScheduledWorkflow(entry), ...ownershipFields(entry, principal.userId) };
+    let registered: any[] = [];
+    try {
+      registered = ((await this.getWorkflowRunner())?.getRegisteredWorkflows() || []) as any[];
+    } catch {
+      registered = [];
+    }
+    return {
+      ...this.flattenScheduledWorkflow(entry),
+      ...ownershipFields(entry, principal.userId),
+      ...scheduleVersionFields(entry, registered),
+    };
   }
 
   async createWorkflowSchedule(config: IScheduleConfigInput): Promise<any> {
@@ -2539,6 +2577,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
     const target = personalScheduleTarget(config.workflow);
     const workflow = await this.scheduleTargetFor(runner, target, principal);
+    // On someone else's user-owned workflow, the schedule keeps the version it
+    // was made on (the newest, when none is named) until its owner moves it.
+    const version = pinnedScheduleVersion(target.version, workflow, principal.userId);
+    if (version) target.version = version;
     const timing = config.schedule || ({} as IScheduleConfigInput['schedule']);
     this.assertCron(timing.cron);
 
@@ -2721,6 +2763,22 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         ? { nameSpace: changes.workflow.nameSpace as string, name: changes.workflow.name as string, ...(changes.workflow.version ? { version: changes.workflow.version } : {}) }
         : { nameSpace: config.workflow.nameSpace, name: config.workflow.name, ...(config.workflow.version ? { version: config.workflow.version } : {}) };
       const workflow = await this.scheduleTargetFor(runner, target, owner.principal);
+
+      // A schedule on someone else's user-owned workflow stays pinned: a change
+      // that names the workflow without a version pins the version found for
+      // it, and only the schedule's owner moves it to another version.
+      if (changes.workflow) {
+        const version = pinnedScheduleVersion(changes.workflow.version, workflow, ownerId);
+        if (version) changes.workflow.version = version;
+      }
+      assertMayMoveScheduleVersion({
+        workflow,
+        scheduleOwnerId: ownerId,
+        callerId: caller.userId,
+        current: config.workflow?.version || null,
+        next: changes.workflow ? (changes.workflow.version || null) : (config.workflow?.version || null),
+        scheduleId,
+      });
 
       const properties = changes.properties !== undefined ? changes.properties : config.properties;
       const secretRefs = scheduleSecretNames(properties);

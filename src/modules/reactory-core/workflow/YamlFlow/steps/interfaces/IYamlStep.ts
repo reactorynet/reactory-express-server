@@ -12,6 +12,7 @@
 import Reactory from '@reactorynet/reactory-core';
 import type { StepTrustLevel, WorkflowTrustTier } from '../../types/StepTrust';
 import type { StepSecretValues } from '../../secrets/StepSecrets';
+import type { StepRunAuthority } from '../../execution/RunAuthority';
 
 // Re-export from shared types — all existing imports continue to work
 export type StepExecutionContext = Reactory.Workflow.IStepExecutionContext & {
@@ -36,6 +37,11 @@ export type StepExecutionContext = Reactory.Workflow.IStepExecutionContext & {
    * data; BaseYamlStep reads it when a template names a secret.
    */
   secrets?: StepSecretValues;
+  /**
+   * Whether the run is a shared run and whose authority bounds it, set by the
+   * engine adapter from the server-written run record. Read-only.
+   */
+  runAuthority?: StepRunAuthority;
 };
 export type ValidationResult = Reactory.Workflow.IStepValidationResult;
 export type IYamlStep = Reactory.Workflow.IYamlStep;

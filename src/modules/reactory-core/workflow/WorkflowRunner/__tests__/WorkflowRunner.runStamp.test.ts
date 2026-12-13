@@ -182,6 +182,7 @@ describe('WorkflowRunner — identity, origin and tenant on every start', () => 
         payload: 42,
         __identity: { userId: ALICE._id, userEmail: ALICE.email, partnerKey: 'tenant-a' },
         __origin: { kind: 'manual' },
+        __authority: { shared: false, owners: [], starterSecrets: [], startedByRun: false },
       });
       expect(tenantId).toBe('tenant-a');
     });

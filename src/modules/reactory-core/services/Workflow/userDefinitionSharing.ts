@@ -25,6 +25,10 @@
  * them, a team whose members include them. A workflow administrator of the
  * client may name any in the client.
  *
+ * Such an owner may name a role only together with an organisation or business
+ * unit, so the role narrows that group and never opens the workflow to
+ * everyone in the client who holds it. Workflow administrators are not limited.
+ *
  * Every problem is reported at once. The messages say "not found in this
  * client" whether an id names nothing or something in another client.
  */
@@ -224,6 +228,15 @@ export async function checkWorkflowSharing(
   roles.forEach((role) => {
     if (!clientRoles.has(role)) problems.push(`role ${role} is not a role of this client`);
   });
+  // A role narrows a group; it never opens a workflow to everyone in the client
+  // who holds it. So an owner who does not administer workflows names a role
+  // only together with an organisation or business unit (which must be theirs).
+  if (!isWorkflowAdmin && roles.length > 0 && organizations.length + businessUnits.length === 0) {
+    problems.push(
+      'a role can be named only together with an organisation or business unit you belong to, ' +
+      'so that it narrows that group rather than sharing with everyone in the client who holds the role',
+    );
+  }
 
   const organizationIds = wellFormed('organisation', organizations);
   const businessUnitIds = wellFormed('business unit', businessUnits);

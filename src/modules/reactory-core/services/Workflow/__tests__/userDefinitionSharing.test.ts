@@ -183,6 +183,28 @@ describe('checkWorkflowSharing', () => {
     })).resolves.toMatchObject({ organizations: [ID.otherOrg, ID.publicOrg], businessUnits: [ID.otherUnit], teams: [ID.otherTeam] });
   });
 
+  describe('a role, for an owner who is not a workflow administrator', () => {
+    it('is refused alone, or with only teams and people, so it never opens a workflow to the whole client', async () => {
+      for (const access of [
+        { visibility: 'SHARED', roles: ['REPORTER'] },
+        { visibility: 'SHARED', roles: ['REPORTER'], teams: [ID.myTeam], users: [ID.colleague] },
+      ]) {
+        expect(await refusal(asOwner(access))).toMatch(/a role can be named only together with an organisation or business unit you belong to/);
+      }
+    });
+
+    it('is accepted with their own business unit, or their own organisation', async () => {
+      await expect(asOwner({ visibility: 'SHARED', roles: ['REPORTER'], businessUnits: [ID.myUnit] }))
+        .resolves.toMatchObject({ roles: ['REPORTER'], businessUnits: [ID.myUnit] });
+      await expect(asOwner({ visibility: 'SHARED', roles: ['REPORTER'], organizations: [ID.myOrg] }))
+        .resolves.toMatchObject({ roles: ['REPORTER'], organizations: [ID.myOrg] });
+    });
+
+    it('is not limited for a workflow administrator', async () => {
+      await expect(asAdmin({ visibility: 'SHARED', roles: ['REPORTER'] })).resolves.toMatchObject({ roles: ['REPORTER'], organizations: [], businessUnits: [] });
+    });
+  });
+
   it('reports every problem at once', async () => {
     const message = await refusal(asOwner({
       visibility: 'SHARED', roles: ['NOPE'], teams: [ID.otherTeam, ID.foreignTeam], users: [ID.foreignUser],

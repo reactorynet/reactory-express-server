@@ -8,6 +8,9 @@
  *   `runAs`) or wholly from the start context, never a mix of the two. The
  *   client key is the override's, else the start context's.
  * - `__origin { kind, scheduleId?, parentInstanceId? }`: how it was started.
+ * - `__authority { shared, owners, starterSecrets, startedByRun }`: whether
+ *   it is a shared run, and whose authority bounds it
+ *   (`YamlFlow/execution/RunAuthority.ts`).
  *
  * The engine's `tenantId` is the identity's client key, for both kinds of
  * workflow. Event subscriptions are matched by tenant, so whoever publishes an
@@ -23,12 +26,16 @@ import type Reactory from '@reactorynet/reactory-core';
 import type { WorkflowIdentity } from '../YamlFlow/execution/YamlFlowRuntime';
 import { resolveIdentityOverride, userIdOf } from '../YamlFlow/execution/WorkflowIdentity';
 import logger from '../../../../logging';
+import { RUN_AUTHORITY_KEY as AUTHORITY_KEY, type IWorkflowRunAuthority } from '../YamlFlow/execution/RunAuthority';
 
 /** Key of the identity in the engine instance data. */
 export const RUN_IDENTITY_KEY = '__identity';
 
 /** Key of the origin in the engine instance data. */
 export const RUN_ORIGIN_KEY = '__origin';
+
+/** Key of the authority in the engine instance data. */
+export { RUN_AUTHORITY_KEY } from '../YamlFlow/execution/RunAuthority';
 
 /**
  * How a run was started.
@@ -172,13 +179,17 @@ export function stampRunData(
   data: unknown,
   identity: IWorkflowRunIdentity,
   origin: IWorkflowRunOrigin,
+  authority?: IWorkflowRunAuthority,
 ): { data: any; stamped: boolean } {
+  const stamp: Record<string, any> = { [RUN_IDENTITY_KEY]: { ...identity }, [RUN_ORIGIN_KEY]: { ...origin } };
+  if (authority) stamp[AUTHORITY_KEY] = authority;
   if (data === null || data === undefined) {
-    return { data: { [RUN_IDENTITY_KEY]: { ...identity }, [RUN_ORIGIN_KEY]: { ...origin } }, stamped: true };
+    return { data: stamp, stamped: true };
   }
   if (!isPlainObject(data)) return { data, stamped: false };
-  return {
-    data: { ...data, [RUN_IDENTITY_KEY]: { ...identity }, [RUN_ORIGIN_KEY]: { ...origin } },
-    stamped: true,
-  };
+  // A key of the start data with a stamp's name never survives: the stamp
+  // replaces it, and a code run without an authority loses one it was given.
+  const copy: Record<string, any> = { ...data };
+  delete copy[AUTHORITY_KEY];
+  return { data: { ...copy, ...stamp }, stamped: true };
 }

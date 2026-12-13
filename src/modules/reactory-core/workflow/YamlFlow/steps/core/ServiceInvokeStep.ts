@@ -9,14 +9,17 @@
  *
  * In a restricted (user-authored) run, only methods on the allowlist in
  * policy/ServiceInvokeAllowlist.ts may be called; any other call fails the step
- * before the service is looked up.
+ * before the service is looked up. In a shared run (execution/RunAuthority.ts),
+ * of either tier, only methods allowed with `sharedRuns: true` may be called.
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
 import {
   ServiceMethodNotAllowedError,
+  ServiceMethodNotAllowedInSharedRunError,
   isServiceMethodAllowedForRestrictedWorkflows,
+  isServiceMethodAllowedInSharedRuns,
 } from '../../policy/ServiceInvokeAllowlist';
 
 export class ServiceInvokeStep extends BaseYamlStep {
@@ -46,6 +49,17 @@ export class ServiceInvokeStep extends BaseYamlStep {
       !isServiceMethodAllowedForRestrictedWorkflows(resolvedService, resolvedMethod)
     ) {
       const refusal = new ServiceMethodNotAllowedError(String(resolvedService), String(resolvedMethod));
+      context.logger.error(refusal.message);
+      return {
+        success: false,
+        error: refusal.message,
+        outputs: {},
+        metadata: { service: resolvedService, method: resolvedMethod, code: refusal.code }
+      };
+    }
+
+    if (context.runAuthority?.shared && !isServiceMethodAllowedInSharedRuns(resolvedService, resolvedMethod)) {
+      const refusal = new ServiceMethodNotAllowedInSharedRunError(String(resolvedService), String(resolvedMethod));
       context.logger.error(refusal.message);
       return {
         success: false,
