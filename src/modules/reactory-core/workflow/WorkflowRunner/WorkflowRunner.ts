@@ -18,6 +18,10 @@ import Redis from 'ioredis';
 import { isArray } from 'lodash';
 import moment from 'moment';
 import amq from '../../../../amq';
+import { announceRunFinished, announceRunStarted } from '../../activity';
+
+/** Engine statuses that end a run as failed: Terminated (3) and DeadLettered (4). */
+const ENGINE_FAILED_STATUSES = new Set([3, 4]);
 import reactoryModules from '../../..';
 import logger from '../../../../logging';
 import { IScheduleConfig, WorkflowScheduler } from '../Scheduler/Scheduler';
@@ -1412,7 +1416,9 @@ export class WorkflowRunner {
         const finalized = await finalizeInstanceIfTerminal(this.persistence, instanceId);
         if (finalized) {
           this.yamlFinalizeWatch.delete(instanceId);
+          const tracked = this.inFlightInstances.get(instanceId);
           this.inFlightInstances.delete(instanceId);
+          void this.announceFinished(instanceId, tracked?.workflowId);
           // A terminated publish-path run that reported a worktree gets a salvage
           // record, so its work is recoverable instead of silently discarded.
           try {
@@ -1439,11 +1445,23 @@ export class WorkflowRunner {
    * removed from the registry promptly instead of lingering until the process
    * exits. That was the gap that let a deploy rewrite finished runs as SHUTDOWN.
    */
+  /** Tell live-activity listeners how a run ended (never throws). */
+  private async announceFinished(instanceId: string, workflowId?: string): Promise<void> {
+    try {
+      const instance = this.persistence ? await this.persistence.getWorkflowInstance(instanceId) : null;
+      const failed = ENGINE_FAILED_STATUSES.has(instance?.status);
+      announceRunFinished(instanceId, workflowId ?? instance?.workflowDefinitionId ?? '', failed ? 'failed' : 'complete');
+    } catch {
+      /* activity is a side channel */
+    }
+  }
+
   private trackInFlightInstance(instanceId: string, workflowId: string): void {
     if (!instanceId) return;
     try {
       this.inFlightInstances.set(instanceId, { workflowId, startedAt: new Date() });
       this.scheduleYamlFinalize(instanceId);
+      announceRunStarted(instanceId, workflowId);
     } catch {
       /* bookkeeping must never break a workflow start */
     }
@@ -1544,7 +1562,9 @@ export class WorkflowRunner {
           const instanceId = event.workflowId;
           if (!instanceId) return;
 
+          const tracked = this.inFlightInstances.get(instanceId);
           this.inFlightInstances.delete(instanceId);
+          announceRunFinished(instanceId, tracked?.workflowId ?? '', 'failed');
           const { code, message } = classifyDeadLetterReason(event.reason, event.errorMessage);
 
           void this.terminationRecorder
