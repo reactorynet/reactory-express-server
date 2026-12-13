@@ -26,6 +26,7 @@ import {
 import {
   allowServiceMethodForRestrictedWorkflows,
   isServiceMethodAllowedForRestrictedWorkflows,
+  isServiceMethodAllowedInSharedRuns,
   listServiceMethodsAllowedForRestrictedWorkflows,
   revokeServiceMethodForRestrictedWorkflows,
 } from '../../policy/ServiceInvokeAllowlist';
@@ -223,6 +224,41 @@ describe('service_invoke', () => {
     expect(() => allowServiceMethodForRestrictedWorkflows(SERVICE, '__proto__')).toThrow(/is not a method name that can be allowed/);
     expect(() => allowServiceMethodForRestrictedWorkflows(SERVICE, 'a.b')).toThrow(/is not a method name that can be allowed/);
     expect(isServiceMethodAllowedForRestrictedWorkflows(SERVICE, 'constructor')).toBe(false);
+  });
+
+  describe('in a shared run', () => {
+    const shared = (tier: WorkflowTrustTier | undefined) => {
+      const context = makeContext(tier, reactoryContext);
+      Object.defineProperty(context, 'runAuthority', {
+        value: Object.freeze({ shared: true, owners: [], starterSecrets: [], startedByRun: false }),
+      });
+      return context;
+    };
+
+    it('an allowed method is not open to shared runs unless its entry says so', async () => {
+      allowServiceMethodForRestrictedWorkflows(SERVICE, 'describe');
+      expect(isServiceMethodAllowedInSharedRuns(SERVICE, 'describe')).toBe(false);
+      const step = new ServiceInvokeStep('svc', { service: SERVICE, method: 'describe', params: { id: 'w1' } });
+      const result = await step.execute(shared('restricted'));
+      expect(result.success).toBe(false);
+      expect(result.metadata).toMatchObject({ code: 'SERVICE_METHOD_NOT_ALLOWED_IN_SHARED_RUN' });
+      expect(getService).not.toHaveBeenCalled();
+    });
+
+    it('a method allowed for shared runs may be called, in either tier', async () => {
+      allowServiceMethodForRestrictedWorkflows(SERVICE, 'describe', { sharedRuns: true });
+      expect(isServiceMethodAllowedInSharedRuns(SERVICE, 'describe')).toBe(true);
+      const step = new ServiceInvokeStep('svc', { service: SERVICE, method: 'describe', params: { id: 'w1' } });
+      expect((await step.execute(shared('restricted'))).success).toBe(true);
+      expect((await step.execute(shared('trusted'))).success).toBe(true);
+    });
+
+    it('a trusted shared run may not call an unlisted method', async () => {
+      const step = new ServiceInvokeStep('svc', { service: SERVICE, method: 'destroy' });
+      const result = await step.execute(shared('trusted'));
+      expect(result.success).toBe(false);
+      expect(widgetService.destroy).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -94,6 +94,30 @@ export function forEachSecretMarker(value: unknown, visit: (marker: SecretMarker
   walk(value);
 }
 
+/**
+ * Visit every marker inside a value with its path: `basePath` followed by the
+ * keys from the value down to the marker (array indices as text).
+ */
+export function forEachSecretMarkerAt(
+  value: unknown,
+  basePath: string[],
+  visit: (marker: SecretMarker, path: string[]) => void,
+): void {
+  const seen = new Set<object>();
+  const walk = (node: unknown, path: string[]): void => {
+    if (!node || typeof node !== 'object' || seen.has(node as object)) return;
+    if (isSecretMarker(node)) {
+      visit(node, path);
+      return;
+    }
+    seen.add(node as object);
+    if (Array.isArray(node)) node.forEach((item, index) => walk(item, [...path, String(index)]));
+    else if (isPlainObject(node)) Object.entries(node).forEach(([key, item]) => walk(item, [...path, key]));
+    seen.delete(node as object);
+  };
+  walk(value, basePath);
+}
+
 /** Whether a value is, or contains, a secret marker. */
 export function containsSecretMarker(value: unknown): boolean {
   let found = false;
@@ -226,6 +250,8 @@ export interface StepSecretReferences {
   templateNames: string[];
   /** Names from markers the step's input reads reach. */
   inputNames: string[];
+  /** Each well-formed marker the step's input reads reach, with its path in the run's inputs. */
+  inputMarkers: Array<{ path: string[]; name: string }>;
   /** Every distinct name the step needs, templates first. */
   names: string[];
   /** Malformed references: template parts, and markers without a valid name. */
@@ -243,15 +269,20 @@ export function collectStepSecretReferences(
 ): StepSecretReferences {
   const scan = scanStepTemplates(step);
   const inputNames: string[] = [];
+  const inputMarkers: Array<{ path: string[]; name: string }> = [];
   const malformed = [...scan.malformed];
   for (const path of scan.inputPaths) {
-    forEachSecretMarker(readInputPath(inputs, path), (marker) => {
+    forEachSecretMarkerAt(readInputPath(inputs, path), path.split('.'), (marker, at) => {
       const name = secretMarkerName(marker);
-      if (name) pushUnique(inputNames, name);
-      else pushUnique(malformed, `input.${path}`);
+      if (name) {
+        pushUnique(inputNames, name);
+        if (!inputMarkers.some((known) => known.name === name && known.path.join('\u0000') === at.join('\u0000'))) {
+          inputMarkers.push({ path: at, name });
+        }
+      } else pushUnique(malformed, `input.${path}`);
     });
   }
   const names = [...scan.names];
   inputNames.forEach((name) => pushUnique(names, name));
-  return { templateNames: scan.names, inputNames, names, malformed };
+  return { templateNames: scan.names, inputNames, inputMarkers, names, malformed };
 }

@@ -17,12 +17,17 @@
  *    user-owned workflow (or the pinned version of one) that was disabled or
  *    deleted after this server registered it counts as one the owner may no
  *    longer run;
- * 4. for an owner who does not administer workflows in the client, the client's
+ * 4. a schedule on a user-owned workflow that belongs to someone other than
+ *    the schedule's owner names the version it runs. Such a schedule is stored
+ *    pinned (`services/Workflow/scheduleVersions.ts`); one without a version
+ *    (made before that rule) would follow whatever its author publishes next,
+ *    so it is disabled instead of run;
+ * 5. for an owner who does not administer workflows in the client, the client's
  *    limits (`scheduleLimits.ts`) allow it: the previous firing was at least the
  *    minimum interval ago, and fewer runs of this schedule are in progress than
  *    the concurrency limit.
  *
- * A failure of 1, 2 or 3 disables the schedule with the reason (`disable:
+ * A failure of 1, 2, 3 or 4 disables the schedule with the reason (`disable:
  * true`): nothing runs, there is no fallback to another identity, and the
  * scheduler notifies the owner (`scheduleNotices.ts`). A lookup that fails
  * (the database is unreachable), a workflow that is not registered on this
@@ -35,6 +40,7 @@ import { readClientScheduleLimits } from './scheduleLimits';
 import { WorkflowAccessService } from '../access/WorkflowAccessService';
 import type { IWorkflowAccessResource, IWorkflowPrincipal } from '../access/types';
 import { isRetiredWorkflowEntry } from '../definitions/userWorkflowEntry';
+import { isSharedFor } from '../YamlFlow/execution/RunAuthority';
 import {
   isHiddenWorkflow,
   workflowAccessResource,
@@ -129,6 +135,12 @@ export async function checkScheduleMayFire(
   const mayExecute = !isHiddenWorkflow(workflow)
     && await dependencies.mayExecute(workflowAccessResource(workflow), owner.principal);
   if (!mayExecute) return disable(`The owner may no longer run workflow ${workflowLabel}`);
+  if (!input.workflow.version && isSharedFor(workflow, ownerId)) {
+    return disable(
+      `Workflow ${workflowLabel} belongs to someone else and this schedule names no version of it; ` +
+      'its owner has to choose the version it runs before it can fire again',
+    );
+  }
 
   if (owner.isWorkflowAdmin) return ALLOW;
 

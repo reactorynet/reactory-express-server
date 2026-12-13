@@ -720,6 +720,16 @@ type WorkflowSchedule {
   secretNames: [String!]
   """Why the system disabled the schedule, when it did. Cleared when it is enabled again."""
   disabledReason: String
+  """
+  The version of the workflow the schedule runs; null when it follows the
+  newest. A personal schedule on a workflow that belongs to someone else is
+  always pinned, and keeps its version when the author publishes another.
+  """
+  pinnedVersion: String
+  """The newest registered version of the workflow the schedule runs."""
+  latestVersion: String
+  """Whether the workflow has a registered version newer than the pinned one."""
+  newerVersionAvailable: Boolean
 }
 
 type WorkflowReference {

@@ -12,6 +12,10 @@
  * Saving keeps the draft whatever the result, so an author never loses work,
  * and returns the problems. Publishing is refused while any problem remains.
  *
+ * Warnings never stop a publish. Besides the parser's own, each
+ * `${secrets.NAME}` reference is a warning: it resolves only in runs the owner
+ * starts (`findOwnerOnlySecretReferences`).
+ *
  * The result also carries what a saved draft records from its YAML: the
  * secrets the definition declares (`secrets:`), which nobody sets directly.
  */
@@ -19,6 +23,10 @@ import YAML from 'yaml';
 import { YamlFlowParser } from '../YamlFlow/YamlFlowParser';
 import type { WorkflowSecretDeclaration } from '../YamlFlow/types/WorkflowDefinition';
 import { childStepLists } from '../YamlFlow/validators/StepTrustValidator';
+import {
+  SECRET_REFERENCE_OWNER_ONLY_CODE,
+  findOwnerOnlySecretReferences,
+} from '../YamlFlow/validators/SharedRunSecretValidator';
 import type { IWorkflowSecretRequirement } from '../../models/WorkflowDefinition';
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
 import {
@@ -147,6 +155,14 @@ export function checkWorkflowDraft(input: IDraftCheckInput): IDraftCheckResult {
   try {
     const parsed = new YamlFlowParser().parseFromString(stamped);
     (parsed.warnings || []).forEach((warning) => warnings.push(toProblem(warning, 'WARNING')));
+    if (parsed.workflow) {
+      findOwnerOnlySecretReferences(parsed.workflow).forEach((finding) => warnings.push({
+        code: SECRET_REFERENCE_OWNER_ONLY_CODE,
+        message: finding.message,
+        path: finding.path,
+        stepId: finding.stepId,
+      }));
+    }
   } catch {
     // The validation below reports a definition the parser cannot read.
   }

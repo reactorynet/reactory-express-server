@@ -89,6 +89,60 @@ describe('checkWorkflowDraft', () => {
     }));
   });
 
+  describe('secrets and the people a workflow is shared with (WP-35)', () => {
+    const call = (header: string, extra = '') => `${extra}steps:
+  - id: send
+    type: api_call
+    config:
+      url: https://api.example.com/hook
+      method: POST
+      headers:
+        X-Api-Token: ${header}
+`;
+
+    it.each([
+      ['an input default', `inputs:\n  token:\n    type: object\n    default:\n      $secret: svc.token\n`, '\${input.token}', 'inputs.token.default'],
+    ])('stops a publish when a secret marker is written in %s', (_label, extra, header, path) => {
+      const result = check(call(header, extra));
+      expect(result.ok).toBe(false);
+      expect(result.problems).toEqual([expect.objectContaining({ code: 'SECRET_MARKER_IN_DEFINITION', path })]);
+    });
+
+    it('stops a publish when a secret marker is written in a step\'s configuration', () => {
+      const yaml = `steps:
+  - id: keep
+    type: set_variable
+    config:
+      action: set
+      key: token
+      value:
+        $secret: svc.token
+`;
+      expect(check(yaml).problems).toEqual([expect.objectContaining({
+        code: 'SECRET_MARKER_IN_DEFINITION', stepId: 'keep', path: 'steps[keep].config.value',
+      })]);
+    });
+
+    it('finds a marker in the JSON text the designer stores for a step\'s inputs', () => {
+      const yaml = `steps:
+  - id: launch
+    type: invoke_workflow
+    inputs: '{"workflowId":"test.Open@1.0.0","input":{"token":{"$secret":"svc.token"}}}'
+`;
+      expect(check(yaml).problems).toEqual([expect.objectContaining({ code: 'SECRET_MARKER_IN_DEFINITION', stepId: 'launch' })]);
+    });
+
+    it('warns, without stopping a publish, that a written reference resolves only for the owner', () => {
+      const result = check(call('\${secrets.svc.token}', 'secrets:\n  - name: svc.token\n'));
+      expect(result.ok).toBe(true);
+      expect(result.warnings).toContainEqual(expect.objectContaining({
+        code: 'SECRET_REFERENCE_OWNER_ONLY',
+        stepId: 'send',
+        message: expect.stringMatching(/resolves only in runs you start yourself/),
+      }));
+    });
+  });
+
   it('reads the declared secrets from the YAML', () => {
     expect(declaredSecrets({ secrets: [
       { name: 'a.token', description: 'A' },

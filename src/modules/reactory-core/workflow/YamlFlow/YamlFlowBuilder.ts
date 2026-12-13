@@ -66,6 +66,7 @@ import {
   restrictedWhileCeiling,
 } from './execution/ExpressionGuard';
 import { makeLogger } from './execution/YamlStepBody';
+import type { IDefinitionOwner } from './execution/RunAuthority';
 import {
   assertNoWaitEventTimeouts,
   findWaitEventTimeoutViolations,
@@ -80,6 +81,8 @@ interface ScopeOpts {
   indexVariable?: string;
   /** Trust tier of the definition being built; inherited by every nested scope. */
   tier: WorkflowTrustTier;
+  /** Owner of a user-owned definition; inherited by every nested scope. */
+  owner?: IDefinitionOwner | null;
 }
 
 /** Step types the builder interprets structurally rather than executing as leaves. */
@@ -369,6 +372,9 @@ function attachLeaf(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
       s.def = step;
       // Bound at build time; YamlStepBody refuses privileged steps when restricted.
       s.tier = opts.tier;
+      // Bound at build time too: a run of a user-owned definition by anyone but
+      // its owner is a shared run, whatever the instance data says.
+      if (opts.owner) s.definitionOwner = opts.owner;
       if (opts.itemVariable) s.itemVariable = opts.itemVariable;
       if (opts.indexVariable) s.indexVariable = opts.indexVariable;
     });
@@ -452,6 +458,7 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
         itemVariable: config.itemVariable || 'item',
         indexVariable: config.indexVariable,
         tier: opts.tier,
+        ...(opts.owner ? { owner: opts.owner } : {}),
       };
       const body = config.steps || [];
       if (restricted) {
@@ -592,6 +599,7 @@ export function buildYamlWorkflowClass(
     steps: AnyStep[];
   },
   tier?: WorkflowTrustTier,
+  owner?: IDefinitionOwner | null,
 ): { new (): WorkflowBase<YamlWorkflowData> & { trustTier: WorkflowTrustTier } } {
   const id = engineWorkflowId(def);
   const trustTier = normaliseWorkflowTier(tier);
@@ -611,6 +619,9 @@ export function buildYamlWorkflowClass(
   // engine cannot see. Together they mean an instance started on this YAML can never
   // resume against an edited copy published under the same version.
   const fingerprintSeed = yamlDefinitionFingerprintSeed(def);
+  const definitionOwner = owner && owner.ownerId && owner.clientKey
+    ? Object.freeze({ ownerId: String(owner.ownerId), clientKey: String(owner.clientKey) })
+    : null;
 
   return class GeneratedYamlWorkflow implements WorkflowBase<YamlWorkflowData> {
     public id: string = id;
@@ -623,7 +634,7 @@ export function buildYamlWorkflowClass(
     public trustTier: WorkflowTrustTier = trustTier;
 
     public build(builder: WorkflowBuilder<YamlWorkflowData>): void {
-      const chain = walk(steps, builder, { tier: trustTier });
+      const chain = walk(steps, builder, { tier: trustTier, ...(definitionOwner ? { owner: definitionOwner } : {}) });
       // Happy-path finalize: close the instance log manager once the top-level
       // sequence completes. The FAILURE path is handled out-of-graph by the
       // WorkflowRunner's terminal-status sweeper (a top-level saga would have

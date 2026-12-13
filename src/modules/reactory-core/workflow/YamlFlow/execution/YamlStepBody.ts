@@ -14,7 +14,10 @@
  *      mutations to TData.variables persist (passed by reference);
  *   5. resolves the keychain secrets the step refers to into a map on the step's
  *      context (never into TData), and afterwards redacts every resolved value
- *      from the step's outputs, metadata, errors, log lines and TData;
+ *      from the step's outputs, metadata, errors, log lines and TData. In a
+ *      shared run (`RunAuthority.ts`) only what the starter handed over
+ *      resolves, and the step is given the run's authority, read-only, so the
+ *      steps that start workflows or call services can apply it;
  *   6. honours an optional durable control directive on the result — a step may ask
  *      to suspend until an external event (`control.waitForEvent`) or to sleep and
  *      re-run (`control.sleep`), which is how module-contributed leaf steps get
@@ -32,6 +35,7 @@ import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './
 import { failStepForIdentity } from './WorkflowIdentity';
 import { refuseUntrustedStep } from './StepTrustGuard';
 import { resolveStepSecrets } from './StepSecretResolution';
+import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
 import { SecretRedactor, StepSecretValues } from '../secrets/StepSecrets';
 import type { WorkflowTrustTier } from '../types/StepTrust';
 import { StepCreationParams } from '../types/WorkflowDefinition';
@@ -464,6 +468,8 @@ export class YamlStepBody extends StepBody {
   public indexVariable?: string;
   /** Trust tier of the definition, bound by the builder (never from instance data). */
   public tier?: WorkflowTrustTier;
+  /** Owner of a user-owned definition, bound by the builder (never from instance data). */
+  public definitionOwner?: IDefinitionOwner | null;
 
   public async run(context: StepExecutionContext): Promise<ExecutionResult> {
     // LAST-ACTIVITY HEARTBEAT.
@@ -515,6 +521,9 @@ export class YamlStepBody extends StepBody {
       throw failStepForIdentity({ instance: context.workflow, data, step: def, error: err, logger });
     }
     const registry = getYamlStepRegistry();
+    // Whether this is a shared run, and whose authority bounds it: the run's
+    // record, and the owner bound into this step when the definition is user-owned.
+    const runAuthority = effectiveRunAuthority(data, this.definitionOwner, data.__identity?.userId);
 
     // Secret values the step resolves are redacted from everything it logs,
     // returns or leaves in TData. The step writes through `stepLogger`.
@@ -533,6 +542,7 @@ export class YamlStepBody extends StepBody {
         inputs: data.inputs,
         identity: data.__identity,
         reactoryContext,
+        authority: runAuthority,
         registry,
         purpose: {
           workflowId: data.__workflow?.id,
@@ -592,6 +602,15 @@ export class YamlStepBody extends StepBody {
             persistenceData: (context as any).persistenceData,
           },
         };
+
+        // The run's authority, for invoke_workflow and service_invoke. Frozen, and
+        // not enumerable, so a step that copies its context copies none of it.
+        Object.defineProperty(stepCtx, 'runAuthority', {
+          value: runAuthority,
+          enumerable: false,
+          writable: false,
+          configurable: false,
+        });
 
         // The resolved secrets, for BaseYamlStep's template resolution. Not
         // enumerable, and StepSecretValues serialises to {}, so the values cannot

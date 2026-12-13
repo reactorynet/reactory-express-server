@@ -19,10 +19,15 @@
  *   instanceId  — the child workflow instance id
  *   status      — the child's status label (RUNNING when not awaited)
  *   data        — the child's workflow data (only when waitForCompletion completes)
+ *
+ * In a shared run (execution/RunAuthority.ts) the child is a shared run too,
+ * and the workflow service starts it only when every owner whose authority
+ * bounds this run may start it, as well as this run's user.
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
 import { StepExecutionContext, StepExecutionResult, ValidationResult } from '../interfaces/IYamlStep';
+import { parentAuthorityFor } from '../../execution/RunAuthority';
 
 const WORKFLOW_SERVICE_ID = 'core.ReactoryWorkflowService@1.0.0';
 
@@ -78,10 +83,16 @@ export class InvokeWorkflowStep extends BaseYamlStep {
       // Recorded as started by this run, not as a manual start: the service
       // passes the origin to the runner, which stamps it on the child.
       const parentInstanceId = context.workflow?.instanceId || undefined;
+      // A shared run hands its authority to the child, so the service checks the
+      // owners that bound it and the child is stamped as a shared run.
+      const parentAuthority = parentAuthorityFor(context.runAuthority);
       const child = await workflowService.startWorkflow(
         workflowId,
         { input },
-        { origin: { kind: 'workflow', ...(parentInstanceId ? { parentInstanceId } : {}) } },
+        {
+          origin: { kind: 'workflow', ...(parentInstanceId ? { parentInstanceId } : {}) },
+          ...(parentAuthority ? { parentAuthority } : {}),
+        },
       );
       childInstanceId = child?.id;
       if (!childInstanceId) {

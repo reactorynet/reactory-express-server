@@ -18,6 +18,7 @@ import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import type { IReactoryWorkflowService } from '@reactory/server-modules/reactory-core/services/Workflow/types';
 import { selectWorkflowByName } from '@reactory/server-modules/reactory-core/services/Workflow/workflowAccess';
 import {
+  RUN_AUTHORITY_KEY,
   RUN_IDENTITY_KEY,
   RUN_ORIGIN_KEY,
   type IWorkflowRunOrigin,
@@ -130,6 +131,7 @@ const startData = (query: unknown, body: unknown): Record<string, any> => {
   const data: Record<string, any> = { ...(isPlainObject(query) ? query : {}), ...(isPlainObject(body) ? body : {}) };
   delete data[RUN_IDENTITY_KEY];
   delete data[RUN_ORIGIN_KEY];
+  delete data[RUN_AUTHORITY_KEY];
   return data;
 };
 
