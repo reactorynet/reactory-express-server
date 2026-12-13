@@ -1,5 +1,6 @@
 
 import Reactory from '@reactorynet/reactory-core';
+import { codeCosmosLocation, codeCosmosMenuEntry } from '@reactory/server-core/data/clientConfigs/helpers/codeCosmos';
 
 const MainMenu: Reactory.UX.IReactoryMenuConfig = {
   name: "Main",
@@ -56,6 +57,8 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
           icon: "model_training",
           roles: ["USER", "DEVELOPER", "ADMIN"],
         },
+        // Only when REACTORY_NAVIGATOR_URL is set (see helpers/codeCosmos).
+        ...(codeCosmosLocation() ? [codeCosmosMenuEntry(6)] : []),
         {
           ordinal: 1,
           title: "reactory:reactory.menu.ai-admin-budgets",
