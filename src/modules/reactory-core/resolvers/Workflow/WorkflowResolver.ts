@@ -27,6 +27,13 @@ import {
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
 import Helpers from '@reactory/server-core/authentication/strategies/helpers';
 import { ownershipFields } from '../../services/Workflow/ownedSchedules';
+import { registeredWorkflowSecrets } from '../../services/Workflow/userDefinitions';
+import { workflowOriginOf } from '../../services/Workflow/workflowAccess';
+import { workflowBuildTier } from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowEntry';
+import mongoose from 'mongoose';
+import Organization from '@reactory/server-modules/reactory-core/models/Organization';
+import BusinessUnit from '@reactory/server-modules/reactory-core/models/BusinessUnit';
+import Team from '@reactory/server-modules/reactory-core/models/Team';
 
 
 
@@ -44,6 +51,33 @@ const getWorkflowService = (context: Reactory.Server.IReactoryContext): IReactor
  * that hold them without USER. The workflow service makes the real decision.
  */
 export const SCHEDULE_CHANGE_ROLES: string[] = ['USER', 'ADMIN', 'WORKFLOW_ADMIN'];
+
+/**
+ * Roles that reach the user-owned workflow definition queries and mutations:
+ * every signed-in user. The workflow service decides: authoring needs
+ * WORKFLOW_AUTHOR or a workflow administrator role in the current client, and
+ * everything else the owner or a workflow administrator of the workflow's client.
+ */
+export const USER_WORKFLOW_ROLES: string[] = ['USER', 'ADMIN', 'WORKFLOW_ADMIN'];
+
+/** A list of ids, whatever shape it arrived in. */
+const idsOf = (value: unknown): string[] => (Array.isArray(value) ? value.map((item) => String(item)) : []);
+
+/** Loads documents of a model by id, in the order given; missing ones are left out. */
+const loadByIds = async (model: any, ids: string[]): Promise<any[]> => {
+  const valid = ids.filter((id) => /^[0-9a-fA-F]{24}$/.test(id));
+  if (valid.length === 0) return [];
+  const docs: any[] = await model.find({ _id: { $in: valid.map((id) => new mongoose.Types.ObjectId(id)) } }).then();
+  return valid.map((id) => docs.find((doc) => String(doc._id) === id)).filter(Boolean);
+};
+
+/** The user with this id: the caller themself, else through the user service. */
+const userById = async (id: string | null | undefined, context: Reactory.Server.IReactoryContext): Promise<any> => {
+  if (!id) return null;
+  if (String((context as any)?.user?._id ?? '') === String(id)) return context.user;
+  const userService = context.getService<Reactory.Service.IReactoryUserService>('core.UserService@1.0.0');
+  return userService ? userService.findUserById(String(id)) : null;
+};
 
 /** What a schedule says about its ownership, for the caller, whatever shape the service returned. */
 const scheduleOwnership = (obj: any, context: Reactory.Server.IReactoryContext) =>
@@ -1065,6 +1099,186 @@ class WorkflowResolver {
         warnings: [],
       };
     }
+  }
+
+  // ── User-owned workflow definitions (WP-32) ─────────────────────────────
+  // Open to every signed-in user (USER_WORKFLOW_ROLES); the workflow service
+  // decides. Errors are rethrown, so "not found" and refusals reach the caller.
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @query("userWorkflows")
+  async getUserWorkflows(
+    obj: any,
+    params: { filter?: any; pagination?: IPaginationInput },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).getUserWorkflows(params.filter, params.pagination);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @query("userWorkflow")
+  async getUserWorkflow(
+    obj: any,
+    params: { nameSpace: string; name: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).getUserWorkflow(params.nameSpace, params.name);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("createUserWorkflow")
+  async createUserWorkflow(obj: any, params: { input: any }, context: Reactory.Server.IReactoryContext) {
+    return getWorkflowService(context).createUserWorkflow(params.input);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("saveUserWorkflowDraft")
+  async saveUserWorkflowDraft(
+    obj: any,
+    params: { nameSpace: string; name: string; input: any },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).saveUserWorkflowDraft(params.nameSpace, params.name, params.input);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("publishUserWorkflow")
+  async publishUserWorkflow(
+    obj: any,
+    params: { nameSpace: string; name: string; version?: string | null },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).publishUserWorkflow(params.nameSpace, params.name, params.version);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("disableUserWorkflow")
+  async disableUserWorkflow(
+    obj: any,
+    params: { nameSpace: string; name: string; version?: string | null },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).disableUserWorkflow(params.nameSpace, params.name, params.version);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("enableUserWorkflow")
+  async enableUserWorkflow(
+    obj: any,
+    params: { nameSpace: string; name: string; version?: string | null },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).enableUserWorkflow(params.nameSpace, params.name, params.version);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("deleteUserWorkflow")
+  async deleteUserWorkflow(
+    obj: any,
+    params: { nameSpace: string; name: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).deleteUserWorkflow(params.nameSpace, params.name);
+  }
+
+  @roles(USER_WORKFLOW_ROLES, 'args.context')
+  @mutation("setUserWorkflowAccess")
+  async setUserWorkflowAccess(
+    obj: any,
+    params: { nameSpace: string; name: string; access: any },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).setUserWorkflowAccess(params.nameSpace, params.name, params.access);
+  }
+
+  // RegisteredWorkflow fields for ownership and sharing.
+
+  @property("RegisteredWorkflow", "origin")
+  registeredWorkflowOrigin(obj: any) {
+    return workflowOriginOf(obj).toUpperCase();
+  }
+
+  @property("RegisteredWorkflow", "owner")
+  async registeredWorkflowOwner(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    return workflowOriginOf(obj) === 'user' ? userById(obj?.ownerId, context) : null;
+  }
+
+  @property("RegisteredWorkflow", "trustTier")
+  registeredWorkflowTrustTier(obj: any) {
+    return workflowBuildTier(obj) === 'restricted' ? 'RESTRICTED' : 'TRUSTED';
+  }
+
+  @property("RegisteredWorkflow", "myPermissions")
+  async registeredWorkflowPermissions(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    return getWorkflowService(context).getRegisteredWorkflowPermissions(obj);
+  }
+
+  @property("RegisteredWorkflow", "requiredSecrets")
+  registeredWorkflowSecrets(obj: any) {
+    return registeredWorkflowSecrets(obj);
+  }
+
+  @property("RegisteredWorkflow", "access")
+  async registeredWorkflowAccess(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    return getWorkflowService(context).getRegisteredWorkflowAccess(obj);
+  }
+
+  @property("UserWorkflow", "owner")
+  async userWorkflowOwner(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    return userById(obj?.ownerId, context);
+  }
+
+  // WorkflowAccess: the service returns ids; the object fields load them.
+
+  @property("WorkflowAccess", "organizationIds")
+  accessOrganizationIds(obj: any) {
+    return idsOf(obj?.organizations);
+  }
+
+  @property("WorkflowAccess", "businessUnitIds")
+  accessBusinessUnitIds(obj: any) {
+    return idsOf(obj?.businessUnits);
+  }
+
+  @property("WorkflowAccess", "teamIds")
+  accessTeamIds(obj: any) {
+    return idsOf(obj?.teams);
+  }
+
+  @property("WorkflowAccess", "userIds")
+  accessUserIds(obj: any) {
+    return idsOf(obj?.users);
+  }
+
+  @property("WorkflowAccess", "organizations")
+  async accessOrganizations(obj: any) {
+    return loadByIds(Organization, idsOf(obj?.organizations));
+  }
+
+  @property("WorkflowAccess", "businessUnits")
+  async accessBusinessUnits(obj: any) {
+    return loadByIds(BusinessUnit, idsOf(obj?.businessUnits));
+  }
+
+  @property("WorkflowAccess", "teams")
+  async accessTeams(obj: any) {
+    return loadByIds(Team, idsOf(obj?.teams));
+  }
+
+  @property("WorkflowAccess", "users")
+  async accessUsers(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    const users = await Promise.all(idsOf(obj?.users).map((id) => userById(id, context)));
+    return users.filter(Boolean);
+  }
+
+  @property("WorkflowStepCatalogEntry", "trust")
+  stepCatalogTrust(obj: any) {
+    return obj?.trust === 'safe' ? 'SAFE' : 'PRIVILEGED';
+  }
+
+  @property("WorkflowStepCatalogEntry", "acceptsSecrets")
+  stepCatalogAcceptsSecrets(obj: any) {
+    return obj?.acceptsSecrets === true;
   }
 
   // PROPERTY RESOLVERS

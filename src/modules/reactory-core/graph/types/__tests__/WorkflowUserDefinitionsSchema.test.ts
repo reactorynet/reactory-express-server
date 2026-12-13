@@ -1,0 +1,113 @@
+/**
+ * WP-32: the definition part of the workflow GraphQL contract.
+ *
+ * Builds the schema from every core SDL file, the way the server assembles
+ * it, so a type the new fields name (User, Organization, Team, ...) that does
+ * not exist fails here, and checks the agreed shape of what client packages
+ * build on.
+ */
+jest.mock('../../../../../logging', () => ({ debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
+
+import {
+  GraphQLEnumType,
+  GraphQLInputObjectType,
+  GraphQLObjectType,
+  GraphQLSchema,
+} from 'graphql';
+import { makeExecutableSchema } from '@graphql-tools/schema';
+import CoreTypeDefinitions from '../index';
+
+const buildCoreSchema = (): GraphQLSchema => {
+  // Merged the way the server builds its schema (makeExecutableSchema).
+  return makeExecutableSchema({
+    typeDefs: [
+      'type Query { _: Boolean } type Mutation { _: Boolean } type Subscription { _: Boolean }',
+      ...(CoreTypeDefinitions as unknown[]).map((sdl) => String(sdl)),
+    ],
+  });
+};
+
+describe('the workflow definition contract', () => {
+  const schema = buildCoreSchema();
+  const object = (name: string) => schema.getType(name) as GraphQLObjectType;
+  const fieldTypes = (name: string) => Object.fromEntries(
+    Object.values(object(name).getFields()).map((field) => [field.name, String(field.type)]),
+  );
+  const args = (root: 'Query' | 'Mutation', field: string) => Object.fromEntries(
+    (root === 'Query' ? schema.getQueryType() : schema.getMutationType())!.getFields()[field].args
+      .map((argument) => [argument.name, String(argument.type)]),
+  );
+  const enumValues = (name: string) => (schema.getType(name) as GraphQLEnumType).getValues().map((value) => value.name);
+
+  it('adds ownership and sharing to a registered workflow', () => {
+    expect(fieldTypes('RegisteredWorkflow')).toMatchObject({
+      origin: 'WorkflowOrigin',
+      owner: 'User',
+      trustTier: 'WorkflowTrustTier',
+      myPermissions: '[WorkflowPermission!]!',
+      requiredSecrets: '[WorkflowSecretRequirement!]',
+      access: 'WorkflowAccess',
+    });
+    expect(enumValues('WorkflowOrigin')).toEqual(['MODULE', 'CATALOG', 'USER']);
+    expect(enumValues('WorkflowTrustTier')).toEqual(['TRUSTED', 'RESTRICTED']);
+    expect(enumValues('WorkflowPermission')).toEqual(['VIEW', 'EXECUTE', 'SCHEDULE', 'EDIT', 'MANAGE']);
+  });
+
+  it('filters the workflow list by scope and owner', () => {
+    const filter = (schema.getType('WorkflowFilterInput') as GraphQLInputObjectType).getFields();
+    expect(String(filter.scope.type)).toBe('WorkflowScope');
+    expect(String(filter.ownerId.type)).toBe('String');
+    expect(enumValues('WorkflowScope')).toEqual(['ALL', 'MINE', 'SHARED_WITH_ME', 'PLATFORM']);
+  });
+
+  it('exposes a step\'s trust level in the step catalog', () => {
+    expect(fieldTypes('WorkflowStepCatalogEntry')).toMatchObject({ trust: 'WorkflowStepTrust!', acceptsSecrets: 'Boolean!' });
+    expect(enumValues('WorkflowStepTrust')).toEqual(['SAFE', 'PRIVILEGED']);
+  });
+
+  it('describes a user workflow in every state', () => {
+    expect(fieldTypes('UserWorkflow')).toMatchObject({
+      id: 'String!',
+      nameSpace: 'String!',
+      name: 'String!',
+      owner: 'User',
+      trustTier: 'WorkflowTrustTier!',
+      status: 'UserWorkflowStatus!',
+      yaml: 'String!',
+      designer: 'String',
+      versions: '[UserWorkflowVersion!]!',
+      problems: '[WorkflowDefinitionProblem!]!',
+      access: 'WorkflowAccess!',
+      myPermissions: '[WorkflowPermission!]!',
+    });
+    expect(fieldTypes('UserWorkflowVersion')).toMatchObject({
+      registration: 'UserWorkflowRegistration!', problems: '[WorkflowDefinitionProblem!]!',
+    });
+    expect(fieldTypes('WorkflowAccess')).toMatchObject({
+      visibility: 'WorkflowVisibility!', organizations: '[Organization!]', businessUnits: '[BusinessUnit!]', teams: '[Team!]', users: '[User!]',
+    });
+  });
+
+  it('offers no way to set the namespace, client, owner or trust tier', () => {
+    for (const input of ['CreateUserWorkflowInput', 'SaveUserWorkflowDraftInput', 'WorkflowAccessInput']) {
+      const fields = Object.keys((schema.getType(input) as GraphQLInputObjectType).getFields());
+      expect(fields).not.toEqual(expect.arrayContaining(['nameSpace']));
+      for (const forbidden of ['nameSpace', 'clientId', 'clientKey', 'ownerId', 'owner', 'trustTier']) {
+        expect(fields).not.toContain(forbidden);
+      }
+    }
+  });
+
+  it('has the queries and mutations, with their arguments', () => {
+    expect(args('Query', 'userWorkflows')).toEqual({ filter: 'UserWorkflowFilterInput', pagination: 'PaginationInput' });
+    expect(args('Query', 'userWorkflow')).toEqual({ nameSpace: 'String!', name: 'String!' });
+    expect(args('Mutation', 'createUserWorkflow')).toEqual({ input: 'CreateUserWorkflowInput!' });
+    expect(args('Mutation', 'saveUserWorkflowDraft')).toEqual({ nameSpace: 'String!', name: 'String!', input: 'SaveUserWorkflowDraftInput!' });
+    expect(args('Mutation', 'publishUserWorkflow')).toEqual({ nameSpace: 'String!', name: 'String!', version: 'String' });
+    expect(args('Mutation', 'disableUserWorkflow')).toEqual({ nameSpace: 'String!', name: 'String!', version: 'String' });
+    expect(args('Mutation', 'enableUserWorkflow')).toEqual({ nameSpace: 'String!', name: 'String!', version: 'String' });
+    expect(args('Mutation', 'deleteUserWorkflow')).toEqual({ nameSpace: 'String!', name: 'String!' });
+    expect(args('Mutation', 'setUserWorkflowAccess')).toEqual({ nameSpace: 'String!', name: 'String!', access: 'WorkflowAccessInput!' });
+    expect(String(schema.getMutationType()!.getFields().publishUserWorkflow.type)).toBe('UserWorkflowPublishResult');
+  });
+});

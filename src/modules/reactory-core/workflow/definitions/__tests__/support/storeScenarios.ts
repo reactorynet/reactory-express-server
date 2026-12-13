@@ -534,6 +534,29 @@ export const describeWorkflowDefinitionStore = (label: string, getHarness: () =>
         expect(reborn).toMatchObject({ deletedAt: null, status: 'draft', version: null });
         expect(reborn.access.visibility).toBe('private');
       });
+
+      it('deletes one version, leaving the draft and the other versions, and never reuses its number', async () => {
+        const store = makeStore();
+        await createDraft(store, 'greeter');
+        await store.publish({ ownerId, name: 'greeter' });
+        await store.saveDraft({ ownerId, name: 'greeter' }, { yaml: workflowYaml({ message: 'second' }) });
+        await store.publish({ ownerId, name: 'greeter' });
+        await store.disable({ ownerId, name: 'greeter' }, { version: '1.0.1' });
+
+        expect(await store.softDeleteVersion({ ownerId, name: 'greeter' }, '1.0.0')).toBe(1);
+        expect(await store.softDeleteVersion({ ownerId, name: 'greeter' }, '1.0.0')).toBe(0);
+        // A disabled version can be deleted too; the draft never is.
+        expect(await store.softDeleteVersion({ ownerId, name: 'greeter' }, '01.0.1')).toBe(1);
+        await expectStoreError(store.softDeleteVersion({ ownerId, name: 'greeter' }, 'latest'), 'INVALID_VERSION');
+
+        const stored = await harness.documents(scope);
+        expect(stored.filter((doc) => !doc.deletedAt).map((doc) => doc.status)).toEqual(['draft']);
+        expect(await store.getByName(nameSpace, 'greeter', '1.0.0')).toBeNull();
+        expect(await store.getDraft({ ownerId, name: 'greeter' })).not.toBeNull();
+
+        await store.saveDraft({ ownerId, name: 'greeter' }, { yaml: workflowYaml({ message: 'third' }) });
+        expect((await store.publish({ ownerId, name: 'greeter' })).definition.version).toBe('1.0.2');
+      });
     });
 
     describe('listing', () => {

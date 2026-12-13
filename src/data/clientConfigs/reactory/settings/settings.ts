@@ -160,6 +160,27 @@ export default [
     data: { maxSchedulesPerUser: 10, minIntervalMinutes: 15, maxConcurrent: 1 },
     roles: ['ADMIN'],
   },
+  // Limits on the user-owned workflow definitions of users who do not
+  // administer workflows in this client. Read by
+  // workflow/definitions/definitionLimits.ts; see
+  // docs/ENVIRONMENT_CONFIGURATION.md, "Client setting workflow.definitions.limits".
+  {
+    title: 'User workflow definition limits',
+    name: 'workflow.definitions.limits',
+    componentFqn: 'core.Setting@1.0.0',
+    formSchema: {
+      type: 'object',
+      title: 'User workflow definition limits',
+      properties: {
+        maxDefinitionsPerUser: { type: 'integer', minimum: 0, title: 'Workflows per user' },
+        maxVersionsPerWorkflow: { type: 'integer', minimum: 1, title: 'Versions kept per workflow' },
+        maxSourceBytes: { type: 'integer', minimum: 1, title: 'Largest source (YAML and designer layout), in bytes' },
+        maxSteps: { type: 'integer', minimum: 1, title: 'Steps per definition' },
+      },
+    },
+    data: { maxDefinitionsPerUser: 20, maxVersionsPerWorkflow: 10, maxSourceBytes: 262144, maxSteps: 50 },
+    roles: ['ADMIN'],
+  },
   // Route exemptions and per-route IP allow-lists. Consumed by the tenant-auth
   // and CORS middleware via src/express/routeAccess.ts.
   RouteAccessSetting,

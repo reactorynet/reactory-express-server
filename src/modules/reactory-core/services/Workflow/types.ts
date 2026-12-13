@@ -132,6 +132,10 @@ export interface IWorkflowFilterInput {
   hasErrors?: boolean;
   neverRun?: boolean;
   recentlyUpdated?: boolean;
+  /** ALL (default), MINE, SHARED_WITH_ME or PLATFORM. */
+  scope?: string;
+  /** User-owned workflows of this owner. Another owner's: workflow administrators only. */
+  ownerId?: string;
 }
 
 export interface IInstanceFilterInput {
@@ -724,4 +728,17 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   deleteWorkflowDefinition(nameSpace: string, name: string, version?: string): Promise<IWorkflowOperationResult>;
   /** Validate a workflow definition without saving it */
   validateWorkflowDefinition(definition: IWorkflowDefinitionInput): Promise<IWorkflowValidationResult>;
+
+  // User-owned workflow definitions (WP-32); see userDefinitions.ts.
+  createUserWorkflow(input: any): Promise<any>;
+  saveUserWorkflowDraft(nameSpace: string, name: string, input: any): Promise<any>;
+  publishUserWorkflow(nameSpace: string, name: string, version?: string | null): Promise<any>;
+  disableUserWorkflow(nameSpace: string, name: string, version?: string | null): Promise<any>;
+  enableUserWorkflow(nameSpace: string, name: string, version?: string | null): Promise<any>;
+  deleteUserWorkflow(nameSpace: string, name: string): Promise<IWorkflowOperationResult>;
+  setUserWorkflowAccess(nameSpace: string, name: string, access: any): Promise<any>;
+  getUserWorkflow(nameSpace: string, name: string): Promise<any>;
+  getUserWorkflows(filter?: any, pagination?: IPaginationInput): Promise<any>;
+  getRegisteredWorkflowPermissions(workflow: any): Promise<string[]>;
+  getRegisteredWorkflowAccess(workflow: any): Promise<any | null>;
 }

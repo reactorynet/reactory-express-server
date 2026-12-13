@@ -122,6 +122,257 @@ type RegisteredWorkflow {
   workflowType: WorkflowType
   """File system path or source location of the workflow definition."""
   location: String
+  """Where the definition comes from: a module, the catalog, or a user."""
+  origin: WorkflowOrigin
+  """The owner of a user-owned workflow; null for a platform workflow."""
+  owner: User
+  """Read-only. RESTRICTED for every user-owned workflow, TRUSTED for module and catalog ones."""
+  trustTier: WorkflowTrustTier
+  """What the caller may do to this workflow."""
+  myPermissions: [WorkflowPermission!]!
+  """Keychain secrets the definition declares. Names and descriptions only."""
+  requiredSecrets: [WorkflowSecretRequirement!]
+  """Who the workflow is shared with. Null unless the caller may manage it."""
+  access: WorkflowAccess
+}
+
+"""Where a workflow definition comes from."""
+enum WorkflowOrigin {
+  """Declared by a server module."""
+  MODULE
+  """Found in the workflow catalog."""
+  CATALOG
+  """Authored by a user and kept in the definition store."""
+  USER
+}
+
+"""
+How much a definition may do. User-owned definitions are always RESTRICTED:
+only steps marked SAFE, and no server environment.
+"""
+enum WorkflowTrustTier {
+  TRUSTED
+  RESTRICTED
+}
+
+"""Which workflows a list shows."""
+enum WorkflowScope {
+  """Every workflow the caller may view."""
+  ALL
+  """User-owned workflows the caller owns."""
+  MINE
+  """Other people's user-owned workflows that are shared and that the caller may view."""
+  SHARED_WITH_ME
+  """Module and catalog workflows."""
+  PLATFORM
+}
+
+enum WorkflowVisibility {
+  """The owner and workflow administrators of its client only."""
+  PRIVATE
+  """Also the roles, organisations, business units, teams and people named."""
+  SHARED
+}
+
+"""
+What a caller may do to a workflow. Sharing grants VIEW, EXECUTE and SCHEDULE
+(their own schedules); EDIT and MANAGE stay with the owner and workflow
+administrators. EDIT also needs the WORKFLOW_AUTHOR role (or a workflow
+administrator role) in the current client.
+"""
+enum WorkflowPermission {
+  VIEW
+  EXECUTE
+  SCHEDULE
+  EDIT
+  MANAGE
+}
+
+"""A keychain secret a definition needs. Never holds a value."""
+type WorkflowSecretRequirement {
+  name: String!
+  description: String
+  """Whether the workflow cannot run without it."""
+  required: Boolean!
+}
+
+"""
+Who a workflow is shared with. Within the workflow's client: the roles,
+organisations and business units named must all match on the same membership;
+people and teams named are allowed regardless.
+"""
+type WorkflowAccess {
+  visibility: WorkflowVisibility!
+  """Client keys. A user-owned workflow has exactly one: its own."""
+  clients: [String!]
+  roles: [String!]
+  organizationIds: [String!]
+  businessUnitIds: [String!]
+  teamIds: [String!]
+  userIds: [String!]
+  organizations: [Organization!]
+  businessUnits: [BusinessUnit!]
+  teams: [Team!]
+  users: [User!]
+}
+
+"""Sharing settings. Everything named must exist in the workflow's client."""
+input WorkflowAccessInput {
+  visibility: WorkflowVisibility!
+  roles: [String!]
+  """Organisation ids. An owner who is not a workflow administrator may name only their own."""
+  organizations: [String!]
+  """Business unit ids. An owner who is not a workflow administrator may name only their own."""
+  businessUnits: [String!]
+  """Team ids. An owner who is not a workflow administrator may name only their own."""
+  teams: [String!]
+  """User ids of people with a membership in the client."""
+  users: [String!]
+}
+
+"""The overall state of a user-owned workflow."""
+enum UserWorkflowStatus {
+  """Never published, or every version deleted."""
+  DRAFT
+  """At least one version is published."""
+  PUBLISHED
+  """Every version is disabled."""
+  DISABLED
+}
+
+enum UserWorkflowVersionStatus {
+  PUBLISHED
+  DISABLED
+}
+
+"""Whether the server that answered holds a version in its registry."""
+enum UserWorkflowRegistration {
+  """Registered and usable."""
+  REGISTERED
+  """Not registered: a check failed. The version's problems say why."""
+  REJECTED
+  """Registered before, then disabled or deleted: it can no longer be seen or started."""
+  RETIRED
+  """Not on this server yet (another server published it and the sync has not run), or disabled."""
+  NOT_LOADED
+}
+
+"""Something that stops a draft from being published, or a reason a version was not registered."""
+type WorkflowDefinitionProblem {
+  code: String!
+  message: String!
+  """Where in the definition, e.g. steps[fetch].config."""
+  path: String
+  stepId: String
+}
+
+type UserWorkflowVersion {
+  version: String!
+  """nameSpace.name@version: the id to start or schedule this version by."""
+  workflowId: String!
+  status: UserWorkflowVersionStatus!
+  createdAt: DateTime
+  updatedAt: DateTime
+  registration: UserWorkflowRegistration!
+  """Why the runner refused it, when it did."""
+  problems: [WorkflowDefinitionProblem!]!
+}
+
+"""
+A user-owned workflow in every state: its draft (the working copy) and its
+published versions. Only its owner and the workflow administrators of its
+client may read it; people it is shared with read its published versions
+through workflows and workflowYamlDefinition.
+"""
+type UserWorkflow {
+  """nameSpace.name."""
+  id: String!
+  """user-<ownerId>, assigned by the server."""
+  nameSpace: String!
+  name: String!
+  title: String
+  description: String
+  tags: [String!]
+  owner: User
+  ownerId: String!
+  clientKey: String!
+  origin: WorkflowOrigin!
+  """Read-only. Always RESTRICTED."""
+  trustTier: WorkflowTrustTier!
+  status: UserWorkflowStatus!
+  """The draft's YAML source."""
+  yaml: String!
+  """The draft's designer layout (the .design.yaml sidecar text)."""
+  designer: String
+  """The newest published version."""
+  latestVersion: String
+  """Whether the draft differs from the newest published version."""
+  hasUnpublishedChanges: Boolean!
+  """Published and disabled versions, newest first. Deleted versions are not listed."""
+  versions: [UserWorkflowVersion!]!
+  """What stops the draft from being published. Empty when it can be published."""
+  problems: [WorkflowDefinitionProblem!]!
+  warnings: [WorkflowDefinitionProblem!]!
+  """The secrets the YAML declares (its secrets block)."""
+  secrets: [WorkflowSecretRequirement!]!
+  access: WorkflowAccess!
+  myPermissions: [WorkflowPermission!]!
+  createdAt: DateTime
+  updatedAt: DateTime
+}
+
+type PaginatedUserWorkflows {
+  definitions: [UserWorkflow!]!
+  pagination: PaginationInfo!
+}
+
+type UserWorkflowPublishResult {
+  """False when problems stopped the publish; nothing was written."""
+  published: Boolean!
+  """False when the content equalled the newest published version, which is returned."""
+  created: Boolean!
+  version: String
+  workflowId: String
+  """Whether the server that answered registered the version."""
+  registered: Boolean!
+  problems: [WorkflowDefinitionProblem!]!
+  warnings: [WorkflowDefinitionProblem!]!
+  """Oldest versions deleted to stay within the client's version limit."""
+  removedVersions: [String!]!
+  definition: UserWorkflow!
+}
+
+"""
+A new user-owned workflow. The namespace, client, owner and trust tier are set
+by the server and cannot be given.
+"""
+input CreateUserWorkflowInput {
+  """A letter followed by letters, digits, _ or -."""
+  name: String!
+  yaml: String
+  designer: String
+  title: String
+  description: String
+  tags: [String!]
+}
+
+"""Changes to a draft. Fields left out keep their value."""
+input SaveUserWorkflowDraftInput {
+  yaml: String
+  designer: String
+  title: String
+  description: String
+  tags: [String!]
+}
+
+input UserWorkflowFilterInput {
+  """Another owner's workflows. Workflow administrators only."""
+  ownerId: String
+  """Every owner's workflows in the client. Workflow administrators only."""
+  allOwners: Boolean
+  status: UserWorkflowStatus
+  """Matched against name, title and tags."""
+  searchString: String
 }
 
 """Source location categories for YAML workflow definitions."""
@@ -662,6 +913,14 @@ input WorkflowFilterInput {
   Filter workflows that were recently updated (within last 24 hours)
   """
   recentlyUpdated: Boolean
+  """
+  Which workflows: ALL (default), MINE, SHARED_WITH_ME or PLATFORM
+  """
+  scope: WorkflowScope
+  """
+  User-owned workflows of this owner. Another owner's id: workflow administrators only; anyone else gets an empty list
+  """
+  ownerId: String
 }
 
 """
@@ -1327,7 +1586,16 @@ type WorkflowStepCatalogEntry {
   description: String
   version: String
   source: String!
+  """SAFE steps may appear in a restricted (user-owned) definition; PRIVILEGED steps may not."""
+  trust: WorkflowStepTrust!
+  """Whether the step may refer to keychain secrets (secrets.NAME)."""
+  acceptsSecrets: Boolean!
   definition: WorkflowStepDesignerDefinition
+}
+
+enum WorkflowStepTrust {
+  SAFE
+  PRIVILEGED
 }
 
 extend type Query {
@@ -1442,6 +1710,20 @@ extend type Query {
 
   """One of the caller's own schedules in their current client; null for any other id."""
   myWorkflowSchedule(id: String!): WorkflowSchedule @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """
+  The caller's own user-owned workflows in their current client, in every
+  state (draft, published, disabled). A workflow administrator may list
+  another owner's (ownerId) or every owner's (allOwners) in the client.
+  """
+  userWorkflows(filter: UserWorkflowFilterInput, pagination: PaginationInput): PaginatedUserWorkflows @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """
+  One user-owned workflow with its draft, versions and problems. For its
+  owner and the workflow administrators of its client; anyone else gets
+  "not found".
+  """
+  userWorkflow(nameSpace: String!, name: String!): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
 
   # Audit and Monitoring
   workflowAuditLog(
@@ -1605,4 +1887,34 @@ extend type Mutation {
 
   """Validate a workflow definition without saving it."""
   validateWorkflowDefinition(definition: WorkflowDefinitionInput!): WorkflowValidationResult @auth(roles: ["USER"])
+
+  # User-owned workflow definitions. Open to signed-in users; the workflow
+  # service decides. Creating, saving and publishing need WORKFLOW_AUTHOR (or a
+  # workflow administrator role) in the current client; the rest need the
+  # owner or a workflow administrator of the workflow's client.
+
+  """Create a workflow and its draft, owned by the caller in their current client."""
+  createUserWorkflow(input: CreateUserWorkflowInput!): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """Save the draft. It is stored even when it has problems; they are returned on the workflow."""
+  saveUserWorkflowDraft(nameSpace: String!, name: String!, input: SaveUserWorkflowDraftInput!): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """
+  Publish the draft as a new version (the next patch number unless a higher
+  version is given) and register it. Refused, writing nothing, while the
+  draft has problems.
+  """
+  publishUserWorkflow(nameSpace: String!, name: String!, version: String): UserWorkflowPublishResult @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """Disable one version, or every version when none is given. Runs in flight finish."""
+  disableUserWorkflow(nameSpace: String!, name: String!, version: String): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """Enable one version, or every version when none is given."""
+  enableUserWorkflow(nameSpace: String!, name: String!, version: String): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """Delete the workflow: its draft and every version. Runs in flight finish."""
+  deleteUserWorkflow(nameSpace: String!, name: String!): WorkflowOperationResult @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """Set who the workflow is shared with. Applies to every version at once."""
+  setUserWorkflowAccess(nameSpace: String!, name: String!, access: WorkflowAccessInput!): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
 }

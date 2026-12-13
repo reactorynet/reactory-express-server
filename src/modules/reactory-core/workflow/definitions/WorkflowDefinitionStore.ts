@@ -636,6 +636,24 @@ export class WorkflowDefinitionStore {
     return result.modifiedCount;
   }
 
+  /**
+   * Soft delete one published or disabled version: it gets `deletedAt`, is
+   * never returned by `getByName` again, and its version number stays taken.
+   * The draft and the other versions are untouched. Returns how many
+   * documents changed (0 or 1).
+   */
+  async softDeleteVersion(ref: WorkflowDefinitionRef, version: string, actorId?: IdLike): Promise<number> {
+    const { ownerId, nameSpace, name } = this.resolveRef(ref);
+    await this.assertWritable(nameSpace);
+    if (!isValidDefinitionVersion(version)) fail('INVALID_VERSION', `Version '${String(version)}' is not MAJOR.MINOR.PATCH`);
+    const now = this.now();
+    const result = await this.model.updateMany(
+      { nameSpace, name, version: canonicalVersion(version), status: { $ne: 'draft' }, deletedAt: null },
+      { $set: { deletedAt: now, updatedAt: now, updatedBy: this.actor(actorId, ownerId) } },
+    );
+    return result.modifiedCount || 0;
+  }
+
   /* ----------------------------- reads ----------------------------------- */
 
   async getById(id: IdLike, options: { includeDeleted?: boolean } = {}): Promise<WorkflowDefinitionRecord | null> {

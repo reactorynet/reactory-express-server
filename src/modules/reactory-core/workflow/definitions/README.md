@@ -10,14 +10,23 @@ Module and catalog workflows are files and are platform-owned. Workflows that us
 | `userWorkflowValidation.ts` | The checks a stored version passes before it is registered. |
 | `userWorkflowEntry.ts` | The fields of a user-owned registry entry, and the helpers that recognise one. |
 | `userWorkflowStart.ts` | What the runner checks before it starts a run of a user-owned definition. |
+| `draftChecks.ts` | The checks a draft goes through when it is saved and before it is published: the same as the runner's, on the YAML stamped with the workflow's identity, plus the step limit. |
+| `definitionLimits.ts` | The client setting `workflow.definitions.limits` and its defaults. |
 
-Saving, publishing and sharing through the workflow service and GraphQL is not here yet; until then no user can create a definition.
+Saving, publishing and sharing go through the workflow service (`services/Workflow/userDefinitions.ts`) and GraphQL; `workflow/README.md`, "User-Owned Workflows", describes the operations, who may call each, and the sharing rules. Nothing else writes to the store.
+
+## Authoring, in short
+
+- An author holds `WORKFLOW_AUTHOR` (or a workflow administrator role) in the client they are signed in to. The owner is the author, the client is that client, the namespace is `user-<ownerId>` and the tier is `restricted`; none of these can be given.
+- The draft is a working copy: saved whatever the checks find, with the problems returned. Publishing is refused while a problem remains.
+- The owner and the workflow administrators of the client may read the draft, save, publish, disable, enable, delete and share. Everybody else gets "not found". People it is shared with get `view`, `execute` and `schedule` on its published versions.
+- Limits for authors who are not workflow administrators (`definitionLimits.ts`): 20 workflows per user, 10 versions kept per workflow (the oldest are soft deleted, `softDeleteVersion`), 256 KiB of source, 50 steps.
 
 ## Lifecycle on a server
 
 1. **Start.** `WorkflowRunner.initialize()` scans the catalog, then calls `UserWorkflowDefinitions.loadAtStart()`, then starts the engine worker. Every version that is published, not disabled and not deleted is checked and registered before the worker resumes persisted runs, so a resumed run of a user-owned definition finds it. If the database cannot be read, the runner starts anyway with no user-owned definitions and the sync pass keeps trying.
-2. **Publish on this server.** The code that publishes calls `runner.getUserDefinitions().registerPublished(record)` with the record `store.publish(...)` returned. It takes effect at once.
-3. **Disable, enable, delete or share on this server.** Call `runner.getUserDefinitions().refreshWorkflow(nameSpace, name)` after the store call. It re-reads every version of that workflow and applies it at once.
+2. **Publish on this server.** The workflow service calls `runner.getUserDefinitions().registerPublished(record)` with the record `store.publish(...)` returned. It takes effect at once.
+3. **Disable, enable, delete or share on this server.** The workflow service calls `runner.getUserDefinitions().refreshWorkflow(nameSpace, name)` after the store call (and after a publish that removed old versions). It re-reads every version of that workflow and applies it at once. A sharing change is compared field by field, so it is applied even when it carries the same `updatedAt` as the publish before it.
 4. **Every other server** learns of these changes on its next sync pass (below).
 
 Use `runner.getUserDefinitions().getStore()` for writes: that store is built with this server's reserved namespaces.
@@ -120,3 +129,8 @@ Publishing, disabling, enabling, deleting and changing the sharing settings all 
 - `workflow/WorkflowRunner/__tests__/WorkflowRunner.userDefinitions.engine.test.ts`: two runners on real engine hosts sharing one store.
 - `workflow/WorkflowRunner/__tests__/WorkflowRunner.shippedDefinitions.test.ts`: every shipped definition through the runner's registration path.
 - `services/Workflow/__tests__/workflowAccess.userDefinitions.test.ts` and `ReactoryWorkflowService.userDefinitionSource.test.ts`.
+- `services/Workflow/__tests__/ReactoryWorkflowService.userDefinitions.test.ts`: the authoring scenarios in `support/userDefinitionScenarios.ts` through the workflow service, on the in-memory model; `ReactoryWorkflowService.userDefinitions.mongo.test.ts` runs them on MongoDB 7 (listed in `test/integrationSuites.js`).
+- `services/Workflow/__tests__/userDefinitionSharing.test.ts`: every sharing check.
+- `__tests__/draftChecks.test.ts`: the draft checks and the limits.
+- `workflow/WorkflowRunner/__tests__/WorkflowRunner.userWorkflowAuthoring.engine.test.ts`: author, publish, run, share with a team, schedule, unshare and delete on a real engine host.
+- `resolvers/Workflow/__tests__/WorkflowResolver.userDefinitions.test.ts` (needs the telemetry module, so CI skips it) and `graph/types/__tests__/WorkflowUserDefinitionsSchema.test.ts`.

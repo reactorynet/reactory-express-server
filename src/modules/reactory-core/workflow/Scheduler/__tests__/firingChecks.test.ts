@@ -321,3 +321,47 @@ describe('firing checks for owned schedules', () => {
     });
   });
 });
+
+describe('a user-owned workflow disabled or deleted after registration (WP-32)', () => {
+  const owner = { principal: { userId: 'a90000000000000000000001' }, isWorkflowAdmin: false, client: null } as any;
+  const input = (version?: string) => ({
+    scheduleId: 'db:aa0000000000000000000001',
+    source: 'database' as const,
+    ownerId: 'a90000000000000000000001',
+    clientId: 'ca9000000000000000000000',
+    clientKey: 'client-a',
+    workflow: { nameSpace: 'user-a90000000000000000000002', name: 'Greeter', ...(version ? { version } : {}) },
+    slot: new Date('2026-12-14T09:00:00.000Z'),
+  });
+  const retired = { nameSpace: 'user-a90000000000000000000002', name: 'Greeter', version: '1.0.0', origin: 'user', retired: { reason: 'deleted', at: new Date() } };
+  const deps = (registry: any[]) => ({
+    findWorkflow: (nameSpace: string, name: string, version?: string) => selectWorkflowByName(registry, nameSpace, name, version),
+    mayExecute: jest.fn(async () => true),
+    loadOwner: jest.fn(async () => owner),
+    countActiveRuns: jest.fn(async () => 0),
+    findRetiredWorkflow: (nameSpace: string, name: string, version?: string) => registry.find((entry) =>
+      entry.nameSpace === nameSpace && entry.name === name && (!version || entry.version === version) && entry.retired),
+  });
+
+  it('disables the schedule, naming why', async () => {
+    await expect(checkScheduleMayFire(input(), deps([retired]))).resolves.toEqual({
+      allow: false, disable: true, reason: 'The owner may no longer run workflow user-a90000000000000000000002.Greeter: it was deleted',
+    });
+    await expect(checkScheduleMayFire(input('1.0.0'), deps([retired, { ...retired, version: '1.0.1', retired: null }]))).resolves
+      .toMatchObject({ allow: false, disable: true });
+  });
+
+  it('still only skips a workflow this server has never seen', async () => {
+    await expect(checkScheduleMayFire(input(), deps([]))).resolves.toMatchObject({ allow: false, disable: false });
+  });
+
+  it('finds retired entries through the runner by default', () => {
+    const dependencies = defaultFiringCheckDependencies({
+      getWorkflowByName: () => undefined,
+      getRegisteredWorkflows: () => [retired, { ...retired, name: 'Other', retired: null }],
+    });
+    expect(dependencies.findRetiredWorkflow?.('user-a90000000000000000000002', 'Greeter')).toBe(retired);
+    expect(dependencies.findRetiredWorkflow?.('user-a90000000000000000000002', 'Greeter', '2.0.0')).toBeUndefined();
+    expect(dependencies.findRetiredWorkflow?.('user-a90000000000000000000002', 'Other')).toBeUndefined();
+  });
+});

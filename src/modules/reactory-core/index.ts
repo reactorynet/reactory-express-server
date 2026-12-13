@@ -56,6 +56,7 @@ const ReactoryCoreModule: Reactory.Server.IReactoryModule = {
     'SYSADMIN',
     'TEAM_ADMIN',
     'WORKFLOW_ADMIN',
+    'WORKFLOW_AUTHOR',
     'WORKFLOW_OPERATOR',
   ],
   featureFlags: [
