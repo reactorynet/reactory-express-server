@@ -51,6 +51,10 @@ import {
   looksUserOwnedWorkflowEntry,
   type IUserOwnedWorkflowFields,
 } from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowEntry';
+import {
+  SHARED_RUN_START_FIELD,
+  yamlMarksSharedRunStart,
+} from '@reactory/server-modules/reactory-core/workflow/YamlFlow/policy/SharedRunStartPolicy';
 
 /** The fields of a registry entry that access depends on. */
 export interface IRegisteredWorkflowEntry extends IUserOwnedWorkflowFields {
@@ -63,6 +67,8 @@ export interface IRegisteredWorkflowEntry extends IUserOwnedWorkflowFields {
   props?: any;
   roles?: unknown;
   component?: any;
+  /** Operator's mark on a platform registration; see `startableFromSharedRuns`. */
+  startFromSharedRuns?: unknown;
 }
 
 /**
@@ -128,26 +134,34 @@ const roleList = (value: unknown): string[] => (Array.isArray(value)
 const hasParsedDefinition = (workflow: IRegisteredWorkflowEntry): boolean =>
   !!workflow.props && typeof workflow.props === 'object' && !!workflow.props.steps;
 
-interface ICachedFileRoles {
+/** What a platform YAML file says in `metadata.security`, as far as this service reads it. */
+export interface IWorkflowFileSecurity {
+  roles: string[];
+  /** `metadata.security.startFromSharedRuns === true`. */
+  startFromSharedRuns: boolean;
+}
+
+interface ICachedFileSecurity {
   mtimeMs: number;
   size: number;
   /** Null when the file could not be parsed. */
-  roles: string[] | null;
+  security: IWorkflowFileSecurity | null;
 }
 
-const fileRolesCache = new Map<string, ICachedFileRoles>();
+const fileSecurityCache = new Map<string, ICachedFileSecurity>();
 
-/** Forgets the roles read from files. For tests. */
+/** Forgets what was read from files. For tests. */
 export const clearWorkflowFileRolesCache = (): void => {
-  fileRolesCache.clear();
+  fileSecurityCache.clear();
 };
 
 /**
- * The `metadata.security.roles` of a YAML file. Null when the file cannot be
- * read or does not hold a YAML mapping. Cached per file until its size or
- * modification time changes.
+ * The `metadata.security` of a YAML file: its roles and whether it is marked
+ * to be started from shared runs. Null when the file cannot be read or does
+ * not hold a YAML mapping. Cached per file until its size or modification
+ * time changes.
  */
-export const readWorkflowFileRoles = (location: string): string[] | null => {
+export const readWorkflowFileSecurity = (location: string): IWorkflowFileSecurity | null => {
   let mtimeMs: number;
   let size: number;
   try {
@@ -159,21 +173,28 @@ export const readWorkflowFileRoles = (location: string): string[] | null => {
     return null;
   }
 
-  const cached = fileRolesCache.get(location);
-  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.roles;
+  const cached = fileSecurityCache.get(location);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.security;
 
-  let roles: string[] | null = null;
+  let security: IWorkflowFileSecurity | null = null;
   try {
     const document = yaml.load(readFileSync(location, 'utf8'));
-    roles = document && typeof document === 'object' && !Array.isArray(document)
-      ? yamlSecurityRoles(document as any)
+    security = document && typeof document === 'object' && !Array.isArray(document)
+      ? { roles: yamlSecurityRoles(document as any), startFromSharedRuns: yamlMarksSharedRunStart(document) }
       : null;
   } catch {
-    roles = null;
+    security = null;
   }
-  fileRolesCache.set(location, { mtimeMs, size, roles });
-  return roles;
+  fileSecurityCache.set(location, { mtimeMs, size, security });
+  return security;
 };
+
+/**
+ * The `metadata.security.roles` of a YAML file. Null when the file cannot be
+ * read or does not hold a YAML mapping.
+ */
+export const readWorkflowFileRoles = (location: string): string[] | null =>
+  readWorkflowFileSecurity(location)?.roles ?? null;
 
 export interface IRegisteredWorkflowSecurity {
   /** False when the YAML could not be read: the roles are unknown. */
@@ -203,6 +224,25 @@ export const registeredWorkflowSecurity = (workflow: IRegisteredWorkflowEntry): 
   }
 
   return { known: true, roles: Array.from(roles) };
+};
+
+/**
+ * Whether a shared run may start this entry as a platform workflow: an
+ * operator marked it with `startFromSharedRuns: true` on its code
+ * registration, or with `metadata.security.startFromSharedRuns: true` in its
+ * YAML (the parsed definition the entry holds, else its file). False for
+ * anything that is, or looks, user-owned, whatever it carries; false for a
+ * hidden entry, a value other than `true`, and a file that cannot be read.
+ * See `workflow/YamlFlow/policy/SharedRunStartPolicy.ts`.
+ */
+export const startableFromSharedRuns = (workflow: IRegisteredWorkflowEntry | null | undefined): boolean => {
+  if (!workflow || typeof workflow !== 'object') return false;
+  if (looksUserOwnedWorkflowEntry(workflow as any) || isHiddenWorkflow(workflow)) return false;
+  if ((workflow as unknown as Record<string, unknown>)[SHARED_RUN_START_FIELD] === true) return true;
+  if (workflow.workflowType !== 'YAML') return false;
+  if (hasParsedDefinition(workflow)) return yamlMarksSharedRunStart(workflow.props);
+  const file = workflow.location ? readWorkflowFileSecurity(workflow.location) : null;
+  return file?.startFromSharedRuns === true;
 };
 
 /**

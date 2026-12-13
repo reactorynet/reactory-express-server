@@ -1186,6 +1186,9 @@
             "type": "string"
           },
           "description": "Required roles"
+        },
+        "startFromSharedRuns": {
+          "description": "Operator's mark on a platform workflow: a run of a user-owned workflow by someone other than its owner may start this workflow with invoke_workflow. Only true marks it; any other value leaves it unmarked. Refused on user-owned definitions."
         }
       }
     },
