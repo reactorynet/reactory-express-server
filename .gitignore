@@ -30,7 +30,8 @@ src/workflow/.sample_env
 
 
 src/data/clientConfigs/**
-!src/data/clientConfigs/helpers**
+!src/data/clientConfigs/helpers
+!src/data/clientConfigs/helpers/**
 # The directory itself must be re-included before anything inside it can be:
 # git never descends into an excluded directory, so `reactory/**` alone left
 # every newly added file under it silently ignored (existing files are only
