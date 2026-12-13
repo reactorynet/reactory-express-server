@@ -48,9 +48,16 @@ export interface ApiCallStepConfig {
   /** Whether to follow redirects */
   followRedirects?: boolean;
   
+  /**
+   * Expected status codes, as a top-level alias of `response.expectedStatus`.
+   * Catalog workflow YAML uses this key. When both are set,
+   * `response.expectedStatus` wins.
+   */
+  expectedStatusCodes?: number[];
+
   /** Response processing */
   response?: {
-    /** Expected status codes (default: 200-299) */
+    /** Expected status codes (default: 2xx). Takes precedence over `expectedStatusCodes`. */
     expectedStatus?: number[];
     
     /** How to parse response body */
@@ -107,7 +114,7 @@ export class ApiCallStep extends BaseYamlStep {
         const duration = Date.now() - startTime;
         
         // Check if status code is expected
-        const expectedStatus = resolvedConfig.response?.expectedStatus || this.getDefaultExpectedStatus();
+        const expectedStatus = this.getExpectedStatus(resolvedConfig);
         if (!expectedStatus.includes(response.status)) {
           throw new Error(`Unexpected status code: ${response.status}. Expected: ${expectedStatus.join(', ')}`);
         }
@@ -393,6 +400,42 @@ export class ApiCallStep extends BaseYamlStep {
   private getDefaultExpectedStatus(): number[] {
     return [200, 201, 202, 203, 204, 205, 206, 207, 208, 226];
   }
+
+  /**
+   * Status codes the step accepts: `response.expectedStatus` if set, else the
+   * top-level `expectedStatusCodes` alias, else the 2xx defaults.
+   * @param config - Resolved configuration
+   * @returns Array of expected status codes
+   */
+  private getExpectedStatus(config: ApiCallStepConfig): number[] {
+    if (config.response?.expectedStatus != null) {
+      return config.response.expectedStatus;
+    }
+    if (config.expectedStatusCodes != null) {
+      return config.expectedStatusCodes;
+    }
+    return this.getDefaultExpectedStatus();
+  }
+
+  /**
+   * Validate a list of expected status codes
+   * @param value - The configured list
+   * @param key - Config key, for messages
+   * @param errors - Error list to append to
+   * @param warnings - Warning list to append to
+   */
+  private validateStatusList(value: any, key: string, errors: string[], warnings: string[]): void {
+    if (!Array.isArray(value)) {
+      errors.push(`${key} must be an array`);
+      return;
+    }
+    if (value.some((code) => !Number.isInteger(code) || code < 100 || code > 599)) {
+      errors.push(`${key} must contain only HTTP status codes (integers 100-599)`);
+    }
+    if (value.length === 0) {
+      warnings.push(`${key} is empty, so every response status will fail the step`);
+    }
+  }
   
   /**
    * Resolve template variables in configuration
@@ -574,8 +617,8 @@ export class ApiCallStep extends BaseYamlStep {
           errors.push('response.bodyType must be one of: json, text, buffer');
         }
         
-        if (config.response.expectedStatus && !Array.isArray(config.response.expectedStatus)) {
-          errors.push('response.expectedStatus must be an array');
+        if (config.response.expectedStatus != null) {
+          this.validateStatusList(config.response.expectedStatus, 'response.expectedStatus', errors, warnings);
         }
         
         if (config.response.extract && !Array.isArray(config.response.extract)) {
@@ -584,6 +627,14 @@ export class ApiCallStep extends BaseYamlStep {
       }
     }
     
+    // Top-level alias of response.expectedStatus
+    if (config.expectedStatusCodes != null) {
+      this.validateStatusList(config.expectedStatusCodes, 'expectedStatusCodes', errors, warnings);
+      if (config.response && typeof config.response === 'object' && config.response.expectedStatus != null) {
+        warnings.push('expectedStatusCodes is ignored because response.expectedStatus is set');
+      }
+    }
+
     // Warnings
     if (config.timeout && config.timeout > 30000) {
       warnings.push('timeout is very long (>30s), this may cause workflow delays');
