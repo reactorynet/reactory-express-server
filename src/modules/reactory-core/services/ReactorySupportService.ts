@@ -337,7 +337,26 @@ class ReactorySupportService implements Reactory.Service.TReactorySupportService
 
     if (filter) {
       if (filter.status && filter.status.length > 0) {
+        // An explicitly selected status is authoritative, even when it is
+        // `closed`: a user who chose it asked to see those tickets.
         params.status = { $in: enumVariants(filter.status) };
+      } else {
+        // No status selected. `statusNot` is the caller-supplied exclusion;
+        // `excludeClosed` is the semantic default used by "My Open Tickets".
+        // Both are ignored when `status` is present (see above), which is what
+        // makes "default = non-closed, explicit filter = whatever was chosen"
+        // hold in one place for every client.
+        const excludedStatuses: string[] = [];
+        const statusNot = (filter as any).statusNot;
+        if (Array.isArray(statusNot)) {
+          excludedStatuses.push(...statusNot);
+        }
+        if ((filter as any).excludeClosed === true) {
+          excludedStatuses.push('closed');
+        }
+        if (excludedStatuses.length > 0) {
+          params.status = { $nin: enumVariants(excludedStatuses) };
+        }
       }
 
       if (filter.priority && filter.priority.length > 0) {

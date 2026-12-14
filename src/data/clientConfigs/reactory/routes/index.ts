@@ -640,6 +640,15 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     public: false,
     roles: ["USER"],
     componentFqn: "core.SupportTickets@1.0.0",
+    // The route's intent, declared rather than implied: the default view is
+    // every ticket except closed ones. `ReactoryMySupportTickets` also applies
+    // this as the server-side default, so the query is correct even before the
+    // UI/route props are available. Explicit status filters still win.
+    componentProps: {
+      defaultFilter: {
+        excludeClosed: true,
+      },
+    },
     args: [
       {
         key: "variant",
