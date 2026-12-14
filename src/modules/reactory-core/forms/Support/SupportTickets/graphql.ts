@@ -1,4 +1,5 @@
 import Reactory from '@reactorynet/reactory-core';
+import { SUPPORT_TICKET_NON_CLOSED_FILTER } from '../shared/ticketStatus';
 
 const graphql: Reactory.Forms.IFormGraphDefinition = {
   mutation: {
@@ -147,6 +148,14 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
         'query.page': 'paging.page',
         'query.pageSize': 'paging.pageSize',
         'query.status': 'filter.status',
+        // Default semantics for the user-facing list: exclude closed unless the
+        // caller (grid toolbar / list widget) supplied an explicit status.
+        // The service treats `status` as authoritative, so the explicit
+        // selection always wins over these defaults.
+        'props.defaultFilter.statusNot': 'filter.statusNot',
+        'props.defaultFilter.excludeClosed': 'filter.excludeClosed',
+        'formContext.props.defaultFilter.statusNot': 'filter.statusNot',
+        'formContext.props.defaultFilter.excludeClosed': 'filter.excludeClosed',
         'query.priority': 'filter.priority',
         'query.requestType': 'filter.requestType',
         'query.assignedTo': 'filter.assignedTo',
@@ -155,6 +164,9 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
         'query.reference': 'filter.reference',
       },
       resultType: 'object',
+      props: {
+        defaultFilter: SUPPORT_TICKET_NON_CLOSED_FILTER,
+      },
       resultMap: {
         'paging': 'paging',
         'tickets': 'data'

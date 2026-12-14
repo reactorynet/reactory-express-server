@@ -24,7 +24,14 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
   ...userGraphql,
   queries: {
     ...userGraphql.queries,
-    openTickets: { ...openTickets, name: 'ReactorySupportTickets', text: staffListText },
+    openTickets: {
+      ...openTickets,
+      name: 'ReactorySupportTickets',
+      text: staffListText,
+      // The user view declares a non-closed default. The staff grid must not
+      // inherit it: /support/admin intentionally lists every status.
+      props: {},
+    },
   },
 };
 
