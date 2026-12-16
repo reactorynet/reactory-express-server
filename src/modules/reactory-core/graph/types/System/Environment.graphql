@@ -42,7 +42,7 @@ extend type Query {
   sorted by key. The search looks at keys, descriptions and module ids.
   Requires the ADMIN role.
   """
-  ReactoryEnvironmentVariables(search: String, paging: PagingRequest): ReactoryEnvironmentVariablePage!
+  ReactoryEnvironmentVariables(search: String, paging: PagingRequest): ReactoryEnvironmentVariablePage! @auth(roles: ["ADMIN"])
 }
 
 extend type Mutation {
@@ -51,5 +51,5 @@ extend type Mutation {
   the audit log. The change is lost when the server restarts. Requires the
   ADMIN role.
   """
-  ReactorySetEnvironmentVariable(key: String!, value: String!): ReactoryEnvironmentVariable!
+  ReactorySetEnvironmentVariable(key: String!, value: String!): ReactoryEnvironmentVariable! @auth(roles: ["ADMIN"])
 }
