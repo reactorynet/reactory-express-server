@@ -19,6 +19,7 @@ const CoreTypeDefinitions = loadGraphQLTypeDefinitions([
   'System/FeatureFlag',
   'System/ReactoryRole',
   'System/ReactoryModule',
+  'System/Environment',
   'System/Region',
   'System/Natural',
   'Forms/Form',

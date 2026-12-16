@@ -29,6 +29,8 @@
  * WP-2 (communicator) adds ONE path, `/communicator/templates`, for the email
  * template editor. It is in this pinned list on purpose: the guard exists so a
  * route appears or disappears only when someone decides it should.
+ *
+ * `/environment` is the administrators' page for environment variables.
  */
 
 import routes from '../routes';
@@ -437,6 +439,7 @@ const EXPECTED_PATHS_AT_BASE = [
   '/data/sql-editor/*',
   '/docs/',
   '/docs/:slug',
+  '/environment',
   '/forgot',
   '/forms/*',
   '/forms/:formId',
