@@ -27,6 +27,7 @@ import ReactorySearchService from "./ReactorySearchService";
 import { RedisService } from "./RedisService";
 import RateLimiterService from './RateLimiterService';
 import { ReactoryAuditServiceDefinition } from './ReactoryAuditService';
+import { ReactoryEnvironmentServiceDefinition } from './ReactoryEnvironmentService';
 import ReactoryStatisticsService from './Statistics/StatisticsService';
 import { ReactoryCalendarService } from './ReactoryCalendarService';
 import { ReactoryCalendarEntryService } from './ReactoryCalendarEntryService';
@@ -69,6 +70,7 @@ const services = [
   RedisService,
   RateLimiterService,
   ReactoryAuditServiceDefinition,
+  ReactoryEnvironmentServiceDefinition,
   ReactoryStatisticsService,
   ReactoryCalendarService,
   ReactoryCalendarEntryService,

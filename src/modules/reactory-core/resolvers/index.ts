@@ -32,6 +32,7 @@ import AuditResolver from './System/AuditResolver';
 import FeatureFlagResolver from './System/FeatureFlagResolver';
 import ReactoryRoleResolver from './System/ReactoryRoleResolver';
 import ReactoryModuleResolver from './System/ReactoryModuleResolver';
+import EnvironmentResolver from './System/EnvironmentResolver';
 import SubresourceIntegrityResolver from './System/SubresourceIntegrityResolver';
 
 import { mergeGraphResolver } from '@reactory/server-core/utils';
@@ -73,4 +74,5 @@ export default mergeGraphResolver([
   FeatureFlagResolver,
   ReactoryRoleResolver,
   ReactoryModuleResolver,
+  EnvironmentResolver,
 ]);
