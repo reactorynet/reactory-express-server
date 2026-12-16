@@ -1,0 +1,55 @@
+"""
+An environment variable that one or more loaded modules use.
+"""
+type ReactoryEnvironmentVariable {
+  """
+  The key, which identifies the variable.
+  """
+  id: String!
+  key: String!
+  description: String
+  """
+  The value used when the variable is not set. Null for a secret.
+  """
+  defaultValue: String
+  """
+  The value in the running server. Always null for a secret.
+  """
+  value: String
+  """
+  Whether the variable has a value. Use this to see whether a secret is set.
+  """
+  isSet: Boolean!
+  secret: Boolean!
+  """
+  The component to edit the variable with. The default editor is used when null.
+  """
+  componentFqn: String
+  """
+  The ids of the modules that use the variable.
+  """
+  modules: [String!]!
+}
+
+type ReactoryEnvironmentVariablePage {
+  paging: PagingResult!
+  variables: [ReactoryEnvironmentVariable!]!
+}
+
+extend type Query {
+  """
+  The environment variables the loaded modules use, one entry for each key,
+  sorted by key. The search looks at keys, descriptions and module ids.
+  Requires the ADMIN role.
+  """
+  ReactoryEnvironmentVariables(search: String, paging: PagingRequest): ReactoryEnvironmentVariablePage! @auth(roles: ["ADMIN"])
+}
+
+extend type Mutation {
+  """
+  Sets an environment variable in the running server and records the change in
+  the audit log. The change is lost when the server restarts. Requires the
+  ADMIN role.
+  """
+  ReactorySetEnvironmentVariable(key: String!, value: String!): ReactoryEnvironmentVariable! @auth(roles: ["ADMIN"])
+}

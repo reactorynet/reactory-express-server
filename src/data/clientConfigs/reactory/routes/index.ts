@@ -217,6 +217,16 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     componentFqn: "reactory.ServerModules@1.0.0",
   },
   {
+    key: "environment",
+    title: "Environment",
+    path: "/environment",
+    public: false,
+    exact: true,
+    roles: ["ADMIN"],
+    // Registered by the reactory-core client plugin.
+    componentFqn: "core.EnvironmentVariables@1.0.0",
+  },
+  {
     key: "application_detail",
     title: "Application",
     path: "/applications/:applicationId",
