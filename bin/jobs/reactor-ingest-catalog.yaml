@@ -5,7 +5,9 @@ version: 1.0.0
 # for the cli
 partner: zepz-quotes
 user: werner.weber@gmail.com
-password: Password123!
+# Set REACTORY_CLI_PASSWORD before running this file. When it is empty the CLI
+# skips the sign-in and runs the jobs without a user.
+password: ${JSON.stringify(env.REACTORY_CLI_PASSWORD)}
 
 jobs:
   - command: Csv2Json
