@@ -21,6 +21,7 @@ import ReactoryFormService from './FormService';
 import ReactoryModuleCompilerService from './ReactoryModuleCompilerService';
 import ReactoryTranslationService from "./TranslationService";
 import ReactoryContentService from './ReactoryContentService';
+import { ReactoryArtifactServiceDefinition } from './ReactoryArtifactService';
 import ReactoryNLPService from './ReactoryNLPService';
 import ReactoryModelRegistry from "./ReactoryModelRegistryService";
 import ReactorySearchService from "./ReactorySearchService";
@@ -63,6 +64,7 @@ const services = [
   ReactoryModuleCompilerService.reactory,
   ReactoryTranslationService.reactory,
   ReactoryContentService.reactory,
+  ReactoryArtifactServiceDefinition,
   ReactoryNLPService,
   ReactoryModelRegistry,
   ReactorySearchService,

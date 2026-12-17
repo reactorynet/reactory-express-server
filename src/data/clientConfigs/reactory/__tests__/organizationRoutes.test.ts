@@ -431,6 +431,8 @@ const EXPECTED_PATHS_AT_BASE = [
   '/admin/ai/usage',
   '/admin/ai/usage/:userId',
   '/applications/:applicationId',
+  '/artifacts',
+  '/artifacts/:slug',
   '/blog/:blog_slug',
   '/communicator/templates',
   '/content',

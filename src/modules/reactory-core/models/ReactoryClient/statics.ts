@@ -17,6 +17,7 @@ import { acquireMasterLock, MasterLock } from "../../utils/MasterLock";
 // methods, which the shared interface does not declare yet.
 import type { OrganizationService } from "../../services/OrganizationService";
 import { buildRoleCatalogue, findUnknownRoles, normaliseRoles } from "../../roles";
+import { RUNTIME_ROUTE_ORIGIN } from "../../types/Artifact";
 
 const { clients } = CoreData;
 const CLIENT_CONFIGURATION_LOCK = "reactory-client-configuration-startup";
@@ -157,9 +158,10 @@ interface RouteSyncResult {
 
 /**
  * Synchronize routes for a client configuration
- * This ensures routes in the config match exactly what's in the database
+ * This ensures the database holds every route in the config, and no others
+ * except those added at runtime (see RUNTIME_ROUTE_ORIGIN)
  */
-const synchronizeRoutes = async (
+export const synchronizeRoutes = async (
   clientDocument: Reactory.Models.ReactoryClientDocument,
   configRoutes: Reactory.Routing.IReactoryRoute[],
   telemetry?: ClientConfigTelemetry
@@ -260,9 +262,19 @@ const synchronizeRoutes = async (
       }
     }
 
-    // Identify removed routes
+    // Identify removed routes. A route that was added while the server ran is in
+    // no configuration file, so it is kept rather than treated as removed, unless
+    // the configuration has since claimed its path.
+    const configPaths = new Set(configRoutes.map((r: any) => r.path).filter(Boolean));
     for (const [existingKey, existingRoute] of existingRouteMap) {
-      if (!configRouteKeys.has(existingKey)) {
+      if (configRouteKeys.has(existingKey)) continue;
+      if (
+        (existingRoute as any).origin === RUNTIME_ROUTE_ORIGIN &&
+        !configPaths.has((existingRoute as any).path)
+      ) {
+        updatedRoutes.push(existingRoute as any);
+        result.unchanged++;
+      } else {
         logger.debug(`Route ${existingKey} removed from configuration`);
         result.removed++;
       }
@@ -549,6 +561,28 @@ export interface IUpsertFromConfigOptions {
 }
 
 /**
+ * Drops empty `_id` objects from the collections a config holds.
+ *
+ * A collection the config leaves out stays out. The input is assigned over the
+ * stored application, so a key with the value `undefined` would erase what is
+ * stored: routes added at runtime, or the settings when only routes are updated.
+ */
+export const sanitizeCollections = (input: Record<string, any>): void => {
+  ["auth_config", "settings", "plugins", "themes", "featureFlags"]
+    .filter((field) => Array.isArray(input[field]))
+    .forEach((field) => {
+      input[field] = input[field].map((item: any) => {
+        if (!item || typeof item !== "object") return item;
+        const copy: any = { ...item };
+        if (copy._id && typeof copy._id === "object" && Object.keys(copy._id).length === 0) {
+          delete copy._id;
+        }
+        return copy;
+      });
+    });
+};
+
+/**
  * Apply reconcile semantics to a prepared input object.
  *
  * In reconcile mode an omitted reconcilable collection is the authoritative
@@ -651,24 +685,7 @@ const upsertFromConfig = async (
       delete (input as { publicKey?: string }).publicKey;
     }
 
-    const sanitizeArrayOfSubdocs = (arr: any[]) => {
-      if (!Array.isArray(arr)) return arr;
-      return arr.map(item => {
-        if (!item || typeof item !== 'object') return item;
-        const copy: any = { ...item };
-        if (copy._id && typeof copy._id === 'object' && Object.keys(copy._id).length === 0) {
-          delete copy._id;
-        }
-        return copy;
-      });
-    };
-
-    input.auth_config = sanitizeArrayOfSubdocs(input.auth_config);
-    input.settings = sanitizeArrayOfSubdocs(input.settings);
-    input.plugins = sanitizeArrayOfSubdocs(input.plugins);
-    input.themes = sanitizeArrayOfSubdocs(input.themes);
-    input.routes = sanitizeArrayOfSubdocs(input.routes);
-    input.featureFlags = sanitizeArrayOfSubdocs(input.featureFlags);
+    sanitizeCollections(input as Record<string, any>);
 
     // D5: in reconcile mode an omitted collection means "authoritative empty".
     // Set it to [] so Object.assign below clears the persisted value and the

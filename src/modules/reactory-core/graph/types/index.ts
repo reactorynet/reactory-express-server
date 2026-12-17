@@ -41,6 +41,7 @@ const CoreTypeDefinitions = loadGraphQLTypeDefinitions([
   'System/Translations',
   'System/Statistics',
   'System/ReactoryContent',
+  'System/ReactoryArtifact',
   'Communications/Notification',
   'SQL/ReactorySQL',
   'GraphQL/ReactoryGraphQL',
