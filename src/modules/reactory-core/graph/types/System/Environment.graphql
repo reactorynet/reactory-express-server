@@ -48,8 +48,11 @@ extend type Query {
 extend type Mutation {
   """
   Sets an environment variable in the running server and records the change in
-  the audit log. The change is lost when the server restarts. Requires the
-  ADMIN role.
+  the audit log. The change is lost when the server restarts.
+
+  Requires the ADMIN role, and more: a variable applies to every application on
+  the server, so the caller must hold ADMIN in all of them or be a system
+  administrator.
   """
   ReactorySetEnvironmentVariable(key: String!, value: String!): ReactoryEnvironmentVariable! @auth(roles: ["ADMIN"])
 }

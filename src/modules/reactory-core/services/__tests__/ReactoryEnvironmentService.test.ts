@@ -1,13 +1,26 @@
 import { ReactoryEnvironmentService } from '../ReactoryEnvironmentService';
 import coreEnv from '../../env';
 
+const mockApplications = jest.fn();
+jest.mock('../../models/ReactoryClient', () => ({
+  __esModule: true,
+  default: { find: () => ({ lean: () => ({ exec: () => mockApplications() }) }) },
+}));
+
 const PLAIN = 'REACTORY_ENVIRONMENT_TEST_PLAIN';
 const HIDDEN = 'REACTORY_ENVIRONMENT_TEST_HIDDEN';
 
-const setup = (roles: string[] = ['ADMIN']) => {
+/** An administrator of each application given. */
+const adminOf = (...applications: string[]) => ({
+  _id: 'user-1',
+  roles: [] as string[],
+  memberships: applications.map((clientId) => ({ clientId, enabled: true, roles: ['USER', 'ADMIN'] })) as any[],
+});
+
+const setup = (roles: string[] = ['ADMIN'], user: any = adminOf('app-1', 'app-2')) => {
   const logAuditEvent = jest.fn().mockResolvedValue({});
   const context: any = {
-    user: { _id: 'user-1' },
+    user,
     hasRole: (role: string) => roles.includes(role),
     modules: [
       {
@@ -24,6 +37,10 @@ const setup = (roles: string[] = ['ADMIN']) => {
   };
   return { service: new ReactoryEnvironmentService({}, context), context, logAuditEvent };
 };
+
+beforeEach(() => {
+  mockApplications.mockReset().mockResolvedValue([{ _id: 'app-1' }, { _id: 'app-2' }]);
+});
 
 afterEach(() => {
   delete process.env[PLAIN];
@@ -65,6 +82,69 @@ describe('ReactoryEnvironmentService', () => {
         after: { key: PLAIN, value: 'new' },
       }),
     );
+  });
+
+  describe('who may change a variable', () => {
+    const change = async (user: any) => {
+      const { service, logAuditEvent } = setup(['ADMIN'], user);
+      const result = service.setVariable(PLAIN, 'new');
+      await result.catch(() => undefined);
+      return { result, changed: process.env[PLAIN] === 'new', logAuditEvent };
+    };
+
+    it.each<[string, any]>([
+      ['an administrator of every application', adminOf('app-1', 'app-2')],
+      ['a system administrator', { _id: 'root', roles: ['SYSADMIN'], memberships: [] }],
+      ['the system user', { _id: 'system', roles: ['SYSTEM'], memberships: [] }],
+    ])('allows %s', async (_who, user) => {
+      const { result, changed } = await change(user);
+      await expect(result).resolves.toMatchObject({ key: PLAIN });
+      expect(changed).toBe(true);
+    });
+
+    it.each<[string, any]>([
+      ['an administrator of only one application', adminOf('app-1')],
+      [
+        'one whose other ADMIN role is in an organization',
+        {
+          ...adminOf('app-1'),
+          memberships: [
+            ...adminOf('app-1').memberships,
+            { clientId: 'app-2', organizationId: 'org-1', enabled: true, roles: ['ADMIN'] },
+          ],
+        },
+      ],
+      [
+        'one whose other membership is disabled',
+        {
+          ...adminOf('app-1'),
+          memberships: [...adminOf('app-1').memberships, { clientId: 'app-2', enabled: false, roles: ['ADMIN'] }],
+        },
+      ],
+      ['one with ADMIN only on the user itself', { _id: 'user-1', roles: ['ADMIN'], memberships: [] }],
+    ])('refuses %s', async (_who, user) => {
+      const { result, changed, logAuditEvent } = await change(user);
+      await expect(result).rejects.toThrow(/every application on this server/);
+      expect(changed).toBe(false);
+      expect(logAuditEvent).not.toHaveBeenCalled();
+    });
+
+    it('allows the administrator of the only application', async () => {
+      mockApplications.mockResolvedValue([{ _id: 'app-1' }]);
+      expect((await change(adminOf('app-1'))).changed).toBe(true);
+    });
+
+    it('refuses when the applications cannot be read', async () => {
+      mockApplications.mockRejectedValue(new Error('database is down'));
+      expect((await change(adminOf('app-1', 'app-2'))).changed).toBe(false);
+      mockApplications.mockResolvedValue([]);
+      expect((await change(adminOf('app-1', 'app-2'))).changed).toBe(false);
+    });
+
+    it('still shows the variables to an administrator of one application', async () => {
+      const { service } = setup(['ADMIN'], adminOf('app-1'));
+      await expect(service.listVariables()).resolves.toMatchObject({ paging: { total: 2 } });
+    });
   });
 
   it('never returns, records or logs the value of a secret', async () => {
