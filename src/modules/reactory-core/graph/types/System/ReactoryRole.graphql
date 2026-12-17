@@ -68,6 +68,13 @@ type ReactoryRoleCatalogue {
   module priority and name.
   """
   modules: [ReactoryRoleModule!]!
+  """
+  Roles that come from this server's data rather than a module's code, such as one
+  an administrator set on an AI provider to limit who may use it. They are also in
+  `roles`, and in a group of their own in `modules`. Offered when giving roles to a
+  user, so they need not be added to the application first.
+  """
+  accessRoles: [String!]!
 }
 
 extend type Query {

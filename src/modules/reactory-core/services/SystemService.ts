@@ -6,7 +6,7 @@ import { queryGraph as execql, mutateGraph as execml } from '@reactory/server-co
 import { map } from 'lodash';
 import { ComponentFQN, FQN2ID } from '@reactory/server-core/utils/string';
 import { ThemeService } from './ThemeService';
-import { buildRoleCatalogue, findUnknownRoles, normaliseRoles } from '../roles';
+import { findUnknownRoles, normaliseRoles, resolveRoleCatalogue } from '../roles';
 import { RUNTIME_ROUTE_ORIGIN } from '../types/Artifact';
 
 
@@ -512,7 +512,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
    */
   async updateApplicationRoles(clientId: string, roles: string[]): Promise<Reactory.Models.TReactoryClient> {
     const requested = normaliseRoles(roles);
-    const catalogue = buildRoleCatalogue(this.context?.modules);
+    const catalogue = await resolveRoleCatalogue(this.context);
     const unknownRoles = findUnknownRoles(requested, catalogue);
 
     if (unknownRoles.length > 0) {

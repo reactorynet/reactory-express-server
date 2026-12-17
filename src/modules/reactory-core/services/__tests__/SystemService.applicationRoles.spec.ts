@@ -1,4 +1,5 @@
 import SystemService from '../SystemService';
+import { registerRoleSource, unregisterRoleSource } from '../../roles';
 
 jest.mock('@reactory/server-core/logging', () => ({
   debug: jest.fn(),
@@ -163,5 +164,20 @@ describe('SystemService.updateApplicationRoles', () => {
     await service.updateApplicationRoles('client-1', ['ORGANIZATION_ADMIN', 'TUTOR', 'STUDENT']);
 
     expect(models.ReactoryClient.findByIdAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a role an administrator named in data, such as one that limits an AI provider', async () => {
+    registerRoleSource({
+      id: 'test.source', nameSpace: 'test', name: 'Test access', version: '1.0.0', roles: async () => ['GOOGLE_GEMINI'],
+    });
+    try {
+      models.ReactoryClient.findByIdAndUpdate.mockReturnValue(updateResult({ _id: 'client-1' }));
+      await service.updateApplicationRoles('client-1', ['USER', 'GOOGLE_GEMINI']);
+      expect(models.ReactoryClient.findByIdAndUpdate).toHaveBeenCalledWith(
+        'client-1', { $set: { applicationRoles: ['GOOGLE_GEMINI', 'USER'] } }, { new: true },
+      );
+    } finally {
+      unregisterRoleSource('test.source');
+    }
   });
 });
