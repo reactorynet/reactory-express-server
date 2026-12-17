@@ -231,6 +231,14 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       roles: ["ADMIN"],
     },
     {
+      // Same role as the `environment` route.
+      ordinal: 92,
+      title: "reactory:reactory.menu.environment",
+      link: "/environment",
+      icon: "tune",
+      roles: ["ADMIN"],
+    },
+    {
       ordinal: 9,
       title: "reactory:reactory.menu.my-comments",
       link: "/my/comments",
