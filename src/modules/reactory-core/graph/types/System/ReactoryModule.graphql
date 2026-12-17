@@ -1,0 +1,78 @@
+"""
+One thing a backend module supplies: a workflow, persona, macro, tool,
+service or form.
+"""
+type ReactoryModuleItem {
+  """
+  The item's FQN (nameSpace.name@version) when it has one. A persona's id is
+  its persona id, as ReactorPersonas reports it; a tool's id is its name.
+  """
+  id: String!
+  """
+  The item's name.
+  """
+  name: String!
+  """
+  The item's description or title, when provided.
+  """
+  description: String
+}
+
+"""
+A loaded backend module and what it supplies.
+"""
+type ReactoryModule {
+  """
+  The module id, or its FQN when no id is set.
+  """
+  id: String!
+  nameSpace: String!
+  name: String!
+  version: String!
+  description: String
+  """
+  The module load priority. Lower numbers load first.
+  """
+  priority: Int!
+  """
+  The ids of the modules this one depends on.
+  """
+  dependencies: [String!]!
+  """
+  The workflows the module registers. Their ids match RegisteredWorkflow.id.
+  """
+  workflows: [ReactoryModuleItem!]!
+  """
+  The AI personas loaded from the module's ai/persona folder.
+  """
+  personas: [ReactoryModuleItem!]!
+  """
+  The reactor macros the module declares.
+  """
+  macros: [ReactoryModuleItem!]!
+  """
+  The reactor tools the module declares.
+  """
+  tools: [ReactoryModuleItem!]!
+  """
+  The services the module registers.
+  """
+  services: [ReactoryModuleItem!]!
+  """
+  The forms the module registers.
+  """
+  forms: [ReactoryModuleItem!]!
+  """
+  The roles the module uses for access control.
+  """
+  roles: [String!]!
+}
+
+extend type Query {
+  """
+  Every backend module the server has loaded, with the workflows, personas,
+  macros, tools, services and forms it supplies. Sorted by load priority, then
+  name. Requires a signed-in user.
+  """
+  ReactoryModules: [ReactoryModule!]!
+}
