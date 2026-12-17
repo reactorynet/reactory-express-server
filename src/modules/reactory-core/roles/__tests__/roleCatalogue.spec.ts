@@ -5,6 +5,9 @@ import {
   normaliseRoles,
   REACTORY_PLATFORM_ROLES,
   REACTORY_SYSTEM_ROLES,
+  registerRoleSource,
+  resolveRoleCatalogue,
+  unregisterRoleSource,
 } from '../index';
 
 const moduleDef = (
@@ -154,5 +157,56 @@ describe('normaliseRoles', () => {
   it('handles nullish input', () => {
     expect(normaliseRoles(null)).toEqual([]);
     expect(normaliseRoles(undefined)).toEqual([]);
+  });
+});
+
+describe('resolveRoleCatalogue', () => {
+  const source = (roles: () => Promise<string[]>, id = 'test.source') =>
+    registerRoleSource({ id, nameSpace: 'test', name: 'Test access', version: '1.0.0', roles });
+  const context = (modules: Reactory.Server.IReactoryModule[] = []) =>
+    ({ modules, warn: jest.fn() } as unknown as Reactory.Server.IReactoryContext & { warn: jest.Mock });
+
+  afterEach(() => {
+    unregisterRoleSource('test.source');
+    unregisterRoleSource('test.broken');
+  });
+
+  it('is the module catalogue when nothing else provides roles', async () => {
+    const modules = [moduleDef({ roles: ['PRODUCT_MANAGER'] })];
+    expect(await resolveRoleCatalogue(context(modules))).toEqual(buildRoleCatalogue(modules));
+  });
+
+  it('adds roles an administrator named in data, so they can be given to users', async () => {
+    source(async () => ['GOOGLE_GEMINI', 'GOOGLE_GEMINI_NEON', 'GOOGLE_GEMINI']);
+    const catalogue = await resolveRoleCatalogue(context());
+    expect(catalogue.accessRoles).toEqual(['GOOGLE_GEMINI', 'GOOGLE_GEMINI_NEON']);
+    expect(catalogue.roles).toEqual(expect.arrayContaining(['GOOGLE_GEMINI', 'USER']));
+    expect(catalogue.modules).toEqual([
+      expect.objectContaining({ id: 'test.source', name: 'Test access', roles: ['GOOGLE_GEMINI', 'GOOGLE_GEMINI_NEON'] }),
+    ]);
+    expect(findUnknownRoles(['GOOGLE_GEMINI'], catalogue)).toEqual([]);
+  });
+
+  it('does not repeat a role that a module or the platform already provides', async () => {
+    source(async () => ['ADMIN', 'SYSTEM', 'PRODUCT_MANAGER']);
+    const catalogue = await resolveRoleCatalogue(context([moduleDef({ roles: ['PRODUCT_MANAGER'] })]));
+    expect(catalogue.accessRoles).toEqual([]);
+    expect(catalogue.modules).toHaveLength(1);
+  });
+
+  it('asks each time: a role set a moment ago is offered without a restart', async () => {
+    let roles: string[] = [];
+    source(async () => roles);
+    expect((await resolveRoleCatalogue(context())).accessRoles).toEqual([]);
+    roles = ['ANTHROPIC_FABLE'];
+    expect((await resolveRoleCatalogue(context())).accessRoles).toEqual(['ANTHROPIC_FABLE']);
+  });
+
+  it('keeps the rest of the catalogue when a source fails', async () => {
+    source(async () => { throw new Error('connection lost'); }, 'test.broken');
+    source(async () => ['GOOGLE_GEMINI']);
+    const ctx = context();
+    expect((await resolveRoleCatalogue(ctx)).accessRoles).toEqual(['GOOGLE_GEMINI']);
+    expect(ctx.warn).toHaveBeenCalledWith(expect.stringContaining('test.broken'));
   });
 });
