@@ -9,21 +9,30 @@ import { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
 const util = require("util");
 const exec = util.promisify(require("child_process").exec);
 
+const nvmDirectory = (): string =>
+  process.env.NVM_DIR || path.join(require("os").homedir(), ".nvm");
+
 /**
  * Build a shell command prefix that sources nvm.sh so that `nvm use` works
  * inside non-interactive shells spawned by child_process.exec().
  *
- * Falls back to an empty prefix when NVM_DIR is unset or nvm.sh is missing,
- * which means the system-default node/npx/yarn will be used instead.
+ * Falls back to an empty prefix when nvm.sh is missing, which means the
+ * system-default node/npx/yarn will be used instead.
+ *
+ * The directory is read from the environment by the shell (compilerEnv), not
+ * pasted into the command: a value in the command text is code.
  */
-const nvmPrefix = (): string => {
-  const nvmDir = process.env.NVM_DIR || path.join(require("os").homedir(), ".nvm");
-  const nvmSh = path.join(nvmDir, "nvm.sh");
-  if (fs.existsSync(nvmSh)) {
-    return `unset npm_config_prefix && source "${nvmSh}" && nvm use && `;
-  }
-  return "";
-};
+const nvmPrefix = (): string =>
+  fs.existsSync(path.join(nvmDirectory(), "nvm.sh"))
+    ? 'unset npm_config_prefix && source "$NVM_DIR/nvm.sh" && nvm use && '
+    : "";
+
+/** The environment of the compiler's shell commands, with the values they refer to. */
+const compilerEnv = (values: Record<string, string> = {}): NodeJS.ProcessEnv => ({
+  ...process.env,
+  NVM_DIR: nvmDirectory(),
+  ...values,
+});
 
 /**
  * Compute a SHA-1 checksum directly from a string buffer.
@@ -79,6 +88,27 @@ const acquireCompileLock = (moduleId: string): { release: () => void; ready: Pro
   compileLocks.set(moduleId, previous.then(() => gate));
   return { release: release!, ready: previous };
 };
+
+/** In every stub this service writes in place of a bundle that failed to compile. */
+const FAILURE_MARKER = "Compilation Failure for";
+
+const isFailureStub = (file: string): boolean => {
+  try {
+    return fs.readFileSync(file, "utf8").includes(FAILURE_MARKER);
+  } catch {
+    return false;
+  }
+};
+
+interface ICompileResult {
+  success: boolean;
+  messages: string[];
+  /** The compiler could not run, so the result says nothing about the source. */
+  compilerUnavailable?: boolean;
+}
+
+/** One installation per runtime folder and process, shared by concurrent compiles. */
+const compilerInstalls = new Map<string, Promise<void>>();
 
 /**
  * Resolves the root directory for data/plugins storage, falling back gracefully
@@ -574,6 +604,8 @@ class ReactoryModuleCompilerService
     // entry) triggers a rebuild.
     // ---------------------------------------------------------------
     let doCompile = false;
+    // The bundle on disk is, or becomes, a failure stub instead of the module.
+    let failed = false;
     if (!fs.existsSync(compiledFile)) {
       doCompile = true;
     } else {
@@ -609,20 +641,14 @@ class ReactoryModuleCompilerService
     const canBuild = fs.existsSync(buildScriptPath);
 
     if (doCompile && fs.existsSync(compiledFile)) {
-      try {
-        const existingContent = fs.readFileSync(compiledFile, "utf8");
-        const hasFailureScript = existingContent.includes("Compilation Failure for");
-        if (!hasFailureScript && (!canBuild || process.env.NODE_ENV === "production")) {
-          this.context.log(
-            `Using existing precompiled bundle for ${module.id} (build.sh available: ${canBuild}, prod: ${process.env.NODE_ENV === "production"})`,
-            { moduleId: module.id },
-            "info",
-            ReactoryModuleCompilerService.reactory.id,
-          );
-          doCompile = false;
-        }
-      } catch (readErr) {
-        // Continue if reading compiled file fails
+      if (!isFailureStub(compiledFile) && (!canBuild || process.env.NODE_ENV === "production")) {
+        this.context.log(
+          `Using existing precompiled bundle for ${module.id} (build.sh available: ${canBuild}, prod: ${process.env.NODE_ENV === "production"})`,
+          { moduleId: module.id },
+          "info",
+          ReactoryModuleCompilerService.reactory.id,
+        );
+        doCompile = false;
       }
     }
 
@@ -651,12 +677,13 @@ class ReactoryModuleCompilerService
           );
         }
       } else {
+        failed = true;
         // Compiler messages carry quotes, newlines and backticks; interpolating
         // them raw produced a stub that was itself a SyntaxError in the browser.
         const notification = `$reactory.createNotification(${JSON.stringify(`Compilation error on module ${module.id}, see console log for details`)}, { type: 'warning' });`;
         const errorLogs = result.messages.map((msg) => {
           that.context.log("Error compiling module", { message: msg }, "error");
-          return `$reactory.log(${JSON.stringify(`Compilation Failure for ${module.id} --> [${msg}]`)}, { module: ${JSON.stringify(module)} }, 'error');`;
+          return `$reactory.log(${JSON.stringify(`${FAILURE_MARKER} ${module.id} --> [${msg}]`)}, { module: ${JSON.stringify(module)} }, 'error');`;
         });
 
         const failureScript = `
@@ -683,7 +710,9 @@ class ReactoryModuleCompilerService
         // rollup on every request, while a genuine source edit still yields a
         // different checksum and therefore a fresh build. Writing nothing was
         // what made the module permanently unbuildable.
-        try {
+        // Not when the compiler could not run: then the same source may well
+        // build next time, and a missing checksum makes it try again.
+        if (!result.compilerUnavailable) try {
           durableWriteFile(checksumFile, newChecksum);
         } catch (writeErr) {
           that.context.log(
@@ -694,12 +723,17 @@ class ReactoryModuleCompilerService
           );
         }
       }
+    } else {
+      // An unchanged source is not rebuilt after a failure: the stub is still there.
+      failed = isFailureStub(compiledFile);
     }
 
     return {
       name: module.id,
       type: "script",
-      uri: safeCDNUrl(`plugins/__runtime__/lib/${module.id}.min.js?cs=${newChecksum}`),
+      // `error=true` is what compile-form-modules counts as a failure. Without it a build
+      // in which nothing compiled reported success and shipped the stubs.
+      uri: safeCDNUrl(`plugins/__runtime__/lib/${module.id}.min.js?cs=${newChecksum}${failed ? "&error=true" : ""}`),
       id: module.id,
       signature: newChecksum,
       signatureMethod: "sha1",
@@ -726,8 +760,8 @@ class ReactoryModuleCompilerService
     filesToWrite: Array<{ relative: string; content: string }>,
     compiledFile: string,
     runtimeBase: string,
-  ): Promise<{ success: boolean; messages: string[] }> {
-    const result = { success: false, messages: [] as string[] };
+  ): Promise<ICompileResult> {
+    const result: ICompileResult = { success: false, messages: [] };
 
     // Strict Production Freeze: never invoke Rollup in production
     if (process.env.NODE_ENV === "production") {
@@ -778,14 +812,37 @@ class ReactoryModuleCompilerService
         "error",
         ReactoryModuleCompilerService.reactory.id,
       );
+      result.compilerUnavailable = true;
       result.messages.push(`build.sh not found at ${buildScript}. Please ensure runtime compiler build scripts are deployed.`);
       return result;
     }
 
     try {
+      await this.ensureCompiler(runtimeBase);
+    } catch (installErr: any) {
+      this.context.log(
+        `Cannot compile module ${module.id}: the compiler's dependencies could not be installed`,
+        { installErr },
+        "error",
+        ReactoryModuleCompilerService.reactory.id,
+      );
+      result.compilerUnavailable = true;
+      result.messages.push(
+        `The compiler's dependencies could not be installed in ${runtimeBase}: ` +
+        `${installErr?.stderr || installErr?.stdout || installErr?.message || String(installErr)}`,
+      );
+      return result;
+    }
+
+    try {
       const { stdout, stderr, error } = await exec(
-        `${nvmPrefix()} ./build.sh rollup.${module.id}.js`,
-        { cwd: runtimeBase, encoding: "utf8", shell: "/bin/bash" },
+        `${nvmPrefix()} ./build.sh "$ROLLUP_CONFIG"`,
+        {
+          cwd: runtimeBase,
+          encoding: "utf8",
+          shell: "/bin/bash",
+          env: compilerEnv({ ROLLUP_CONFIG: `rollup.${module.id}.js` }),
+        },
       );
 
       this.context.log(
@@ -807,7 +864,7 @@ class ReactoryModuleCompilerService
         "error",
         ReactoryModuleCompilerService.reactory.id,
       );
-      result.messages.push(execErr?.stderr || execErr?.message || String(execErr));
+      result.messages.push(execErr?.stderr || execErr?.stdout || execErr?.message || String(execErr));
     }
 
     return result;
@@ -854,7 +911,7 @@ class ReactoryModuleCompilerService
       if(window && window.reactory) {
         var $reactory = window.reactory.api;
         $reactory.createNotification("Compilation error on module ${module.id}: " + ${JSON.stringify(errorMessage)}, { type: 'error' });
-        $reactory.log("Compilation Failure for ${module.id} --> [" + ${JSON.stringify(errorMessage)} + "]", { module: "${module.id}" }, 'error');
+        $reactory.log("${FAILURE_MARKER} ${module.id} --> [" + ${JSON.stringify(errorMessage)} + "]", { module: "${module.id}" }, 'error');
         ${compRegistrations.join('\n')}
       }
     `;
@@ -886,6 +943,46 @@ class ReactoryModuleCompilerService
       required: true,
       cacheProvider: "CDN",
     };
+  }
+
+  /**
+   * Installs what build.sh needs (rollup and its plugins) when it is missing.
+   *
+   * The runtime folder is part of the data repository, so it exists in a clean
+   * checkout without node_modules. Installing only when the folder itself was
+   * missing left rollup out of every CI build.
+   */
+  private ensureCompiler(runtimePath: string): Promise<void> {
+    if (fs.existsSync(path.join(runtimePath, "node_modules", "rollup", "package.json"))) {
+      return Promise.resolve();
+    }
+    let install = compilerInstalls.get(runtimePath);
+    if (!install) {
+      this.context.log(
+        "Running yarn install for the module compiler - this may take ~3 - 5 minutes depending on your connection",
+        { runtimePath },
+        "info",
+        ReactoryModuleCompilerService.reactory.id
+      );
+      // skip-build: the package list has native modules (canvas) that compiling does not use,
+      // and building them fails on a machine without a C++ compiler, such as a CI runner.
+      install = exec(`${nvmPrefix()}yarn install --mode=skip-build`, {
+        cwd: runtimePath,
+        shell: "/bin/bash",
+        env: compilerEnv(),
+        // yarn prints one line per package
+        maxBuffer: 64 * 1024 * 1024,
+      }).then(({ stdout, stderr }: { stdout: string; stderr: string }) => {
+        this.context.log(
+          "Module compiler installed",
+          { stdout, stderr },
+          "debug",
+          ReactoryModuleCompilerService.reactory.id
+        );
+      });
+      compilerInstalls.set(runtimePath, install);
+    }
+    return install;
   }
 
   async onStartup(): Promise<any> {
@@ -964,32 +1061,7 @@ class ReactoryModuleCompilerService
         );
       }
 
-      //run yarn install in the runtime folder
-      this.context.log(
-        "Running yarn Install - this may take ~3 - 5 minutes depending on your connection",
-        { runtimePath },
-        "debug",
-        ReactoryModuleCompilerService.reactory.id
-      );
-      const { stdout, stderr } = await exec(`${nvmPrefix()}yarn install`, {
-        cwd: runtimePath,
-        shell: "/bin/bash",
-      });
-
-      if (stdout.length > 0)
-        this.context.log(
-          `Yarn Install stdout`,
-          { stdout },
-          "debug",
-          ReactoryModuleCompilerService.reactory.id
-        );
-      if (stderr.length > 0)
-        this.context.log(
-          `NPM Install stderr`,
-          { stderr },
-          "debug",
-          ReactoryModuleCompilerService.reactory.id
-        );
+      await this.ensureCompiler(runtimePath);
     }
     if (!fs.existsSync(libPath)) fs.mkdirSync(libPath, { recursive: true });
     if (!fs.existsSync(srcPath)) fs.mkdirSync(srcPath, { recursive: true });

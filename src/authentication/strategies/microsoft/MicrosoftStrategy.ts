@@ -12,6 +12,7 @@ import Helpers, { OnDoneCallback } from '../helpers';
 import logger from '@reactory/server-core/logging';
 import { ReactoryClient } from '@reactory/server-modules/reactory-core/models';
 import { ErrorSanitizer, AuthAuditLogger } from '../security';
+import { loginFailureUrl, providerError, providerFailureReason, toLoginFailureReason } from '../loginFailure';
 import AuthTelemetry from '../telemetry';
 import TenantStrategyRegistry from '../TenantStrategyRegistry';
 import { startClientKey } from '../tenantOAuth';
@@ -344,12 +345,12 @@ export const useMicrosoftRoutes = (app: Application) => {
 
         if (err) {
           logger.error('Microsoft authentication error in callback', { error: err });
-          return res.redirect(failureRedirect);
+          return res.redirect(`${failureRedirect}&error=${providerFailureReason(req)}`);
         }
 
         if (!user) {
-          logger.warn('Microsoft authentication returned no user');
-          return res.redirect(failureRedirect);
+          logger.warn('Microsoft authentication returned no user', { clientKey, ...providerError(req) });
+          return res.redirect(`${failureRedirect}&error=${providerFailureReason(req)}`);
         }
 
         const token = typeof user === 'object' && 'token' in user
@@ -394,7 +395,7 @@ export const useMicrosoftRoutes = (app: Application) => {
         res.clearCookie('connect.sid');
         
         if (partner) {
-          res.redirect(`${partner.siteUrl}/error?auth_token=&message=Could not login via Microsoft`);
+          res.redirect(loginFailureUrl(partner.siteUrl, 'microsoft', toLoginFailureReason(req.query.error)));
         } else {
           res.status(401).send({
             error: 'Authentication with Microsoft failed',

@@ -14,6 +14,7 @@ import { ReactoryClient } from '@reactory/server-modules/reactory-core/models';
 import { StateManager, ErrorSanitizer, AuthAuditLogger } from '../security';
 import AuthTelemetry from '../telemetry';
 import { beginTenantOAuth, completeTenantOAuth, isCallbackFailure } from '../tenantOAuth';
+import { loginFailureUrl, providerFailureReason } from '../loginFailure';
 
 const {
   FACEBOOK_APP_ID = 'FACEBOOK_APP_ID',
@@ -272,7 +273,7 @@ export const useFacebookRoutes = (app: Application) => {
         AuthTelemetry.recordCSRFValidation('facebook', true);
 
         const { partner, strategyName } = resolved;
-        const failureRedirectUrl = `${partner.siteUrl}/auth/facebook/failure`;
+        const failureRedirectUrl = loginFailureUrl(partner.siteUrl, 'facebook', providerFailureReason(req));
 
         const onCompletion = (err: any, user: { token: string } | false) => {
           if (err) {
