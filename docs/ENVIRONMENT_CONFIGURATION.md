@@ -158,7 +158,9 @@ Add an entry whenever code starts to read a new variable:
 | `secret` | Whether the value must be hidden. A key that looks like a password, token or key is hidden when this is not set |
 | `componentFqn` | Client component that edits the variable. A text or password field is used when this is not set |
 
-Users with the `ADMIN` role can see and change these variables on the `/environment` page, which the `reactory` client lists in its main menu. The API never returns the value of a secret, and every change is written to the audit log.
+Users with the `ADMIN` role can see these variables on the `/environment` page, which the `reactory` client lists in its main menu. The API never returns the value of a secret.
+
+Changing a variable needs more than `ADMIN`, because `ADMIN` is a role in one application and a variable applies to every application on the server. The user must hold `ADMIN` in all of them (an application-level membership, not one of an organization), or hold it in the current application and have the `SYSADMIN` or `SYSTEM` role on the user itself. On a server with one application, its administrators can change variables as before. Every change is written to the audit log.
 
 A change on that page:
 

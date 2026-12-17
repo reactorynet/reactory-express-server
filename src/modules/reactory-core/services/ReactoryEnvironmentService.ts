@@ -1,6 +1,8 @@
 import Reactory from '@reactorynet/reactory-core';
 import { roles } from '@reactory/server-core/authentication/decorators';
-import ApiError from '@reactory/server-core/exceptions';
+import ApiError, { InsufficientPermissions } from '@reactory/server-core/exceptions';
+import ReactoryClient from '../models/ReactoryClient';
+import { canAdministerServer } from '../utils/partnerAuthority';
 import type { ReactoryAuditService } from './ReactoryAuditService';
 import {
   buildEnvironmentDefinitions,
@@ -61,8 +63,23 @@ export class ReactoryEnvironmentService implements Reactory.Service.IReactoryDef
   }
 
   /**
+   * Refuses everyone who does not administer the whole server. The process is
+   * shared by all applications on it, and some variables, such as the secret
+   * that signs sessions, protect every one of them.
+   */
+  private async assertCanChangeServer(): Promise<void> {
+    const applications = await ReactoryClient.find({}, { _id: 1 }).lean().exec();
+    if (canAdministerServer(this.context.user, applications.map(({ _id }: { _id: unknown }) => _id))) return;
+    throw new InsufficientPermissions(
+      'Environment variables apply to every application on this server. To change one you must be an administrator of all of them, or a system administrator.',
+    );
+  }
+
+  /**
    * Sets a declared variable in this process and records the change in the
    * audit log. The previous value is put back when the change cannot be recorded.
+   *
+   * ADMIN alone is not enough: it is a role in one application.
    */
   @roles(['ADMIN'])
   async setVariable(key: string, value: string): Promise<IEnvironmentVariable> {
@@ -71,6 +88,7 @@ export class ReactoryEnvironmentService implements Reactory.Service.IReactoryDef
     // arbitrary process settings such as NODE_OPTIONS.
     if (!definition) throw new ApiError(`${key} is not an environment variable that a loaded module declares`);
     if (typeof value !== 'string') throw new ApiError(`The value for ${key} must be text`);
+    await this.assertCanChangeServer();
 
     const previous = process.env[key];
     const before = describeEnvironmentVariable(definition);

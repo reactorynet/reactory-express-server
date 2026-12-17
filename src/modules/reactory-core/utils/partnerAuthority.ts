@@ -43,6 +43,19 @@ export const isPartnerAdministrator = (user: any, partnerId: any): boolean => {
 export const canAdministerPartner = (user: any, partnerId: any): boolean =>
   isSystemAdministrator(user) || isPartnerAdministrator(user, partnerId);
 
+/**
+ * Whether the user may change something that all applications on this server
+ * share, such as a setting of the running process. An administrator of one
+ * application may not: the change would reach the others too. So this needs a
+ * system administrator, or an administrator of every application here, which
+ * on a server with one application is simply its administrator.
+ */
+export const canAdministerServer = (user: any, partnerIds: readonly any[] | null | undefined): boolean =>
+  isSystemAdministrator(user)
+  || (Array.isArray(partnerIds)
+    && partnerIds.length > 0
+    && partnerIds.every((partnerId) => isPartnerAdministrator(user, partnerId)));
+
 /** Throws unless the caller may manage memberships of `partnerId`. */
 export const assertCanAdministerPartner = (
   context: Reactory.Server.IReactoryContext,
