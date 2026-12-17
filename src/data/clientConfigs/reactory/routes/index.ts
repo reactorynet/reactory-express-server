@@ -6,6 +6,7 @@ import {
   forgotpasswordroute,
   registerRoute,  
   communicatortemplatesroute,
+  artifactroutes,
 } from '@reactory/server-core/data/clientConfigs/helpers/defaultRoutes';
 import { ENVIRONMENT } from '@reactory/server-core/types/constants';
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
@@ -367,6 +368,12 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
       },
     },
   },
+
+  // --------------------
+  // Artifacts: pages built from content, forms and components. One that is
+  // published with a route of its own adds that route at runtime.
+  // --------------------
+  ...artifactroutes,
 
   {
     key: "data-graphiql",

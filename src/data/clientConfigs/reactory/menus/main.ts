@@ -204,6 +204,13 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       roles: ["USER", "CONTENT-EDITOR", "ADMIN", "DEVELOPER"],
     },
     {
+      ordinal: 5,
+      title: "Artifacts",
+      link: "/artifacts",
+      icon: "web",
+      roles: ["USER"],
+    },
+    {
       ordinal: 6,
       title: "reactory:reactory.menu.profile",
       link: "/profile/",
