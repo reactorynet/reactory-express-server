@@ -58,7 +58,7 @@ describe('validateDefinition', () => {
 
   // A tool result that was cut off must not be saved as if it were the page.
   it.each(['[DEPTH-LIMIT]', '[REDACTED]', 'key: [REDACTED]'])('refuses what is left of a removed part: %s', (left) => {
-    const props = { data: [], bars: [left] };
+    const props = { data: [] as unknown[], bars: [left] };
     expect(errorsOf({ blocks: [{ type: 'component', componentFqn: 'core.BarChart@1.0.0', props }] })[0]).toContain('left out when it was read');
   });
 
