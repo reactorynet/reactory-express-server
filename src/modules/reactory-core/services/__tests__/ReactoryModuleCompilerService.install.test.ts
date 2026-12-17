@@ -81,6 +81,19 @@ describe('ReactoryModuleCompilerService in a clean checkout', () => {
     expect(onDisk('One').trim()).toBe('compiled');
   });
 
+  it('never runs the nvm directory or the module id as shell code', async () => {
+    const nvm = path.join(root, 'nvm" ; touch from-nvm ; $(touch from-nvm2) "');
+    script(path.join(nvm, 'nvm.sh'), 'nvm() { echo "$@" >> "$NVM_DIR/used"; }');
+    process.env.NVM_DIR = nvm;
+    yarn(INSTALL);
+
+    const { uri } = await compile('One; touch from-id; $(touch from-id2)');
+
+    expect(uri).not.toContain('error=true');
+    expect(fs.readFileSync(path.join(nvm, 'used'), 'utf8')).toBe('use\nuse\n');
+    expect(fs.readdirSync(runtime).filter((file) => file.startsWith('from-'))).toEqual([]);
+  });
+
   it('reports a module that does not compile as failed, until its source changes', async () => {
     yarn(INSTALL);
     expect((await compile('One', 'BROKEN')).uri).toContain('error=true');

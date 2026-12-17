@@ -9,21 +9,30 @@ import { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
 const util = require("util");
 const exec = util.promisify(require("child_process").exec);
 
+const nvmDirectory = (): string =>
+  process.env.NVM_DIR || path.join(require("os").homedir(), ".nvm");
+
 /**
  * Build a shell command prefix that sources nvm.sh so that `nvm use` works
  * inside non-interactive shells spawned by child_process.exec().
  *
- * Falls back to an empty prefix when NVM_DIR is unset or nvm.sh is missing,
- * which means the system-default node/npx/yarn will be used instead.
+ * Falls back to an empty prefix when nvm.sh is missing, which means the
+ * system-default node/npx/yarn will be used instead.
+ *
+ * The directory is read from the environment by the shell (compilerEnv), not
+ * pasted into the command: a value in the command text is code.
  */
-const nvmPrefix = (): string => {
-  const nvmDir = process.env.NVM_DIR || path.join(require("os").homedir(), ".nvm");
-  const nvmSh = path.join(nvmDir, "nvm.sh");
-  if (fs.existsSync(nvmSh)) {
-    return `unset npm_config_prefix && source "${nvmSh}" && nvm use && `;
-  }
-  return "";
-};
+const nvmPrefix = (): string =>
+  fs.existsSync(path.join(nvmDirectory(), "nvm.sh"))
+    ? 'unset npm_config_prefix && source "$NVM_DIR/nvm.sh" && nvm use && '
+    : "";
+
+/** The environment of the compiler's shell commands, with the values they refer to. */
+const compilerEnv = (values: Record<string, string> = {}): NodeJS.ProcessEnv => ({
+  ...process.env,
+  NVM_DIR: nvmDirectory(),
+  ...values,
+});
 
 /**
  * Compute a SHA-1 checksum directly from a string buffer.
@@ -827,8 +836,13 @@ class ReactoryModuleCompilerService
 
     try {
       const { stdout, stderr, error } = await exec(
-        `${nvmPrefix()} ./build.sh rollup.${module.id}.js`,
-        { cwd: runtimeBase, encoding: "utf8", shell: "/bin/bash", env: process.env },
+        `${nvmPrefix()} ./build.sh "$ROLLUP_CONFIG"`,
+        {
+          cwd: runtimeBase,
+          encoding: "utf8",
+          shell: "/bin/bash",
+          env: compilerEnv({ ROLLUP_CONFIG: `rollup.${module.id}.js` }),
+        },
       );
 
       this.context.log(
@@ -955,7 +969,7 @@ class ReactoryModuleCompilerService
       install = exec(`${nvmPrefix()}yarn install --mode=skip-build`, {
         cwd: runtimePath,
         shell: "/bin/bash",
-        env: process.env,
+        env: compilerEnv(),
         // yarn prints one line per package
         maxBuffer: 64 * 1024 * 1024,
       }).then(({ stdout, stderr }: { stdout: string; stderr: string }) => {
