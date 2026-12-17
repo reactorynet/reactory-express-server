@@ -243,6 +243,36 @@ describe('WP-A5: tenant-scoped OAuth', () => {
       );
       expect(res.redirectedTo).toBe('/auth/okta/failure?error=state_mismatch');
     });
+
+    /** Follows the callback and the failure route, as the browser does. */
+    const refuse = async (query: Record<string, string>) => {
+      const routes = collectRoutes(useOktaRoutes);
+      const startReq = createReq({ params: { clientKey: 'tenant-a' } });
+      await routes['GET /auth/okta/start/:clientKey'](startReq, createRes(), jest.fn());
+      const callback = createRes();
+      await routes['GET /auth/okta/callback'](
+        createReq({ query: { ...query, state: startReq.session.authState }, session: startReq.session, context: {} }),
+        callback,
+        jest.fn(),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      const next = new URL(callback.redirectedTo, 'https://api.example.com');
+      const failure = createRes();
+      await routes[`GET ${next.pathname}`](createReq({ query: Object.fromEntries(next.searchParams) }), failure, jest.fn());
+      return failure.redirectedTo;
+    };
+
+    it.each([
+      ['not_assigned', { error: 'access_denied', error_description: 'User is not assigned to the client application.' }],
+      ['denied', { error: 'access_denied', error_description: 'The resource owner or authorization server denied the request.' }],
+      ['failed', { error: 'server_error', error_description: 'Something else' }],
+    ])('returns to the tenant login page with the reason %s', async (reason, query) => {
+      expect(await refuse(query as any)).toBe(`https://tenant-a.example.com/login?auth_error=${reason}&provider=okta`);
+    });
+
+    it("never puts the provider's own text in the login page URL", async () => {
+      expect(await refuse({ error: 'access_denied', error_description: 'Call +1 555 0100' })).not.toContain('555');
+    });
   });
 
   describe('completeTenantOAuth', () => {

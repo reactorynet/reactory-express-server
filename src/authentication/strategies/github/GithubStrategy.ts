@@ -14,6 +14,7 @@ import { ReactoryClient } from '@reactory/server-modules/reactory-core/models';
 import { StateManager, ErrorSanitizer, AuthAuditLogger } from '../security';
 import AuthTelemetry from '../telemetry';
 import { beginTenantOAuth, completeTenantOAuth, isCallbackFailure } from '../tenantOAuth';
+import { loginFailureUrl, providerFailureReason } from '../loginFailure';
 
 const {
   GITHUB_CLIENT_ID = 'GITHUB_CLIENT_ID',
@@ -292,7 +293,7 @@ export const useGithubRoutes = (app: Application) => {
         AuthTelemetry.recordCSRFValidation('github', true);
 
         const { partner, strategyName } = resolved;
-        const failureRedirectUrl = `${partner.siteUrl}/auth/github/failure`;
+        const failureRedirectUrl = loginFailureUrl(partner.siteUrl, 'github', providerFailureReason(req));
 
         const onCompletion = (err: any, user: { token: string } | false) => {
           if (err) {
