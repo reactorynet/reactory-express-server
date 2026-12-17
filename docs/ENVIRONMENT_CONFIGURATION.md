@@ -158,7 +158,7 @@ Add an entry whenever code starts to read a new variable:
 | `secret` | Whether the value must be hidden. A key that looks like a password, token or key is hidden when this is not set |
 | `componentFqn` | Client component that edits the variable. A text or password field is used when this is not set |
 
-Users with the `ADMIN` role can see and change these variables on the `/environment` page. The API never returns the value of a secret, and every change is written to the audit log.
+Users with the `ADMIN` role can see and change these variables on the `/environment` page, which the `reactory` client lists in its main menu. The API never returns the value of a secret, and every change is written to the audit log.
 
 A change on that page:
 
