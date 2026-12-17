@@ -48,7 +48,7 @@ describe('validateFormDefinition', () => {
   });
 
   // The server evaluates the title with lodash, so a template in it is code that runs on the server.
-  it.each(['${process.exit()}', '${form.name}', '<%= 1 %>'])('refuses the title %s', (title) => {
+  it.each(['${process.exit()}', '${props.form.name}', '<%= 1 %>'])('refuses the title %s', (title) => {
     expect(errorsOf(form({ title }))).toContain('title must be plain text');
   });
 
