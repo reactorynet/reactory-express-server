@@ -133,3 +133,35 @@ Every script in `bin/` conforms to this pattern:
 | `bin/build.sh` | `copy_env_file`, `source_env_file`, packages resolved `.env` into build tar |
 | `bin/depends.sh` | Checks for `.env.<env>`, falls back to base `.env` or `./.env` |
 | `bin/terraform.sh` | Sources base `.env` first if present, then environment override if present |
+
+---
+
+## 6. Declaring and Inspecting Variables
+
+Each module lists the environment variables it uses in its `env.ts` file, which its `index.ts` exports as the module's `env` property. Code outside `src/modules` declares its variables in `src/modules/reactory-core/env.ts`, because the core module ships with every build.
+
+Add an entry whenever code starts to read a new variable:
+
+```ts
+{
+  key: 'EXAMPLE_API_KEY',
+  description: 'API key for the example service.',
+  secret: true,
+}
+```
+
+| Property | Meaning |
+|----------|---------|
+| `key` | Name of the variable |
+| `description` | What the variable does |
+| `defaultValue` | Value used when the variable is not set. Leave it out for a secret |
+| `secret` | Whether the value must be hidden. A key that looks like a password, token or key is hidden when this is not set |
+| `componentFqn` | Client component that edits the variable. A text or password field is used when this is not set |
+
+Users with the `ADMIN` role can see and change these variables on the `/environment` page, which the `reactory` client lists in its main menu. The API never returns the value of a secret, and every change is written to the audit log.
+
+A change on that page:
+
+- applies only to the server process that handled the request
+- is lost when that process restarts, so update the `.env` file too
+- has no effect on code that read the variable at startup

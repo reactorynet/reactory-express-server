@@ -38,6 +38,7 @@ import {
   ReactoryCalendarServiceTrigger 
 } from "./ReactoryCalendar";
 import UserSession from "./UserSession";
+import ReactoryArtifact from "./ReactoryArtifact";
 import ReactoryClient from "./ReactoryClient";
 import ReactoryFeatureFlag from "./ReactoryFeatureFlag";
 import ReactoryModelMeta from "./ReactoryModelMeta";
@@ -131,6 +132,7 @@ export type CoreModelTypes =
   | typeof PersonalDemographic
   | typeof Project
   | typeof ProjectBoard
+  | typeof ReactoryArtifact
   | typeof ReactoryClient
   | typeof ReactoryFeatureFlag
   | typeof ReactoryResource
@@ -185,6 +187,7 @@ export type {
 export { default as PersonalDemographic } from './PersonalDemographic';
 export { default as Project } from './Project';
 export { default as ProjectBoard } from './ProjectBoard';
+export { default as ReactoryArtifact } from './ReactoryArtifact';
 export { default as ReactoryClient } from './ReactoryClient';
 export { default as ReactoryFeatureFlag } from './ReactoryFeatureFlag';
 export { ReactoryFeatureFlagValueSchema } from './ReactoryFeatureFlag';
@@ -658,6 +661,19 @@ export const ModelDefinitions: Reactory.IReactoryComponentDefinition<CoreModelTy
       component: ReactoryClient,
       domain: "model",
       onStartup: ReactoryClient.onStartup,
+      overwrite: true,
+      roles: [],
+      features: [],
+    },
+    {
+      nameSpace: "core",
+      version: "1.0.0",
+      name: "ReactoryArtifact",
+      description: "Pages assembled from content, forms and client components",
+      stem: "reactory-artifact",
+      tags: ["reactory-artifact", "artifact", "page"],
+      component: ReactoryArtifact,
+      domain: "model",
       overwrite: true,
       roles: [],
       features: [],

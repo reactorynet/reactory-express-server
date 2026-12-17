@@ -115,6 +115,9 @@ const ReactoryClientMongooseSchema = new mongoose.Schema<Reactory.Models.IReacto
         Mixed,
       ],
       componentProps: Mixed,
+      // 'runtime' for a route added while the server ran. Absent for a route
+      // that comes from the client configuration.
+      origin: String,
       _id: false,
     },
   ],

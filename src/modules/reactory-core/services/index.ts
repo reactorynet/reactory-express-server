@@ -21,12 +21,14 @@ import ReactoryFormService from './FormService';
 import ReactoryModuleCompilerService from './ReactoryModuleCompilerService';
 import ReactoryTranslationService from "./TranslationService";
 import ReactoryContentService from './ReactoryContentService';
+import { ReactoryArtifactServiceDefinition } from './ReactoryArtifactService';
 import ReactoryNLPService from './ReactoryNLPService';
 import ReactoryModelRegistry from "./ReactoryModelRegistryService";
 import ReactorySearchService from "./ReactorySearchService";
 import { RedisService } from "./RedisService";
 import RateLimiterService from './RateLimiterService';
 import { ReactoryAuditServiceDefinition } from './ReactoryAuditService';
+import { ReactoryEnvironmentServiceDefinition } from './ReactoryEnvironmentService';
 import ReactoryStatisticsService from './Statistics/StatisticsService';
 import { ReactoryCalendarService } from './ReactoryCalendarService';
 import { ReactoryCalendarEntryService } from './ReactoryCalendarEntryService';
@@ -62,6 +64,7 @@ const services = [
   ReactoryModuleCompilerService.reactory,
   ReactoryTranslationService.reactory,
   ReactoryContentService.reactory,
+  ReactoryArtifactServiceDefinition,
   ReactoryNLPService,
   ReactoryModelRegistry,
   ReactorySearchService,
@@ -69,6 +72,7 @@ const services = [
   RedisService,
   RateLimiterService,
   ReactoryAuditServiceDefinition,
+  ReactoryEnvironmentServiceDefinition,
   ReactoryStatisticsService,
   ReactoryCalendarService,
   ReactoryCalendarEntryService,

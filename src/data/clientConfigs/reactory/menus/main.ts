@@ -1,5 +1,6 @@
 
 import Reactory from '@reactorynet/reactory-core';
+import { codeCosmosLocation, codeCosmosMenuEntry } from '@reactory/server-core/data/clientConfigs/helpers/codeCosmos';
 
 const MainMenu: Reactory.UX.IReactoryMenuConfig = {
   name: "Main",
@@ -56,6 +57,8 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
           icon: "model_training",
           roles: ["USER", "DEVELOPER", "ADMIN"],
         },
+        // Only when REACTORY_NAVIGATOR_URL is set (see helpers/codeCosmos).
+        ...(codeCosmosLocation() ? [codeCosmosMenuEntry(6)] : []),
         {
           ordinal: 1,
           title: "reactory:reactory.menu.ai-admin-budgets",
@@ -201,6 +204,13 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       roles: ["USER", "CONTENT-EDITOR", "ADMIN", "DEVELOPER"],
     },
     {
+      ordinal: 5,
+      title: "Artifacts",
+      link: "/artifacts",
+      icon: "web",
+      roles: ["USER"],
+    },
+    {
       ordinal: 6,
       title: "reactory:reactory.menu.profile",
       link: "/profile/",
@@ -225,6 +235,14 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       title: "reactory:reactory.menu.organizations-manage",
       link: "/organizations/manage",
       icon: "manage_accounts",
+      roles: ["ADMIN"],
+    },
+    {
+      // Same role as the `environment` route.
+      ordinal: 92,
+      title: "reactory:reactory.menu.environment",
+      link: "/environment",
+      icon: "tune",
       roles: ["ADMIN"],
     },
     {

@@ -1,6 +1,7 @@
 import mongoose, { Schema } from 'mongoose';
 import Reactory from '@reactorynet/reactory-core';
 import { MetaSchema } from './shared'
+import { announceTicketChanged } from '../activity';
 
 export type ReactorySupportTicketDocument = Reactory.Models.IReactorySupportTicketDocument;
 
@@ -154,6 +155,21 @@ const SupportTicketSchema = new Schema<SupportTicketSchemaType>({
 SupportTicketSchema.virtual('isOverdue').get(function(this: Reactory.Models.IReactorySupportTicket) {
   if (!this.slaDeadline) return false;
   return new Date() > new Date(this.slaDeadline);
+});
+
+// Live activity (GET /activity/stream): announce every ticket write. A saved
+// document knows whether it was new; an updateOne/updateMany only knows its
+// filter, so it announces the ticket id when the filter names one.
+SupportTicketSchema.pre('save', function (this: any) {
+  this.$locals.wasNew = this.isNew;
+});
+SupportTicketSchema.post('save', function (doc: any) {
+  announceTicketChanged(doc?.$locals?.wasNew ? 'created' : 'updated', doc);
+});
+SupportTicketSchema.post(['updateOne', 'updateMany', 'findOneAndUpdate'], function (this: any, result: any) {
+  const filter = typeof this?.getFilter === 'function' ? this.getFilter() : {};
+  const target = result && result._id ? result : { _id: typeof filter?._id === 'object' && filter._id?.$in ? undefined : filter?._id };
+  announceTicketChanged('updated', target);
 });
 
 // Ensure virtuals are included when converting to JSON/Object

@@ -1,3 +1,8 @@
+import {
+  codeCosmosLocation,
+  codeCosmosWhitelistOrigin,
+} from '@reactory/server-core/data/clientConfigs/helpers/codeCosmos';
+
 let whitelist: string[] = [
   'https://apex.reactory.net',
   'http://apex.reactory.net',
@@ -34,6 +39,13 @@ if(REACTORY_APP_WHITELIST) {
       REACTORY_NATIVEAPP_URI || 'reactorynative://',
     ]
   }
+}
+
+// A navigator served from another origin (REACTORY_NAVIGATOR_URL) calls the API
+// from that origin, so it must pass the CORS and public-key origin checks.
+const codeCosmosOrigin = codeCosmosWhitelistOrigin(codeCosmosLocation());
+if (codeCosmosOrigin && !whitelist.includes(codeCosmosOrigin)) {
+  whitelist = [...whitelist, codeCosmosOrigin];
 }
 
 export default whitelist;
