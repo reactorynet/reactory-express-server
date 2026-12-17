@@ -1,13 +1,15 @@
 import Reactory from '@reactorynet/reactory-core';
 import { roles } from '@reactory/server-core/authentication/decorators';
 import { resolver, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver';
-import {
-  ENVIRONMENT_SERVICE_ID,
+import { ENVIRONMENT_SERVICE_ID } from '../../services/ReactoryEnvironmentService';
+// `import type`: decorators make these types part of the compiled code otherwise,
+// and Bun then fails to start because no such export exists.
+import type {
   IEnvironmentVariablePage,
   IEnvironmentVariableQuery,
   ReactoryEnvironmentService,
 } from '../../services/ReactoryEnvironmentService';
-import { IEnvironmentVariable } from '../../environment';
+import type { IEnvironmentVariable } from '../../environment';
 
 /** Resolver for the environment variables that the loaded modules use. */
 // `resolver` is a no-op class decorator that returns undefined, so it must be
