@@ -6,6 +6,7 @@ import {
   forgotpasswordroute,
   registerRoute,  
   communicatortemplatesroute,
+  artifactroutes,
 } from '@reactory/server-core/data/clientConfigs/helpers/defaultRoutes';
 import { ENVIRONMENT } from '@reactory/server-core/types/constants';
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
@@ -16,6 +17,7 @@ import {
   SUPPORT_TICKET_REFERENCE_PROP,
   SUPPORT_TICKET_REFERENCE_PARAM,
 } from '@reactory/server-core/modules/reactory-core/forms/Support/shared/ticketReference';
+import { codeCosmosLocation, codeCosmosRoute } from '@reactory/server-core/data/clientConfigs/helpers/codeCosmos';
 
 
 
@@ -216,6 +218,16 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     componentFqn: "reactory.ServerModules@1.0.0",
   },
   {
+    key: "environment",
+    title: "Environment",
+    path: "/environment",
+    public: false,
+    exact: true,
+    roles: ["ADMIN"],
+    // Registered by the reactory-core client plugin.
+    componentFqn: "core.EnvironmentVariables@1.0.0",
+  },
+  {
     key: "application_detail",
     title: "Application",
     path: "/applications/:applicationId",
@@ -356,6 +368,12 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
       },
     },
   },
+
+  // --------------------
+  // Artifacts: pages built from content, forms and components. One that is
+  // published with a route of its own adds that route at runtime.
+  // --------------------
+  ...artifactroutes,
 
   {
     key: "data-graphiql",
@@ -639,6 +657,15 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     public: false,
     roles: ["USER"],
     componentFqn: "core.SupportTickets@1.0.0",
+    // The route's intent, declared rather than implied: the default view is
+    // every ticket except closed ones. `ReactoryMySupportTickets` also applies
+    // this as the server-side default, so the query is correct even before the
+    // UI/route props are available. Explicit status filters still win.
+    componentProps: {
+      defaultFilter: {
+        excludeClosed: true,
+      },
+    },
     args: [
       {
         key: "variant",
@@ -732,6 +759,13 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
   // Opt-in per client; see the note on the export in defaultRoutes.
   communicatortemplatesroute,
 ];
+
+// Code Cosmos (the 3D system navigator) in an iframe, only when
+// REACTORY_NAVIGATOR_URL is set. See helpers/codeCosmos.
+const codeCosmos = codeCosmosLocation();
+if (codeCosmos) {
+  routes.push(codeCosmosRoute(codeCosmos));
+}
 
 
 // staticContentMappings.forEach((mapping) => {

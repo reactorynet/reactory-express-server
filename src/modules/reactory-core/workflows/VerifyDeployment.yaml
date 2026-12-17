@@ -18,21 +18,21 @@ inputs:
     required: false
     default: "https://api.reactory.net"
     description: "Target API base URL (e.g. https://api.reactory.net or http://localhost:4000)."
+  # No defaults for the credentials: this file is public. The caller supplies
+  # them, and verifyMultiClientAuthAndRoutes fails when either one is missing.
   adminEmail:
     type: string
-    required: false
-    default: "werner.weber@gmail.com"
-    description: "Administrator user email for authentication tests."
+    required: true
+    description: "Administrator user email for authentication tests. Required, no default."
   adminPassword:
     type: string
-    required: false
-    default: "Password123"
-    description: "Administrator user password."
+    required: true
+    description: "Administrator user password. Required, no default."
   clients:
     type: string
     required: false
     default: "reactory,booktutor"
-    description: "Comma-separated list of client IDs to verify."
+    description: "Comma-separated list of client IDs to verify. The password of each client is read from the server environment variable <CLIENT_KEY>_APPLICATION_PASSWORD."
   minRoutesReactory:
     type: string
     required: false
@@ -95,17 +95,38 @@ steps:
           const { URL } = require('url');
 
           const apiEndpoint = (process.env.API_ENDPOINT || 'https://api.reactory.net').replace(/\/+$/, '');
-          const adminEmail = process.env.ADMIN_EMAIL || 'werner.weber@gmail.com';
-          const adminPassword = process.env.ADMIN_PASSWORD || 'R3act0ry!W3rn3r#2026$Apex';
+
+          // An input that was not supplied arrives here as its unresolved
+          // template text, not as an empty string, so treat that as missing too.
+          function readInput(name) {
+            const value = process.env[name];
+            if (!value || !value.trim() || /^\$\{inputs?\.[^}]*\}$/.test(value.trim())) return undefined;
+            return value;
+          }
+
+          const adminEmail = readInput('ADMIN_EMAIL');
+          const adminPassword = readInput('ADMIN_PASSWORD');
           const targetClients = (process.env.CLIENTS || 'reactory,booktutor').split(',').map(s => s.trim());
           const minRoutesReactory = parseInt(process.env.MIN_ROUTES_REACTORY || '30', 10);
           const minRoutesBooktutor = parseInt(process.env.MIN_ROUTES_BOOKTUTOR || '25', 10);
 
-          const clientSecrets = {
-            reactory: 'bYGgEjp9U9BBi3R3RPx8DAjm+8thTKdpymngp2kU+50=',
-            booktutor: 'booktutor-password',
-            reactor: 'reactor-secret'
-          };
+          // Same variable the server uses for the client's .env file, for example
+          // BOOKTUTOR_APPLICATION_PASSWORD for the client "booktutor".
+          function clientPasswordVariable(clientKey) {
+            return clientKey.toUpperCase().replace(/-/g, '_') + '_APPLICATION_PASSWORD';
+          }
+
+          const missing = [];
+          if (!adminEmail) missing.push('workflow input "adminEmail"');
+          if (!adminPassword) missing.push('workflow input "adminPassword"');
+          for (const clientKey of targetClients) {
+            const variable = clientPasswordVariable(clientKey);
+            if (!process.env[variable]) missing.push('environment variable ' + variable);
+          }
+          if (missing.length > 0) {
+            console.error('[Verify] Missing required credentials: ' + missing.join(', ') + '. There are no default credentials; supply them and run the workflow again.');
+            process.exit(1);
+          }
 
           function sendRequest(urlPath, method, headers, payload) {
             return new Promise((resolve, reject) => {
@@ -150,7 +171,7 @@ steps:
             console.log(`🔍 Verifying Client: [${clientKey}]`);
             console.log(`======================================================`);
 
-            const pwd = clientSecrets[clientKey] || `${clientKey}-secret`;
+            const pwd = process.env[clientPasswordVariable(clientKey)];
             const baseHeaders = {
               'x-client-key': clientKey,
               'x-client-pwd': pwd

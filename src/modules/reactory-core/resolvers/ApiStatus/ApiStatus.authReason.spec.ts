@@ -36,4 +36,14 @@ describe('ApiStatus.authReason', () => {
 
     expect(resolver.authReason(undefined, {}, context)).toBe('session_revoked');
   });
+
+  it('reports an expired token distinctly', () => {
+    // An expired bearer token is rejected by the JWT strategy; the anonymous
+    // strategy then answers the request, so without this reason the client
+    // would treat a sign-out as a normal anonymous page and render its
+    // catch-all instead of /login.
+    const context: any = { authFailure: { state: 'token_expired', reason: 'token_expired' } };
+
+    expect(resolver.authReason(undefined, {}, context)).toBe('token_expired');
+  });
 });

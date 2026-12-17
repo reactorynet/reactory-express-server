@@ -71,6 +71,7 @@ JWT_AUD=app.yourapp.com                # Default: app.reactory.net
 # JWT Token Expiration
 JWT_EXP_AMOUNT=24                      # Default: 24
 JWT_EXP_UNIT=h                         # Default: h (h=hours, d=days, m=minutes)
+JWT_MAX_SESSION_DAYS=30                # Default: 30 (renewal limit after the first sign-in)
 ```
 
 ---

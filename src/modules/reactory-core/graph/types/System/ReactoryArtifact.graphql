@@ -1,0 +1,115 @@
+"""
+The address of an artifact that has a route of its own.
+"""
+type ReactoryArtifactRoute {
+  key: String!
+  path: String!
+  title: String
+}
+
+"""
+A page assembled from managed content, forms and client components.
+"""
+type ReactoryArtifact {
+  id: ObjID!
+  slug: String!
+  title: String!
+  description: String
+  icon: String
+  tags: [String]
+  """
+  Roles that may read the page. Empty means every signed-in user.
+  """
+  roles: [String]
+  """
+  draft or published
+  """
+  status: String!
+  """
+  The version that `definition` holds.
+  """
+  version: Int!
+  publishedVersion: Int
+  publishedAt: Date
+  """
+  True when the draft differs from what readers see. Only editors see this.
+  """
+  hasUnpublishedChanges: Boolean!
+  """
+  True when `definition` is the draft rather than the publication.
+  """
+  preview: Boolean!
+  """
+  The layout, blocks and data sources of the page.
+  """
+  definition: Any!
+  route: ReactoryArtifactRoute
+  """
+  Where the page is, relative to the application.
+  """
+  url: String!
+  canEdit: Boolean!
+  canPublish: Boolean!
+  createdBy: User
+  createdAt: Date
+  updatedAt: Date
+}
+
+type PagedReactoryArtifacts {
+  paging: PagingResult
+  artifacts: [ReactoryArtifact]
+}
+
+type ReactoryArtifactIssue {
+  path: String!
+  message: String!
+}
+
+"""
+The outcome of a change to an artifact. A change that was refused has
+`success: false` and says what to correct.
+"""
+type ReactoryArtifactResult {
+  success: Boolean!
+  message: String!
+  artifact: ReactoryArtifact
+  errors: [ReactoryArtifactIssue!]!
+  warnings: [ReactoryArtifactIssue!]!
+}
+
+input ReactoryArtifactInput {
+  slug: String!
+  title: String
+  description: String
+  icon: String
+  tags: [String!]
+  roles: [String!]
+  definition: Any
+}
+
+input ReactoryArtifactRouteInput {
+  path: String!
+  title: String
+}
+
+extend type Query {
+  """
+  One artifact, or null when there is none that the caller may see. `preview`
+  asks for the draft, which only an editor gets.
+  """
+  ReactoryArtifact(slug: String!, preview: Boolean): ReactoryArtifact
+  ReactoryArtifacts(search: String, status: String, paging: PagingRequest): PagedReactoryArtifacts
+}
+
+extend type Mutation {
+  """
+  Creates an artifact or changes its draft. `baseVersion` is required for a change.
+  """
+  ReactoryArtifactSave(input: ReactoryArtifactInput!, baseVersion: Int): ReactoryArtifactResult @auth(roles: ["USER"])
+  """
+  Shows the draft to readers. `route` gives the page an address of its own and needs ADMIN.
+  """
+  ReactoryArtifactPublish(slug: String!, route: ReactoryArtifactRouteInput): ReactoryArtifactResult @auth(roles: ["ADMIN", "DEVELOPER", "CONTENT-EDITOR"])
+  ReactoryArtifactUnpublish(slug: String!): ReactoryArtifactResult @auth(roles: ["ADMIN", "DEVELOPER", "CONTENT-EDITOR"])
+  ReactoryArtifactDelete(slug: String!): ReactoryArtifactResult @auth(roles: ["USER"])
+}
