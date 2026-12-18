@@ -11,6 +11,7 @@ import {
   getRouteAccessPolicies,
   IResolvedRouteAccess,
 } from '../routeAccess';
+import { getValidatedClient, setValidatedClient } from './validatedClientCache';
 
 
 const { NODE_ENV  } = process.env
@@ -29,13 +30,9 @@ const { NODE_ENV  } = process.env
 // without a code change or a deploy. The defaults reproduce the list that used to
 // live here.
 
-/**
- * A list of validated clients
- * to keep in memory for quick access
- */
-const validatedClients: {
-  [key: string]: { client: Reactory.Models.IReactoryClientDocument, timestamp: number},
-} = {};
+// Applications whose credentials were checked are kept in memory for five
+// minutes: see `validatedClientCache.ts`. Changes made through SystemService
+// drop the application's entries, so the next request loads it again.
 
 /**
  * The reactory client authentication middleware is responsible for authenticating
@@ -188,10 +185,11 @@ export const ReactoryClientAuthenticationMiddleware = (req: Reactory.Server.Reac
     const cacheKey = `${clientId}:${clientPwd || serviceKey || ''}:${clientPublicKey ? `${clientPublicKey}@${origin}` : ''}`;
     try {
       if (clientPwd || serviceKey || (clientPublicKey && origin)) {
-        if (validatedClients[cacheKey] !== undefined && validatedClients[cacheKey].timestamp > Date.now() - 300000){
+        const cachedClient = getValidatedClient(cacheKey);
+        if (cachedClient !== undefined) {
           // @ts-ignore
-          req.partner = validatedClients[cacheKey].client;
-          context.partner = validatedClients[cacheKey].client;
+          req.partner = cachedClient;
+          context.partner = cachedClient;
           next();
           return;
         }
@@ -229,7 +227,7 @@ export const ReactoryClientAuthenticationMiddleware = (req: Reactory.Server.Reac
           // @ts-ignore
           req.partner = clientResult;
           context.partner = clientResult;
-          validatedClients[cacheKey] = { client: clientResult, timestamp: Date.now()};
+          setValidatedClient(cacheKey, clientResult);
           next();
         }
       }).catch((clientGetError) => {

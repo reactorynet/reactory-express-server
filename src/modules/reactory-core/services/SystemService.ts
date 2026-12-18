@@ -8,6 +8,7 @@ import { ComponentFQN, FQN2ID } from '@reactory/server-core/utils/string';
 import { ThemeService } from './ThemeService';
 import { findUnknownRoles, normaliseRoles, resolveRoleCatalogue } from '../roles';
 import { RUNTIME_ROUTE_ORIGIN } from '../types/Artifact';
+import { invalidateValidatedClient } from '@reactory/server-core/express/middleware/validatedClientCache';
 
 
 interface IModuleValidationResult {
@@ -326,6 +327,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     (client as any).routes = routes;
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -352,6 +354,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     (client as any).routes = routes;
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -367,6 +370,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     );
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -408,6 +412,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     client.markModified('routes');
     await client.save();
     this.refreshPartnerRoutes(client);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -425,13 +430,15 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     client.markModified('routes');
     await client.save();
     this.refreshPartnerRoutes(client);
+    this.forgetCachedApplication(clientId, client);
     return true;
   }
 
   /**
-   * The client middleware keeps an application's record for five minutes. This
-   * updates the copy that this process holds, so that a page reload shows the
-   * change. Other server processes follow when their copy expires.
+   * The client middleware keeps an application's record for five minutes.
+   * `forgetCachedApplication` drops it for the next request; this updates the
+   * copy that the current request already holds. Other server processes
+   * follow when their copy expires.
    *
    * The routes are already stored, so they must not count as a change to this
    * copy. Other code saves it, for example to add a setting, and saving these
@@ -442,6 +449,20 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     if (!partner || String(partner._id) !== String(client._id)) return;
     partner.routes = client.routes;
     if (typeof partner.unmarkModified === 'function') partner.unmarkModified('routes');
+  }
+
+  /**
+   * Drops this application from the client middleware's cache once a change
+   * to it is stored, so the next request loads the stored application and
+   * answers with the change. The credential is checked again on that request.
+   * Other applications keep their entries.
+   *
+   * This reaches only this server process. Others follow when their copy
+   * expires, after five minutes at most.
+   */
+  private forgetCachedApplication(clientId: string, client?: unknown): void {
+    const key = (client as { key?: unknown } | null | undefined)?.key;
+    invalidateValidatedClient({ id: clientId, key: typeof key === 'string' ? key : undefined });
   }
 
   async reorderRoutes(clientId: string, routeIds: string[]): Promise<Reactory.Models.TReactoryClient> {
@@ -472,6 +493,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     (client as any).routes = reordered;
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -495,6 +517,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { $set: { menus: menuIds } },
       { new: true },
     ).exec();
+    this.forgetCachedApplication(clientId, updated);
     return updated!;
   }
 
@@ -533,6 +556,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { new: true },
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -543,6 +567,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { new: true },
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -553,6 +578,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { new: true },
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -567,6 +593,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     flags[index] = { ...flags[index].toObject?.() ?? flags[index], ...(featureFlag as any) };
     (client as any).featureFlags = flags;
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -578,6 +605,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       (f: any) => f.feature !== feature,
     );
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -597,15 +625,19 @@ class SystemService implements Reactory.Service.IReactorySystemService {
 
     // `requireExisting: false` preserves the historical contract: the pointer
     // was stored verbatim, without checking the client's theme list.
-    return this.themeService()
+    const updated = await this.themeService()
       .setActiveTheme(client as any, themeName, undefined, { requireExisting: false });
+    this.forgetCachedApplication(clientId, client);
+    return updated;
   }
 
   async saveTheme(clientId: string, theme: any): Promise<Reactory.Models.TReactoryClient> {
     const client = await ReactoryClient.findById(clientId).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
 
-    return this.themeService().saveTheme(client as any, theme);
+    const updated = await this.themeService().saveTheme(client as any, theme);
+    this.forgetCachedApplication(clientId, client);
+    return updated;
   }
 
   async deleteTheme(clientId: string, themeName: string): Promise<Reactory.Models.TReactoryClient> {
@@ -614,7 +646,9 @@ class SystemService implements Reactory.Service.IReactorySystemService {
 
     // Clients historically fell back to the default theme name rather than a
     // null pointer when the last theme was removed.
-    return this.themeService().deleteTheme(client as any, themeName, { emptyFallback: 'reactory' });
+    const updated = await this.themeService().deleteTheme(client as any, themeName, { emptyFallback: 'reactory' });
+    this.forgetCachedApplication(clientId, client);
+    return updated;
   }
 
   async publishThemeCss(themeName: string, cssContent: string, clientId?: string): Promise<boolean> {
@@ -631,7 +665,9 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       }
     }
 
-    return this.themeService().publishThemeCss(themeName, cssContent, holder);
+    const published = await this.themeService().publishThemeCss(themeName, cssContent, holder);
+    if (holder) this.forgetCachedApplication(clientId, holder);
+    return published;
   }
 
   async getThemeCss(themeName: string): Promise<string> {
