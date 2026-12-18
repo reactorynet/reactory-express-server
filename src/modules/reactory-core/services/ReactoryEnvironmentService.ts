@@ -9,6 +9,7 @@ import {
   describeEnvironmentVariable,
   searchEnvironmentDefinitions,
   IEnvironmentVariable,
+  IEnvironmentVariableDefinition,
 } from '../environment';
 
 export const ENVIRONMENT_SERVICE_ID = 'core.ReactoryEnvironmentService@1.0.0';
@@ -17,6 +18,33 @@ const AUDIT_SERVICE_ID = 'core.ReactoryAuditService@1.0.0';
 const REDACTED = '[REDACTED]';
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
+
+/**
+ * For each variable with a change running or waiting, the end of its last
+ * change. These promises never reject, and a key leaves the map when its last
+ * change ends.
+ */
+const changesInProgress = new Map<string, Promise<void>>();
+
+/**
+ * Runs the changes of one variable one after another, in the order they come,
+ * whichever service instance takes them. A change that cannot be recorded then
+ * puts back the value from before it, and never undoes a later change.
+ * Changes of different variables do not wait for each other.
+ */
+const changeInTurn = <T>(key: string, change: () => Promise<T>): Promise<T> => {
+  const result = (changesInProgress.get(key) ?? Promise.resolve()).then(change);
+  // The next change waits for this one to end, whether it succeeds or fails.
+  const ended = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  changesInProgress.set(key, ended);
+  void ended.then(() => {
+    if (changesInProgress.get(key) === ended) changesInProgress.delete(key);
+  });
+  return result;
+};
 
 export interface IEnvironmentVariableQuery {
   search?: string | null;
@@ -78,6 +106,7 @@ export class ReactoryEnvironmentService implements Reactory.Service.IReactoryDef
   /**
    * Sets a declared variable in this process and records the change in the
    * audit log. The previous value is put back when the change cannot be recorded.
+   * Changes of the same variable wait for each other.
    *
    * ADMIN alone is not enough: it is a role in one application.
    */
@@ -90,6 +119,16 @@ export class ReactoryEnvironmentService implements Reactory.Service.IReactoryDef
     if (typeof value !== 'string') throw new ApiError(`The value for ${key} must be text`);
     await this.assertCanChangeServer();
 
+    return changeInTurn(key, () => this.applyChange(definition, value));
+  }
+
+  /**
+   * Reads, sets and records one change. It must run inside changeInTurn: if
+   * another change of the variable started while this one waited for the audit
+   * log, putting back the previous value would undo that change.
+   */
+  private async applyChange(definition: IEnvironmentVariableDefinition, value: string): Promise<IEnvironmentVariable> {
+    const { key } = definition;
     const previous = process.env[key];
     const before = describeEnvironmentVariable(definition);
     process.env[key] = value;
