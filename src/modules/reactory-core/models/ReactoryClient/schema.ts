@@ -21,6 +21,27 @@ const ReactoryApplicationPluginSchema = new mongoose.Schema<Reactory.Platform.IR
   integrity: String,
 }, { _id: false });
 
+/**
+ * Viewport overrides of a route's header or footer. No default: Mongoose gives an
+ * array path an empty array otherwise, and every route would then be stored with
+ * a header and footer it never configured.
+ */
+const SlotViewports = {
+  type: [
+    {
+      sizes: [String],
+      minWidth: Number,
+      maxWidth: Number,
+      show: Boolean,
+      componentFqn: String,
+      props: Mixed,
+      propsMap: Mixed,
+      _id: false,
+    },
+  ],
+  default: undefined as undefined,
+};
+
 export const ServiceKeySchema = new mongoose.Schema({
   label: { type: String, required: true },
   keyHash: { type: String, required: true },
@@ -103,6 +124,7 @@ const ReactoryClientMongooseSchema = new mongoose.Schema<Reactory.Models.IReacto
         componentFqn: String,
         props: Mixed,
         propsMap: Mixed,
+        viewports: SlotViewports,
       },
       footer: {
         show: Boolean,
@@ -110,6 +132,7 @@ const ReactoryClientMongooseSchema = new mongoose.Schema<Reactory.Models.IReacto
         componentFqn: String,
         props: Mixed,
         propsMap: Mixed,
+        viewports: SlotViewports,
       },
       args: [
         Mixed,
