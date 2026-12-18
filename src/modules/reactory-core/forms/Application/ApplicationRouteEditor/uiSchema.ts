@@ -75,6 +75,7 @@ const uiSchema: Reactory.Schema.IFormUISchema = {
       },
       { props: { xs: 12 } },
       { propsMap: { xs: 12 } },
+      { viewports: { xs: 12 } },
     ],
     show: { 'ui:widget': 'CheckboxWidget' },
     props: {
@@ -84,6 +85,12 @@ const uiSchema: Reactory.Schema.IFormUISchema = {
     propsMap: {
       'ui:widget': 'JsonEditorWidget',
       'ui:options': { helperText: 'Declarative props mapping for the header component' },
+    },
+    viewports: {
+      'ui:widget': 'JsonEditorWidget',
+      'ui:options': {
+        helperText: 'A different header per viewport size, e.g. [{ "sizes": ["mobile"], "componentFqn": "reactory.MobileBottomHeader@1.0.0" }]',
+      },
     },
   },
   footer: {
@@ -96,6 +103,7 @@ const uiSchema: Reactory.Schema.IFormUISchema = {
       },
       { props: { xs: 12 } },
       { propsMap: { xs: 12 } },
+      { viewports: { xs: 12 } },
     ],
     show: { 'ui:widget': 'CheckboxWidget' },
     props: {
@@ -105,6 +113,12 @@ const uiSchema: Reactory.Schema.IFormUISchema = {
     propsMap: {
       'ui:widget': 'JsonEditorWidget',
       'ui:options': { helperText: 'Declarative props mapping for the footer component' },
+    },
+    viewports: {
+      'ui:widget': 'JsonEditorWidget',
+      'ui:options': {
+        helperText: 'A different footer per viewport size, e.g. [{ "sizes": ["mobile"], "componentFqn": "reactory.BottomNavigationFooter@1.0.0" }]',
+      },
     },
   },
 };

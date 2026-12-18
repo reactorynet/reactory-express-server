@@ -1,4 +1,26 @@
 """
+Style of a menu item at some screen sizes
+"""
+type MenuItemViewport {
+  """
+  Theme breakpoint keys (xs, sm, md, lg, xl) or mobile, tablet and desktop
+  """
+  sizes: [String]
+  """
+  Narrowest window, in pixels, the style applies to
+  """
+  minWidth: Int
+  """
+  Widest window, in pixels, the style applies to
+  """
+  maxWidth: Int
+  """
+  MUI sx style used at these sizes
+  """
+  sx: Any
+}
+
+"""
 MenuItem for the menu
 """
 type MenuItem {
@@ -23,9 +45,23 @@ type MenuItem {
   """
   external: Boolean
   """
-  The icon for the menu item
+  The icon for the menu item: a Material icon name
   """
   icon: String
+  """
+  A picture shown in place of the icon: a web address, a path on this site or a
+  data:image address. The icon is shown if the picture does not load.
+  """
+  image: String
+  """
+  MUI sx style for the menu item, e.g. { "color": "primary.main" }
+  """
+  sx: Any
+  """
+  Styles for some screen sizes, applied over sx. Every matching entry applies,
+  in order, so a later entry wins where two set the same property.
+  """
+  viewports: [MenuItemViewport]
   """
   The roles for the menu item
   """
