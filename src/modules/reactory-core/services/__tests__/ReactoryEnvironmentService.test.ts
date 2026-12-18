@@ -38,11 +38,43 @@ const setup = (roles: string[] = ['ADMIN'], user: any = adminOf('app-1', 'app-2'
   return { service: new ReactoryEnvironmentService({}, context), context, logAuditEvent };
 };
 
+/** Audit writes the current test started and may not have finished. */
+const openAudits: Array<() => void> = [];
+
+/** An audit write that finishes when the test says so. */
+const pendingAudit = () => {
+  let succeed!: () => void;
+  let fail!: (error: Error) => void;
+  const write = new Promise<void>((resolve, reject) => {
+    succeed = resolve;
+    fail = reject;
+  });
+  openAudits.push(succeed);
+  return { write, succeed, fail };
+};
+
+/** Lets every change that is not waiting on something run as far as it can. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+/**
+ * How a change ended. Taken as soon as the change starts, so a change that
+ * fails while the test waits for another one fails the test, not the run.
+ */
+const outcome = <T>(change: Promise<T>) =>
+  change.then(
+    (value) => ({ value, error: undefined as Error | undefined }),
+    (error: Error) => ({ value: undefined as T | undefined, error }),
+  );
+
 beforeEach(() => {
   mockApplications.mockReset().mockResolvedValue([{ _id: 'app-1' }, { _id: 'app-2' }]);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Changes of one variable wait for each other in every service instance, so
+  // a change a failed test left waiting would hold up the next test's changes.
+  openAudits.splice(0).forEach((succeed) => succeed());
+  await settle();
   delete process.env[PLAIN];
   delete process.env[HIDDEN];
 });
@@ -172,6 +204,107 @@ describe('ReactoryEnvironmentService', () => {
     process.env[PLAIN] = 'old';
     await expect(service.setVariable(PLAIN, 'new')).rejects.toThrow(/was not changed/);
     expect(process.env[PLAIN]).toBe('old');
+  });
+
+  // Each change below comes through its own service instance, as two requests would.
+  describe('changes that overlap', () => {
+    it('keeps a recorded change when an earlier change of the same variable cannot be recorded', async () => {
+      process.env[PLAIN] = 'old';
+      const first = setup();
+      const audit = pendingAudit();
+      first.logAuditEvent.mockReturnValueOnce(audit.write);
+      const second = setup();
+
+      const failed = outcome(first.service.setVariable(PLAIN, 'first'));
+      const recorded = outcome(second.service.setVariable(PLAIN, 'second'));
+      await settle();
+      audit.fail(new Error('database is down'));
+
+      expect((await failed).error?.message).toMatch(/was not changed/);
+      expect(await recorded).toMatchObject({ value: { key: PLAIN, value: 'second' } });
+      expect(process.env[PLAIN]).toBe('second');
+      // The second change starts from the value the undone change put back.
+      expect(second.logAuditEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ before: { key: PLAIN, value: 'old' }, after: { key: PLAIN, value: 'second' } }),
+      );
+    });
+
+    it('runs the changes of one variable one after another, in order', async () => {
+      process.env[PLAIN] = 'old';
+      const first = setup();
+      const audit = pendingAudit();
+      first.logAuditEvent.mockReturnValueOnce(audit.write);
+      const second = setup();
+      const third = setup();
+
+      const changes = [
+        outcome(first.service.setVariable(PLAIN, 'first')),
+        outcome(second.service.setVariable(PLAIN, 'second')),
+        outcome(third.service.setVariable(PLAIN, 'third')),
+      ];
+      await settle();
+      expect(process.env[PLAIN]).toBe('first');
+      expect(second.logAuditEvent).not.toHaveBeenCalled();
+      expect(third.logAuditEvent).not.toHaveBeenCalled();
+
+      audit.succeed();
+      expect((await Promise.all(changes)).map(({ error }) => error)).toEqual([undefined, undefined, undefined]);
+      expect(process.env[PLAIN]).toBe('third');
+      expect(second.logAuditEvent.mock.calls[0][0]).toMatchObject({
+        before: { value: 'first' },
+        after: { value: 'second' },
+      });
+      expect(third.logAuditEvent.mock.calls[0][0]).toMatchObject({
+        before: { value: 'second' },
+        after: { value: 'third' },
+      });
+    });
+
+    it('does not hold up a change of another variable', async () => {
+      const slow = setup();
+      const audit = pendingAudit();
+      slow.logAuditEvent.mockReturnValueOnce(audit.write);
+      const other = setup();
+
+      const waiting = outcome(slow.service.setVariable(PLAIN, 'slow'));
+      let otherDone = false;
+      const done = outcome(other.service.setVariable(HIDDEN, 'other')).then((result) => {
+        otherDone = true;
+        return result;
+      });
+      await settle();
+      expect(otherDone).toBe(true);
+      expect(process.env[HIDDEN]).toBe('other');
+
+      audit.succeed();
+      expect((await Promise.all([waiting, done])).map(({ error }) => error)).toEqual([undefined, undefined]);
+      expect(process.env[PLAIN]).toBe('slow');
+    });
+
+    it('frees the variable when a change throws', async () => {
+      process.env[PLAIN] = 'old';
+      const broken = setup();
+      const audit = pendingAudit();
+      broken.logAuditEvent.mockReturnValueOnce(audit.write);
+      // An error the change does not turn into its own message.
+      broken.context.error.mockImplementation(() => {
+        throw new Error('the log is unavailable');
+      });
+      const queued = setup();
+
+      const thrown = outcome(broken.service.setVariable(PLAIN, 'broken'));
+      const next = outcome(queued.service.setVariable(PLAIN, 'queued'));
+      await settle();
+      audit.fail(new Error('database is down'));
+
+      expect((await thrown).error?.message).toBe('the log is unavailable');
+      expect(await next).toMatchObject({ value: { value: 'queued' } });
+      expect(queued.logAuditEvent.mock.calls[0][0]).toMatchObject({ before: { value: 'old' } });
+
+      // A change that comes after all of them is not held up either.
+      await expect(setup().service.setVariable(PLAIN, 'later')).resolves.toMatchObject({ value: 'later' });
+      expect(process.env[PLAIN]).toBe('later');
+    });
   });
 });
 
