@@ -395,6 +395,34 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     // Replaces core.SQLQueryForm@1.0.0 (ReactoryForm-based).
     componentFqn: "core.SQLQueryEditor@1.0.0",
   },
+
+  // --------------------
+  // Chrome Browser Bridge: the pairing overview and one session view.
+  // The overview lists paired Chrome sessions; the session page is the
+  // session-specific surface (tab from ?tab=). `CHROME_USER` is the narrow
+  // role that grants the chrome_* tools without the broader developer roles.
+  // --------------------
+  {
+    key: "reactor-chrome-bridge",
+    title: "Chrome Browser Bridge",
+    path: "/reactor/chrome",
+    exact: true,
+    public: false,
+    roles: ["ADMIN", "DEVELOPER", "CHROME_USER"],
+    componentFqn: "core.ChromeBridgePage@1.0.0",
+  },
+  {
+    key: "reactor-chrome-bridge-session",
+    title: "Chrome Session",
+    path: "/reactor/chrome/:sessionId",
+    exact: true,
+    public: false,
+    roles: ["ADMIN", "DEVELOPER", "CHROME_USER"],
+    componentFqn: "core.ChromeBridgeSessionPage@1.0.0",
+    componentProps: {
+      sessionId: "${route.sessionId}",
+    },
+  },
   {
     key: "reactor",
     title: "Reactory Reactor",

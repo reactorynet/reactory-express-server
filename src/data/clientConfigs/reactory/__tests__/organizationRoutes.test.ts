@@ -31,6 +31,10 @@
  * route appears or disappears only when someone decides it should.
  *
  * `/environment` is the administrators' page for environment variables.
+ *
+ * Chrome Browser Bridge adds TWO paths, `/reactor/chrome` (the pairing / device
+ * overview) and `/reactor/chrome/:sessionId` (one session). Both are pinned in
+ * the list below on purpose, with roles ADMIN / DEVELOPER / CHROME_USER.
  */
 
 import routes from '../routes';
@@ -460,6 +464,8 @@ const EXPECTED_PATHS_AT_BASE = [
   '/reactor/ai/models',
   '/reactor/ai/providers',
   '/reactor/chat/*',
+  '/reactor/chrome',
+  '/reactor/chrome/:sessionId',
   '/reactor/graph/:projectId?/:nodeId?',
   '/reactor/project/:id',
   '/reactor/projects',

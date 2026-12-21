@@ -87,6 +87,13 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
           icon: "account_balance_wallet",
           roles: ["USER"],
         },
+        {
+          ordinal: 11,
+          title: "reactory:reactory.menu.reactor-chrome-bridge",
+          link: "/reactor/chrome",
+          icon: "devices",
+          roles: ["ADMIN", "DEVELOPER", "CHROME_USER"],
+        },
       ],
     },
     {
