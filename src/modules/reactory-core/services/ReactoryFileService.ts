@@ -336,6 +336,26 @@ export class ReactoryFileService
     const files: Reactory.Models.IReactoryFile[] = [];
     const folders: { name: string; path: string }[] = [];
 
+    // A file's `path` must be something `resolveContentPath(path, "user")` can
+    // turn back into the same file. Only the hosted profile home
+    // (`${APP_DATA_ROOT}/profiles/{user}/files/{partner}/home`) is exposed as a
+    // data-root-relative path, which the client maps back to a home-relative
+    // one. Anything else - desktop mode, or a workspace folder that happens to
+    // live under APP_DATA_ROOT such as reactory-data - keeps its absolute path;
+    // stripping the data root there produced `/plugins/readme.md`, which the
+    // resolver joined under the home root and reported as FILE_NOT_FOUND.
+    const appDataRoot = path.resolve(process.env.APP_DATA_ROOT ?? APP_DATA_ROOT ?? '/');
+    const homeRoot = path.resolve(this.userHomeRoot());
+    const exposeAsDataRootRelative = (filePath: string): string => {
+      if (
+        isPathInsideOrEqual(homeRoot, appDataRoot)
+        && isPathInsideOrEqual(filePath, homeRoot)
+      ) {
+        return `/${path.relative(appDataRoot, filePath).split(path.sep).join('/')}`;
+      }
+      return filePath;
+    };
+
     fs.readdirSync(absoluteFolder, { withFileTypes: true }).forEach((dirent) => {
       const isHiddenName = dirent.name.startsWith(".");
       if (isHiddenName && !includeHidden) {
@@ -369,7 +389,7 @@ export class ReactoryFileService
           createdAt: stats.birthtime,
           updatedAt: stats.mtime,
           partner: this.context.partner._id,
-          path: filePath.replace(APP_DATA_ROOT, ""),
+          path: exposeAsDataRootRelative(filePath),
           alt: [],
           algo: "",
           owner: this.context.user._id,
