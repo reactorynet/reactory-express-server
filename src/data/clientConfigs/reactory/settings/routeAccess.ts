@@ -73,6 +73,18 @@ const RouteAccessSetting = {
         cors: false,
         description: 'Google Pub/Sub push receiver — token-verified',
       },
+      // Chrome Browser Bridge pairing exchange. The Reactory Browser Bridge
+      // extension POSTs the 6-digit code it was given; its Origin is
+      // `chrome-extension://<id>` (not a web origin and per-install for an
+      // unpacked build), and it sends no tenant headers. The single-use code is
+      // the credential (5-minute TTL, 10 attempts/min per IP). No `methods`:
+      // the path has one route (POST) and a preflight OPTIONS must match too.
+      {
+        path: '/reactor-chrome/bridge/pair',
+        tenantAuth: false,
+        cors: false,
+        description: 'Chrome Browser Bridge pairing — single-use pairing code is the credential',
+      },
     ],
   },
   roles: ['ADMIN'],
