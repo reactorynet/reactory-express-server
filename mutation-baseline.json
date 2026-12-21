@@ -4,9 +4,9 @@
     "Written by `yarn test:mutation:update-baseline`; see docs/MUTATION_TESTING.md in reactory-express-server. `score` and `mutants` are informational."
   ],
   "stryker": "10.1.1",
-  "score": 56.85,
-  "mutants": 2118,
-  "undetected": 914,
+  "score": 57.22,
+  "mutants": 2120,
+  "undetected": 907,
   "files": {
     "src/application/decorators/audit/audit.ts": {
       "mutants": 162,
@@ -74,9 +74,9 @@
       "score": 58.45
     },
     "src/express/cors.ts": {
-      "mutants": 249,
-      "undetected": 208,
-      "score": 16.47
+      "mutants": 251,
+      "undetected": 201,
+      "score": 19.92
     },
     "src/express/middleware/ReactoryClient.ts": {
       "mutants": 256,
