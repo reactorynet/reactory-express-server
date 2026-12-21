@@ -141,7 +141,11 @@ const CorsDelegate: CorsOptionsDelegate = (
       // CORS exemptions come from the same route-access policy the tenant-auth
       // middleware uses, so the two cannot drift apart. Path only: a bypass path
       // inside the query string must not skip CORS.
-      const requestPath = (request.url || '').split('?')[0];
+      //
+      // Use originalUrl, not url: this handler is mounted with `app.use('*')`,
+      // which rewrites `req.url` to '/', so routing off `url` made every path
+      // policy miss (a `cors: false` exemption could never match).
+      const requestPath = (request.originalUrl || request.url || '').split('?')[0];
       const candidateKey: string | undefined =
         request.partner?.key ||
         ((request.headers && (request.headers['x-client-key'] || request.headers['X-Client-Key'])) as string) ||

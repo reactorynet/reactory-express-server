@@ -97,4 +97,14 @@ describe('route access form — contract with the engine', () => {
       });
     });
   });
+
+  it('ships the Chrome bridge pairing exemption (extension origin, no tenant key)', () => {
+    const data: any = (RouteAccessSetting as any).data;
+    const pair = data.policies.find((policy: any) => policy.path === '/reactor-chrome/bridge/pair');
+    expect(pair).toBeDefined();
+    expect(pair.tenantAuth).toBe(false);
+    expect(pair.cors).toBe(false);
+    // No `methods`: a preflight OPTIONS must match as well as the POST.
+    expect(pair.methods).toBeUndefined();
+  });
 });
