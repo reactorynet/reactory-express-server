@@ -4,6 +4,20 @@ import path from 'path';
 import { ObjectId } from 'mongodb';
 import { ReactoryFileService } from '../ReactoryFileService';
 
+// makeFreshService re-requires the service under a temp APP_DATA_ROOT. Without
+// this mock that also re-initialises the winston file transport inside tmpRoot,
+// which afterEach deletes, and the late log writes crash unrelated suites.
+jest.mock('@reactory/server-core/logging', () => ({
+  __esModule: true,
+  default: {
+    debug: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    log: jest.fn(),
+  },
+}));
+
 const makeCtx = (roles: string[] = ['USER']): any => ({
   user: { _id: new ObjectId() },
   partner: { _id: new ObjectId(), key: 'reactory' },
@@ -151,6 +165,53 @@ describe('ReactoryFileService — workspace support', () => {
     });
     expect(nestedListing.path).toBe(nestedPath);
     expect(filenames(nestedListing)).toEqual(['deep.ts']);
+  });
+
+  /**
+   * The service captures APP_DATA_ROOT from process.env at module load, so a
+   * service imported at the top of this file never sees `tmpRoot` as its data
+   * root. Load a fresh copy after the env is set so the data-root strip is
+   * actually exercised against the workspace folders created under tmpRoot.
+   */
+  const makeFreshService = (context: any) => {
+    let Fresh: typeof ReactoryFileService;
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires, global-require
+      Fresh = require('../ReactoryFileService').ReactoryFileService;
+    });
+    return new Fresh!({}, context);
+  };
+
+  it('returns absolute file paths for workspace folders that live under APP_DATA_ROOT', () => {
+    // Regression: listDirectoryContents stripped APP_DATA_ROOT from every file
+    // path, so a workspace folder under the data root (e.g. "Data & Assets" ->
+    // reactory-data) returned "/plugins/readme.md". The user-scope resolver
+    // then joined that under the home root and reported FILE_NOT_FOUND.
+    const service = makeFreshService(ctx);
+    const result = service.getUserFiles(ctx.user._id, folder1Path, {
+      workspace: workspacePath,
+    });
+
+    expect(result.files.map((f) => f.path)).toEqual([
+      path.join(folder1Path, 'index.ts'),
+    ]);
+  });
+
+  it('workspace file paths under APP_DATA_ROOT resolve back to the same file in desktop mode', async () => {
+    // Mirror a real desktop layout: the data root (reactory-data) is nested
+    // inside the user's home, not equal to it, so a data-root-relative path
+    // like "/module-core/index.ts" joined under home misses the file.
+    process.env.IS_DESKTOP_INSTALL = 'true';
+    process.env.REACTOR_HOME_PATH = path.dirname(tmpRoot);
+
+    const service = makeFreshService(ctx);
+    const listing = service.getUserFiles(ctx.user._id, folder1Path, {
+      workspace: workspacePath,
+    });
+    const [file] = listing.files;
+
+    const read = await service.readFileContent(file.path, 'user');
+    expect(read.content).toBe('// core index');
   });
 
   it('returns an empty listing for an absolute path inside a workspace folder that does not exist', () => {
