@@ -28,6 +28,8 @@ export default [
   'ADMIN',
   'ANON',
   'DEVELOPER',
+  // Provided by reactory-reactor (Chrome Browser Bridge).
+  'CHROME_USER',
   // Provided by reactory-core.
   'ORGANIZATION_ADMIN',
   'WORKFLOW_ADMIN',
