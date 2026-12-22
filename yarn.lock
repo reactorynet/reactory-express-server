@@ -8934,7 +8934,7 @@ __metadata:
     connect-mongo: "npm:2.0.3"
     convert-svg-to-png: "npm:0.6.4"
     cors: "npm:2.8.5"
-    cron-parser: "npm:^5.3.0"
+    cron-parser: "npm:^5.10.1"
     csv: "npm:^5.5.0"
     d3-node: "npm:^2.2.3"
     decompress: "npm:^4.2.0"
@@ -14642,12 +14642,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"cron-parser@npm:^5.3.0":
-  version: 5.7.0
-  resolution: "cron-parser@npm:5.7.0"
+"cron-parser@npm:^5.10.1":
+  version: 5.10.1
+  resolution: "cron-parser@npm:5.10.1"
   dependencies:
     luxon: "npm:^3.7.2"
-  checksum: 10c0/866adc2b3fdb48236e40504efb3156a98da0e5d1c31dd38332362e36a41a02303a011b12498290dfb933a5d7d83880a0ea06bf9629b98cb3c685cebda541d7dd
+  checksum: 10c0/e5150167be9a5dddeaf2a8b27a52d6d449f3f2c99222cab1e4773973eb935117a9218ea050438b869183f00a7af6cdb2638f601172da57ba828ed1b5bc5165a5
   languageName: node
   linkType: hard
 
