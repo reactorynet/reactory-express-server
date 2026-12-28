@@ -143,6 +143,29 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     },
   },
   {
+    // P0-09 (LMS Readiness, decision A5): the Knowledge Base library route lived
+    // only in the booktutor client config, so a signed-in user of this client
+    // had no way to reach the library. Mirrored verbatim from
+    // clientConfigs/booktutor/routes/index.ts — same key, path convention and
+    // component FQN (`kb.LibraryHome@1.0.0`, provided by reactory-kb) so the
+    // same /library URL resolves the same screen in both clients.
+    key: "library-category-home",
+    title: "Library Home",
+    path: "/library/:category?/:subcategory?/\?search=:searchTerm?",
+    public: false,
+    exact: false,
+    roles: ["USER"],
+    componentFqn: "kb.LibraryHome@1.0.0",
+    componentProps: {
+      mode: "view",
+      formData: {
+        category: "${route.category}",
+        subcategory: "${route.subcategory || ''}",
+        quickSearch: "${query.search || ''}",
+      },
+    },
+  },
+  {
     key: "support-home",
     title: "Support Home",
     path: "/support/",

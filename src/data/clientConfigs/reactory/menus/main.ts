@@ -279,6 +279,21 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       ],
     },
     {
+      // P0-09 (LMS Readiness, decision A5): entry point for the Knowledge Base
+      // library (`kb.LibraryHome@1.0.0`), routed by `library-category-home`
+      // (/library/...). Mirrors the booktutor left-nav /library entry. The roles
+      // are the route's own (USER): booktutor gates its entry on LIBRARY, but
+      // that role is neither declared in ./authentication/roles.ts nor provided
+      // by reactory-kb, so an entry gated on it would be unreachable here.
+      // The label resolves from the client's FALLBACK_TITLES map until the i18n
+      // key lands in the reactory locale bundle.
+      ordinal: 11,
+      title: "reactory:reactory.menu.library",
+      link: "/library",
+      icon: "book",
+      roles: ["USER"],
+    },
+    {
       ordinal: 94,
       title: "reactory:reactory.menu.support",
       link: "/support/open",
