@@ -107,9 +107,11 @@ extend type Mutation {
   """
   ReactoryArtifactSave(input: ReactoryArtifactInput!, baseVersion: Int): ReactoryArtifactResult @auth(roles: ["USER"])
   """
-  Shows the draft to readers. `route` gives the page an address of its own and needs ADMIN.
+  Shows the draft to readers. Any signed-in user may publish an artifact they
+  may edit (their own); another one needs ADMIN, DEVELOPER or CONTENT-EDITOR.
+  `route` gives the page an address of its own and needs ADMIN.
   """
-  ReactoryArtifactPublish(slug: String!, route: ReactoryArtifactRouteInput): ReactoryArtifactResult @auth(roles: ["ADMIN", "DEVELOPER", "CONTENT-EDITOR"])
-  ReactoryArtifactUnpublish(slug: String!): ReactoryArtifactResult @auth(roles: ["ADMIN", "DEVELOPER", "CONTENT-EDITOR"])
+  ReactoryArtifactPublish(slug: String!, route: ReactoryArtifactRouteInput): ReactoryArtifactResult @auth(roles: ["USER", "ADMIN", "DEVELOPER", "CONTENT-EDITOR"])
+  ReactoryArtifactUnpublish(slug: String!): ReactoryArtifactResult @auth(roles: ["USER", "ADMIN", "DEVELOPER", "CONTENT-EDITOR"])
   ReactoryArtifactDelete(slug: String!): ReactoryArtifactResult @auth(roles: ["USER"])
 }

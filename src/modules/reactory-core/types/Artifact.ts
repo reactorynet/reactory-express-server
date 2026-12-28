@@ -11,8 +11,27 @@ export const ARTIFACT_COMPONENT_FQN = 'core.ReactoryArtifact@1.0.0';
 /** Where an artifact without a route of its own is served. */
 export const ARTIFACT_BASE_PATH = '/artifacts';
 
-/** Roles that may edit any artifact and make one visible to other users. */
-export const ARTIFACT_PUBLISHER_ROLES = ['ADMIN', 'DEVELOPER', 'CONTENT-EDITOR'];
+/**
+ * Roles that may publish an artifact: show a draft to readers, and make a
+ * published one a draft again. `@roles(ARTIFACT_PUBLISHER_ROLES)` gates the
+ * publish and unpublish calls on the resolver and on the service.
+ *
+ * Decision B2 (LMS Readiness P1-00B): any signed-in user may publish an
+ * artifact, so a tutor can publish the ARTIFACT lesson they authored. `USER`
+ * is the role every signed-in user holds — the `new_user_roles` setting gives
+ * it to each new account — so listing it here is what makes that so. A caller
+ * without one of ARTIFACT_EDITOR_ROLES may only publish an artifact they may
+ * edit, which is their own; the service decides that per artifact.
+ */
+export const ARTIFACT_PUBLISHER_ROLES = ['USER', 'ADMIN', 'DEVELOPER', 'CONTENT-EDITOR'];
+
+/**
+ * Roles that may edit, publish, unpublish or delete any artifact, not only one
+ * they wrote, and who see every draft and every artifact in the list. Held
+ * apart from ARTIFACT_PUBLISHER_ROLES, because decision B2 lets every signed-in
+ * user publish but does not let them change or read the pages of others.
+ */
+export const ARTIFACT_EDITOR_ROLES = ['ADMIN', 'DEVELOPER', 'CONTENT-EDITOR'];
 
 /** Roles that may give an artifact a route of its own. */
 export const ARTIFACT_ROUTE_ROLES = ['ADMIN'];

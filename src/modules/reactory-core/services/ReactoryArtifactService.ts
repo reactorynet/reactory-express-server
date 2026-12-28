@@ -6,6 +6,7 @@ import { ReactoryArtifact } from '@reactory/server-modules/reactory-core/models'
 import {
   ARTIFACT_BASE_PATH,
   ARTIFACT_COMPONENT_FQN,
+  ARTIFACT_EDITOR_ROLES,
   ARTIFACT_PUBLISHER_ROLES,
   ARTIFACT_ROUTE_ROLES,
   ARTIFACT_SERVICE_ID,
@@ -114,12 +115,25 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
     return names.some((role) => this.context.hasRole(role) === true);
   }
 
-  private canPublish(): boolean {
-    return this.hasAny(ARTIFACT_PUBLISHER_ROLES);
+  /** May this caller change any artifact, not only one they wrote? */
+  private isEditor(): boolean {
+    return this.hasAny(ARTIFACT_EDITOR_ROLES);
   }
 
+  /** May this caller change this artifact: the one they wrote, or any one as an editor? */
   private canEdit(record: ReactoryArtifactRecord): boolean {
-    return this.canPublish() || (this.userId !== null && String(record.createdBy) === this.userId);
+    return this.isEditor() || (this.userId !== null && String(record.createdBy) === this.userId);
+  }
+
+  /**
+   * Decision B2 (LMS Readiness P1-00B): any signed-in user may publish an
+   * artifact. `@roles(ARTIFACT_PUBLISHER_ROLES)` on the publish and unpublish
+   * methods lets every signed-in user through (`USER` is in that list), so the
+   * artifact itself decides: a caller may publish an artifact they may edit,
+   * which is their own, and an editor may publish any one.
+   */
+  private canPublish(record: ReactoryArtifactRecord): boolean {
+    return this.canEdit(record);
   }
 
   /** An artifact without roles is for every signed-in user, so not for visitors. */
@@ -160,7 +174,7 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
       route: record.route || null,
       url: record.route?.path || `${ARTIFACT_BASE_PATH}/${record.slug}`,
       canEdit,
-      canPublish: this.canPublish(),
+      canPublish: canEdit,
       createdBy: record.createdBy,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
@@ -189,7 +203,7 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
     if (query.status === 'published') conditions.push({ publication: { $ne: null } });
     if (query.status === 'draft') conditions.push({ publication: null });
 
-    if (!this.canPublish()) {
+    if (!this.isEditor()) {
       const required: string[] = await ReactoryArtifact.distinct('publication.roles', { partner });
       const held = required.filter((role) => role && this.context.hasRole(role) === true);
       conditions.push({
@@ -357,6 +371,9 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
   ): Promise<ArtifactResult<ReactoryArtifactView>> {
     const record = await this.find(slug);
     if (!record) throw new RecordNotFoundError(`No artifact exists with the slug "${slug}".`, 'Artifact');
+    if (!this.canPublish(record)) {
+      throw new InsufficientPermissions(`The slug "${slug}" belongs to an artifact you may not publish.`);
+    }
     if (route !== undefined && !this.hasAny(ARTIFACT_ROUTE_ROLES)) {
       throw new InsufficientPermissions('Only an administrator may change the route of an artifact.');
     }
@@ -428,6 +445,9 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
   async unpublishArtifact(slug: string): Promise<ArtifactResult<ReactoryArtifactView>> {
     const record = await this.find(slug);
     if (!record) throw new RecordNotFoundError(`No artifact exists with the slug "${slug}".`, 'Artifact');
+    if (!this.canPublish(record)) {
+      throw new InsufficientPermissions(`The slug "${slug}" belongs to an artifact you may not change.`);
+    }
     if (record.route) {
       await this.systemService().removeRuntimeRoute(String(this.partnerId), record.route.key);
     }
@@ -451,8 +471,8 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
     if (!record || !this.canEdit(record)) {
       throw new RecordNotFoundError(`No artifact exists with the slug "${slug}".`, 'Artifact');
     }
-    if (record.publication && !this.canPublish()) {
-      throw new InsufficientPermissions('A published artifact can only be deleted by someone who may publish.');
+    if (record.publication && !this.isEditor()) {
+      throw new InsufficientPermissions('A published artifact can only be deleted by someone who may publish any artifact.');
     }
     if (record.route) {
       await this.systemService().removeRuntimeRoute(String(this.partnerId), record.route.key);
@@ -488,7 +508,7 @@ export class ReactoryArtifactService implements Reactory.Service.IReactoryDefaul
     const service = this.context.getService<IReactoryContentService>(CONTENT_SERVICE_ID);
     const existing: any = await service.getContentBySlug(input.slug, { raw: true });
     if (existing) {
-      if (!this.canPublish() && String(existing.createdBy) !== this.userId) {
+      if (!this.isEditor() && String(existing.createdBy) !== this.userId) {
         throw new InsufficientPermissions(`The content "${input.slug}" belongs to someone else.`);
       }
       if (!overwrite) {
