@@ -1,5 +1,6 @@
 import { ReactoryArtifactService } from '../ReactoryArtifactService';
 import { ReactoryArtifact } from '@reactory/server-modules/reactory-core/models';
+import { ARTIFACT_EDITOR_ROLES, ARTIFACT_PUBLISHER_ROLES } from '../../types/Artifact';
 
 jest.mock('@reactory/server-modules/reactory-core/models', () => ({
   ReactoryArtifact: {
@@ -78,16 +79,18 @@ describe('getArtifact', () => {
     expect(await setup(['USER']).service.getArtifact('report', true)).toBeNull();
   });
 
-  it('shows a draft to its author and to a publisher', async () => {
+  it('shows a draft to its author and to an editor', async () => {
     model.findOne.mockResolvedValue(stored());
-    expect(await setup(['USER'], 'author').service.getArtifact('report')).toMatchObject({ status: 'draft', preview: true, canEdit: true, canPublish: false });
+    // Decision B2: the author may publish their own artifact, so canPublish is
+    // true for them as well as for an editor.
+    expect(await setup(['USER'], 'author').service.getArtifact('report')).toMatchObject({ status: 'draft', preview: true, canEdit: true, canPublish: true });
     expect(await setup(['USER', 'DEVELOPER']).service.getArtifact('report')).toMatchObject({ canEdit: true, canPublish: true });
   });
 
   it('shows readers the publication, not the draft', async () => {
     model.findOne.mockResolvedValue(stored({ publication: publication() }));
     const view = await setup(['USER']).service.getArtifact('report', true);
-    expect(view).toMatchObject({ title: 'Published report', version: 2, preview: false, canEdit: false, hasUnpublishedChanges: false });
+    expect(view).toMatchObject({ title: 'Published report', version: 2, preview: false, canEdit: false, canPublish: false, hasUnpublishedChanges: false });
     expect(JSON.stringify(view)).not.toContain('Hello');
   });
 
@@ -226,8 +229,23 @@ describe('publishArtifact', () => {
     expect((await service.publishArtifact('report', { path: '/report' })).warnings).toEqual([]);
   });
 
-  it('needs a role that may publish', () => {
-    expect(() => setup(['USER'], 'author').service.publishArtifact('report')).toThrow('does not have permissions');
+  it('lets any signed-in user publish the artifact they wrote', async () => {
+    // Decision B2 (LMS Readiness P1-00B): a tutor holds USER, no ADMIN or DEVELOPER.
+    const record = stored();
+    model.findOne.mockResolvedValue(record);
+    const result = await setup(['USER'], 'author').service.publishArtifact('report');
+    expect(result).toMatchObject({ success: true, item: { status: 'published', canPublish: true } });
+    expect(record.publication).toMatchObject({ version: 3, title: 'Report', by: 'author' });
+    expect(record.save).toHaveBeenCalled();
+  });
+
+  it('does not let a user publish the page of another', async () => {
+    model.findOne.mockResolvedValue(stored());
+    await expect(setup(['USER'], 'someone').service.publishArtifact('report')).rejects.toThrow('may not publish');
+  });
+
+  it('needs a signed-in user to publish', () => {
+    expect(() => setup(['ANON']).service.publishArtifact('report')).toThrow('does not have permissions');
   });
 
   it('refuses a page that refers to something that does not exist', async () => {
@@ -278,6 +296,19 @@ describe('publishArtifact', () => {
 });
 
 describe('unpublishArtifact and deleteArtifact', () => {
+  it('lets the author unpublish their own artifact', async () => {
+    const record = stored({ publication: publication() });
+    model.findOne.mockResolvedValue(record);
+    const result = await setup(['USER'], 'author').service.unpublishArtifact('report');
+    expect(result.item.status).toBe('draft');
+    expect(record.publication).toBeNull();
+  });
+
+  it('does not let a user unpublish the page of another', async () => {
+    model.findOne.mockResolvedValue(stored({ publication: publication() }));
+    await expect(setup(['USER'], 'someone').service.unpublishArtifact('report')).rejects.toThrow('may not change');
+  });
+
   it('removes the route with the publication', async () => {
     const record = stored({ publication: publication(), route: { key: 'artifact-report', path: '/report' } });
     model.findOne.mockResolvedValue(record);
@@ -298,6 +329,16 @@ describe('unpublishArtifact and deleteArtifact', () => {
   it('does not say that a page of someone else exists', async () => {
     model.findOne.mockResolvedValue(stored());
     await expect(setup(['USER']).service.deleteArtifact('report')).rejects.toThrow('No artifact exists');
+  });
+});
+
+describe('artifact roles', () => {
+  it('lets a signed-in user publish (decision B2)', () => {
+    expect(ARTIFACT_PUBLISHER_ROLES).toContain('USER');
+  });
+
+  it('keeps every editor role among the publisher roles', () => {
+    expect(ARTIFACT_EDITOR_ROLES.filter((role) => !ARTIFACT_PUBLISHER_ROLES.includes(role))).toEqual([]);
   });
 });
 
