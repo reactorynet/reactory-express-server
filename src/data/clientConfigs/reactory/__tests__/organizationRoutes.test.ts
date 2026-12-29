@@ -424,6 +424,12 @@ const MANAGE_BASE = '/organizations/manage';
  * that needle — it only adds `componentProps`. If a later change genuinely adds
  * or removes a route, update this array in the same commit and say so in the PR;
  * a failure here means the desired-state seed drifted silently.
+ *
+ * P0-09 (LMS Readiness) adds ONE path —
+ * `/library/:category?/:subcategory?/?search=:searchTerm?` for
+ * `library-category-home` -> `kb.LibraryHome@1.0.0`, mirrored from the booktutor
+ * client config. The regression guard for it is
+ * ./knowledgeBaseLibraryRoute.test.ts.
  */
 const EXPECTED_PATHS_AT_BASE = [
   '/',
@@ -451,6 +457,7 @@ const EXPECTED_PATHS_AT_BASE = [
   '/forms/:formId',
   '/forms/:formId/:mode',
   '/forms/:formId/:mode/:id/*',
+  '/library/:category?/:subcategory?/?search=:searchTerm?',
   '/login',
   '/logout',
   '/my/comments',
