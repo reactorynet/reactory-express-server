@@ -28,7 +28,7 @@ import {
   ownershipFields,
   parseScheduleKind,
   personalScheduleTarget,
-  requiredWorkflowSecrets,
+  scheduleRequiredSecrets,
   scheduleSecretNames,
   storedAsEntry,
 } from './ownedSchedules';
@@ -128,7 +128,12 @@ import { RUN_CONTROL, RUN_READ, WorkflowRunAccess, emptyHistoryPage, runNotFound
 import { taskEventTenant } from './taskEventTenant';
 import type { IWorkflowRunOrigin } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/runStamp';
 import { normaliseRunAuthority } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/execution/RunAuthority';
-import { assertOwnersMayStart } from './sharedRunStarts';
+import { assertOwnersMayStart, assertSharedRunMayStartTarget } from './sharedRunStarts';
+import {
+  SHARED_RUN_START_MARK_NOT_SETTABLE_CODE,
+  sharedRunStartMarkNotSettableMessage,
+  sharedRunStartMarkPaths,
+} from '@reactory/server-modules/reactory-core/workflow/YamlFlow/policy/SharedRunStartPolicy';
 import { assertMayMoveScheduleVersion, pinnedScheduleVersion, scheduleVersionFields } from './scheduleVersions';
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
@@ -1526,11 +1531,20 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // The caller must be allowed to start the workflow the runner will start.
       await this.assertMayStart(workflowRunner, workflowId, version);
 
-      // A start by a shared run is bounded by the owners whose workflows it runs.
+      // A start by a shared run may reach only certain targets, and is bounded
+      // by the owners whose workflows it runs.
       const target = findStartTarget((workflowRunner?.getRegisteredWorkflows() || []) as any[], workflowId);
       const parentAuthority = normaliseRunAuthority(options?.parentAuthority);
       if (parentAuthority?.shared) {
         const access = this.getWorkflowAccess();
+        // Only user-owned workflows, and platform workflows marked to be
+        // started from shared runs, decided on the entry that would run.
+        await assertSharedRunMayStartTarget({
+          workflowId,
+          version,
+          target,
+          starterMayView: (entry) => access.can('view', workflowAccessResource(entry)),
+        });
         await assertOwnersMayStart({
           workflowId,
           resource: target ? workflowAccessResource(target) : unregisteredWorkflowResource(workflowId),
@@ -2585,7 +2599,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     this.assertCron(timing.cron);
 
     const secretRefs = scheduleSecretNames(config.properties);
-    await assertOwnerHasSecrets(principal.userId, principal.clientId, secretRefs, requiredWorkflowSecrets(workflow));
+    await assertOwnerHasSecrets(principal.userId, principal.clientId, secretRefs, scheduleRequiredSecrets(workflow, principal.userId));
 
     let maxConcurrent: number | null = config.maxConcurrent ?? null;
     if (!isAdmin) {
@@ -2782,7 +2796,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
 
       const properties = changes.properties !== undefined ? changes.properties : config.properties;
       const secretRefs = scheduleSecretNames(properties);
-      await assertOwnerHasSecrets(ownerId, clientId, secretRefs, requiredWorkflowSecrets(workflow));
+      await assertOwnerHasSecrets(ownerId, clientId, secretRefs, scheduleRequiredSecrets(workflow, ownerId));
       changes.secretRefs = secretRefs;
 
       const cronExpression = changes.schedule?.cron ?? config.schedule.cron;
@@ -3424,6 +3438,17 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       }
     }
 
+    // The mark that lets shared runs start a platform workflow is an
+    // operator's: set in a file on the server or in a module's registration,
+    // never through the API.
+    let metadata: unknown = (definition as any).metadata;
+    if (typeof metadata === 'string') {
+      try { metadata = JSON.parse(metadata); } catch { /* not JSON: carries no mark */ }
+    }
+    for (const path of sharedRunStartMarkPaths({ metadata })) {
+      errors.push({ field: path, message: sharedRunStartMarkNotSettableMessage(path), code: SHARED_RUN_START_MARK_NOT_SETTABLE_CODE });
+    }
+
     if (!definition.description) {
       warnings.push({ field: 'description', message: 'Description is recommended', code: 'RECOMMENDED' });
     }
@@ -3784,6 +3809,18 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
           stage: 'VALIDATION' as const,
           message: waitEventTimeoutMessage(violation),
           code: WAIT_EVENT_TIMEOUT_CODE,
+        })),
+      };
+    }
+
+    const markPaths = sharedRunStartMarkPaths(parsed);
+    if (markPaths.length > 0) {
+      return {
+        nameSpace, name, version, steps: [], loadStatus: 'PARSE_ERROR',
+        errors: markPaths.map((markPath) => ({
+          stage: 'VALIDATION' as const,
+          message: sharedRunStartMarkNotSettableMessage(markPath),
+          code: SHARED_RUN_START_MARK_NOT_SETTABLE_CODE,
         })),
       };
     }

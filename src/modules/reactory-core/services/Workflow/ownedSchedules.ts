@@ -36,6 +36,7 @@ import {
 } from '@reactory/server-modules/reactory-core/workflow/Scheduler/scheduleNotices';
 import { isDatabaseScheduleId, type IStoredSchedule } from '@reactory/server-modules/reactory-core/workflow/Scheduler/ScheduleStore';
 import { scheduleConfigOf } from './scheduleAccess';
+import { isSharedFor } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/execution/RunAuthority';
 
 export type ScheduleKind = 'platform' | 'personal';
 
@@ -150,6 +151,19 @@ export function requiredWorkflowSecrets(workflow: any): string[] {
   return [...new Set<string>(declared
     .filter((entry: any) => entry && typeof entry.name === 'string' && entry.required !== false)
     .map((entry: any) => entry.name as string))].sort();
+}
+
+/**
+ * The declared secrets a schedule's owner must hold for the schedule to be
+ * saved. On someone else's user-owned workflow the runs are shared, and a
+ * shared run never reads a secret the workflow names itself (only the ones
+ * the schedule's properties hand over with a `{ "$secret": "NAME" }` marker,
+ * which are checked separately), so none is required there. On the owner's
+ * own workflow and on platform workflows, the workflow's required secrets.
+ */
+export function scheduleRequiredSecrets(workflow: any, scheduleOwnerId: string | null | undefined): string[] {
+  if (isSharedFor(workflow, scheduleOwnerId)) return [];
+  return requiredWorkflowSecrets(workflow);
 }
 
 /** Lists the names in a user's keychain for a client. */

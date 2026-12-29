@@ -8,11 +8,27 @@
  * every constraining owner may start, as the access service decides for each
  * owner in the client of their workflow. An owner who no longer exists, is
  * deleted, or has no enabled membership in that client may start nothing.
+ *
+ * Before that, the target itself must be one a shared run may start at all
+ * (`assertSharedRunMayStartTarget`): a user-owned workflow, or a platform
+ * workflow an operator marked with `startFromSharedRuns`
+ * (`workflow/YamlFlow/policy/SharedRunStartPolicy.ts`). Every other target is
+ * refused before anything starts. The refusal says why only to a starter who
+ * may already view the target; anyone else gets the answer an unknown
+ * workflow gets, so a run reveals nothing about platform workflows its author
+ * or starter cannot see.
  */
 import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import { loadScheduleOwner, ScheduleOwnerError, type IScheduleOwner } from '../../workflow/Scheduler/scheduleOwner';
 import type { IWorkflowAccessResource, IWorkflowPrincipal } from '../../workflow/access/types';
 import type { IRunAuthorityOwner } from '../../workflow/YamlFlow/execution/RunAuthority';
+import { isUserOwnedWorkflowEntry } from '../../workflow/definitions/userWorkflowEntry';
+import {
+  isHiddenWorkflow,
+  startableFromSharedRuns,
+  workflowNotRegisteredError,
+  type IRegisteredWorkflowEntry,
+} from './workflowAccess';
 
 /** Loads an owner and their principal in a client. Throws `ScheduleOwnerError`. */
 export type WorkflowOwnerLoader = (owner: IRunAuthorityOwner) => Promise<Pick<IScheduleOwner, 'principal'>>;
@@ -70,4 +86,40 @@ export async function assertOwnersMayStart(check: ISharedRunStartCheck): Promise
       );
     }
   }
+}
+
+export interface ISharedRunTargetCheck {
+  /** The id being started, as given. */
+  workflowId: string;
+  /** The version the start names, for the unknown-workflow answer. */
+  version: string;
+  /** The registered entry the runner would start for `workflowId`, if any. */
+  target: IRegisteredWorkflowEntry | null | undefined;
+  /** Whether the run's user (the starter) may view the target. */
+  starterMayView: (target: IRegisteredWorkflowEntry) => Promise<boolean>;
+}
+
+/** True when a shared run may start this entry at all (before the owner check). */
+export const sharedRunMayStartTarget = (target: IRegisteredWorkflowEntry | null | undefined): boolean =>
+  !!target && !isHiddenWorkflow(target) && (isUserOwnedWorkflowEntry(target as any) || startableFromSharedRuns(target));
+
+/**
+ * Throws unless a shared run may start the target: a user-owned workflow, or
+ * a platform workflow marked `startFromSharedRuns`. A starter who may view the
+ * target is told it is not marked; anyone else gets the error an unknown
+ * workflow ends with, whether the target is missing, hidden from them, or
+ * not marked.
+ */
+export async function assertSharedRunMayStartTarget(check: ISharedRunTargetCheck): Promise<void> {
+  const { target } = check;
+  if (sharedRunMayStartTarget(target)) return;
+  if (target && !isHiddenWorkflow(target) && (await check.starterMayView(target))) {
+    throw new InsufficientPermissions(
+      `Workflow ${check.workflowId} cannot be started from this run: the run belongs to a workflow shared by its ` +
+        'owner, and such a run may start only workflows owned by a person, or platform workflows an operator ' +
+        'marked as safe to start from shared runs',
+      { workflowId: check.workflowId },
+    );
+  }
+  throw workflowNotRegisteredError(check.workflowId, check.version);
 }

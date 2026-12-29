@@ -17,14 +17,22 @@
  *   is, and names the owner. A start names the version that ran.
  * - Secrets: a written reference fails in a shared run and resolves in the
  *   owner's; a marker the starter passes reaches the api_call.
- * - invoke_workflow: a target the starter may start and the owner may not is
- *   refused; one both may start runs, and is itself a shared run; the rule
- *   holds one level further down, and no secret resolves down there; an owner
- *   who has been deleted may start nothing.
+ * - invoke_workflow: a shared run starts only user-owned workflows and
+ *   platform workflows marked `startFromSharedRuns` (on the registration or in
+ *   the YAML's `metadata.security`); an unmarked one is refused before it
+ *   starts, at every depth, also below a user-owned child; the refusal names
+ *   the reason only to a starter who may see the target. A target the starter
+ *   may start and the owner may not is refused; one both may start runs, and
+ *   is itself a shared run; the rule holds one level further down, and no
+ *   secret resolves down there; an owner who has been deleted may start
+ *   nothing. A literal target a shared run may not start is a warning when
+ *   the workflow is published, and the owner's own runs still start it.
  * - Schedules: a schedule by someone other than the owner is stored pinned
  *   and keeps its version after a new publish; the owner's own follows the
  *   newest; one without a version is disabled when it fires; only the
- *   schedule's owner moves it; the version fields are right.
+ *   schedule's owner moves it; the version fields are right. Someone other
+ *   than the owner needs only the secrets their schedule hands over, not the
+ *   ones the workflow declares; the owner still needs those.
  */
 const mockContextFactory = jest.fn();
 jest.mock('@reactory/server-core/context/ReactoryContextProvider', () => ({
@@ -149,6 +157,40 @@ steps:
     config:
       workflowId: \${input.target}
 `);
+/** A user-owned workflow that starts the owner's Launcher: a shared run's user-owned child. */
+const CHAIN = (ownerNameSpace: string) => yaml(`inputs:
+  target:
+    type: string
+steps:
+  - id: chain
+    type: invoke_workflow
+    continueOnError: true
+    config:
+      workflowId: ${ownerNameSpace}.Launcher@1.0.0
+      input:
+        target: \${input.target}
+`);
+/** Literal targets: an unmarked platform workflow, a marked one, and one that does not exist. */
+const LITERAL_TARGETS = yaml(`steps:
+  - id: toOpen
+    type: invoke_workflow
+    continueOnError: true
+    config:
+      workflowId: test.Open@1.0.0
+  - id: toMarked
+    type: invoke_workflow
+    continueOnError: true
+    dependsOn: [toOpen]
+    config:
+      workflowNameSpace: test
+      workflowName: MarkedOpen
+  - id: toNowhere
+    type: invoke_workflow
+    continueOnError: true
+    dependsOn: [toMarked]
+    config:
+      workflowId: test.Nowhere@1.0.0
+`);
 const LITERAL_MARKER = yaml(`steps:
   - id: launch
     type: invoke_workflow
@@ -164,21 +206,33 @@ const platform = (name: string, steps: any[], extra: Record<string, any> = {}) =
   nameSpace: 'test', name, version: '1.0.0', category: 'workflow', workflowType: 'YAML', component: null as unknown, ...extra,
   props: { nameSpace: 'test', name, version: '1.0.0', steps, ...(extra.props || {}) },
 });
-const OPEN = platform('Open', [{ id: 'mark', type: 'set_variable', config: { action: 'set', key: 'ran', value: true } }]);
-const ADMIN_ONLY = platform('AdminOnly', [{ id: 'mark', type: 'set_variable', config: { action: 'set', key: 'ran', value: true } }], { roles: ['ADMIN'] });
+const MARK_RUN = [{ id: 'mark', type: 'set_variable', config: { action: 'set', key: 'ran', value: true } }];
+/** Marked in the YAML, as a catalog or module file would be. */
+const MARKED_IN_YAML = { props: { metadata: { security: { startFromSharedRuns: true } } } };
+/** Unmarked: a shared run may not start it. */
+const OPEN = platform('Open', MARK_RUN);
+const MARKED_OPEN = platform('MarkedOpen', MARK_RUN, MARKED_IN_YAML);
+/** Marked on the registration, as a module's code would mark it; the owner may not start it. */
+const ADMIN_ONLY = platform('AdminOnly', MARK_RUN, { roles: ['ADMIN'], startFromSharedRuns: true });
+/** Unmarked, and only administrators may see it. */
+const ADMIN_TOOL = platform('AdminTool', MARK_RUN, { roles: ['ADMIN'] });
+/** A mark of any value but `true` marks nothing. */
+const ALMOST_MARKED = platform('AlmostMarked', MARK_RUN, { startFromSharedRuns: 'true', props: { metadata: { security: { startFromSharedRuns: 'yes' } } } });
 const USE_TOKEN = platform('UseToken', [
   { id: 'send', type: 'api_call', config: { url: 'https://api.example.com/hook', headers: { 'X-Api-Token': '${input.token}' } }, continueOnError: true },
-]);
+], { startFromSharedRuns: true });
+/** Marked in its YAML; starts a marked workflow, an unmarked one, and one the owner may not start. */
 const RELAY = platform('Relay', [
   { id: 'toAdminOnly', type: 'invoke_workflow', config: { workflowId: 'test.AdminOnly@1.0.0' }, continueOnError: true },
-  { id: 'toOpen', type: 'invoke_workflow', dependsOn: ['toAdminOnly'], config: { workflowId: 'test.Open@1.0.0' } },
+  { id: 'toOpen', type: 'invoke_workflow', dependsOn: ['toAdminOnly'], config: { workflowId: 'test.MarkedOpen@1.0.0' } },
+  { id: 'toUnmarked', type: 'invoke_workflow', dependsOn: ['toOpen'], config: { workflowId: 'test.Open@1.0.0' }, continueOnError: true },
   {
     id: 'toUseToken',
     type: 'invoke_workflow',
-    dependsOn: ['toOpen'],
+    dependsOn: ['toUnmarked'],
     config: { workflowId: 'test.UseToken@1.0.0', input: { token: { $secret: SECRET_NAME } } },
   },
-]);
+], MARKED_IN_YAML);
 
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs: number, label: string): Promise<void> {
   const start = Date.now();
@@ -292,7 +346,7 @@ describe('shared runs through the runner, on a real engine host', () => {
 
     runner = new WorkflowRunner(
       {
-        workflows: [OPEN, ADMIN_ONLY, USE_TOKEN, RELAY] as any[],
+        workflows: [OPEN, MARKED_OPEN, ADMIN_ONLY, ADMIN_TOOL, ALMOST_MARKED, USE_TOKEN, RELAY] as any[],
         userDefinitions: { model: definitionModel, now, syncIntervalMs: 0, catalogRoot: null },
       },
       { modules: [], user: null, partner: { key: 'system-client' }, log: jest.fn() } as any,
@@ -351,11 +405,14 @@ describe('shared runs through the runner, on a real engine host', () => {
       expect.objectContaining({ code: 'SECRET_REFERENCE_OWNER_ONLY', stepId: 'send', message: expect.stringMatching(/resolves only in runs you start yourself/) }),
     ]));
 
-    for (const [name, source] of [['Sender', SENDER], ['Launcher', LAUNCHER]]) {
+    for (const [name, source] of [['Sender', SENDER], ['Launcher', LAUNCHER], ['Chain', CHAIN(NAMESPACE)]]) {
       await owner().createUserWorkflow({ name, yaml: source });
-      expect(await owner().publishUserWorkflow(NAMESPACE, name)).toMatchObject({ published: true, registered: true });
+      const result = await owner().publishUserWorkflow(NAMESPACE, name);
+      expect(result).toMatchObject({ published: true, registered: true });
+      // A template target, and a user-owned one, are not warned about.
+      expect(result.warnings.filter((w: any) => w.code === 'INVOKE_TARGET_OWNER_ONLY')).toEqual([]);
     }
-    for (const name of ['WrittenSecret', 'Sender', 'Launcher']) {
+    for (const name of ['WrittenSecret', 'Sender', 'Launcher', 'Chain']) {
       await owner().setUserWorkflowAccess(NAMESPACE, name, { visibility: 'SHARED', teams: [TEAM] });
     }
   });
@@ -396,18 +453,62 @@ describe('shared runs through the runner, on a real engine host', () => {
   });
 
   describe('invoke_workflow from a shared run', () => {
-    const launch = async (target: string) => {
-      const parent = await finished((await admin().startWorkflow(id('Launcher'), { input: { target } } as any)).id);
+    const launchAs = async (starter: () => ReactoryWorkflowService, target: string) => {
+      const parent = await finished((await starter().startWorkflow(id('Launcher'), { input: { target } } as any)).id);
       return { parent, launched: (parent.data as any).stepResults?.launch };
     };
+    const launch = (target: string) => launchAs(admin, target);
+    let startSpy: jest.SpyInstance;
+    const childStarts = (workflowId: string) => startSpy.mock.calls.filter((call) => call[0] === workflowId).length;
 
-    it('refuses a target the starter may start and the owner may not', async () => {
+    beforeEach(() => {
+      startSpy = jest.spyOn(runner, 'startWorkflow');
+    });
+    afterEach(() => {
+      startSpy.mockRestore();
+    });
+
+    it('refuses an unmarked platform workflow before it starts, and says why to a starter who may see it', async () => {
+      for (const target of ['test.Open@1.0.0', 'test.AlmostMarked@1.0.0']) {
+        const { parent, launched } = await launch(target);
+        expect(launched.success).toBe(false);
+        expect(errorsOf(parent)[0].message).toMatch(
+          /cannot be started from this run: .*may start only workflows owned by a person, or platform workflows an operator marked as safe to start from shared runs/,
+        );
+        expect(childStarts(target)).toBe(0);
+      }
+    });
+
+    it('answers a starter who may not see an unmarked target as it answers for one that does not exist', async () => {
+      const hidden = await launchAs(member, 'test.AdminTool@1.0.0');
+      const missing = await launchAs(member, 'test.Nowhere@1.0.0');
+      expect(hidden.launched.success).toBe(false);
+      expect(missing.launched.success).toBe(false);
+      const message = (parent: WorkflowInstance, target: string) => errorsOf(parent)[0].message.split(target).join('<target>');
+      expect(message(hidden.parent, 'test.AdminTool')).toBe(message(missing.parent, 'test.Nowhere'));
+      expect(errorsOf(hidden.parent)[0].message).toMatch(/Workflow not registered/);
+      // An administrator who may not start a missing workflow gets the same answer.
+      const byAdmin = await launch('test.Nowhere@1.0.0');
+      expect(message(byAdmin.parent, 'test.Nowhere')).toBe(message(missing.parent, 'test.Nowhere'));
+      expect(childStarts('test.AdminTool@1.0.0')).toBe(0);
+    });
+
+    it('starts a platform workflow marked in its YAML or on its registration, as a shared run', async () => {
+      const { parent, launched } = await launch('test.MarkedOpen@1.0.0');
+      expect(parent.status).toBe(COMPLETE);
+      const child = await finished(launched.outputs.instanceId);
+      expect(child.status).toBe(COMPLETE);
+      expect(authorityOf(child)).toEqual({ ...OWNER_BOUND, starterSecrets: [], startedByRun: true });
+    });
+
+    it('refuses a marked target the starter may start and the owner may not', async () => {
       const { parent, launched } = await launch('test.AdminOnly@1.0.0');
       expect(launched.success).toBe(false);
       expect(errorsOf(parent)[0].message).toMatch(/cannot be started from this run: it runs a workflow shared by its owner, and that owner may not start this one/);
+      expect(childStarts('test.AdminOnly@1.0.0')).toBe(0);
     });
 
-    it('starts a target both may start, as a shared run, and the rule holds one level further down', async () => {
+    it('starts a marked target both may start, as a shared run, and the rules hold one level further down', async () => {
       const { parent, launched } = await launch('test.Relay@1.0.0');
       expect(parent.status).toBe(COMPLETE);
       const relay = await finished(launched.outputs.instanceId);
@@ -421,6 +522,9 @@ describe('shared runs through the runner, on a real engine host', () => {
       const open = await finished(results.toOpen.outputs.instanceId);
       expect(open.status).toBe(COMPLETE);
       expect(authorityOf(open)).toEqual({ ...OWNER_BOUND, starterSecrets: [], startedByRun: true });
+      expect(results.toUnmarked.success).toBe(false);
+      expect(errorsOf(relay).find((e) => e.stepId === 'toUnmarked')?.message).toMatch(/platform workflows an operator marked/);
+      expect(childStarts('test.Open@1.0.0')).toBe(0);
 
       // A marker a definition put in a child's input resolves nowhere down the chain.
       const useToken = await finished(results.toUseToken.outputs.instanceId);
@@ -430,10 +534,29 @@ describe('shared runs through the runner, on a real engine host', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
+    it('holds the same rule in a user-owned child of a shared run', async () => {
+      const startChain = async (target: string) => {
+        const parent = await finished((await admin().startWorkflow(id('Chain'), { input: { target } } as any)).id);
+        expect((parent.data as any).stepResults.chain.success).toBe(true);
+        const launcher = await finished((parent.data as any).stepResults.chain.outputs.instanceId);
+        expect(authorityOf(launcher)).toEqual({ ...OWNER_BOUND, starterSecrets: [], startedByRun: true });
+        return { launcher, launched: (launcher.data as any).stepResults.launch };
+      };
+
+      const refused = await startChain('test.Open@1.0.0');
+      expect(refused.launched.success).toBe(false);
+      expect(errorsOf(refused.launcher)[0].message).toMatch(/platform workflows an operator marked/);
+      expect(childStarts('test.Open@1.0.0')).toBe(0);
+
+      const allowed = await startChain('test.MarkedOpen@1.0.0');
+      expect(allowed.launched.success).toBe(true);
+      expect(authorityOf(await finished(allowed.launched.outputs.instanceId))).toEqual({ ...OWNER_BOUND, starterSecrets: [], startedByRun: true });
+    });
+
     it('lets the same chain start nothing once the owner is deleted', async () => {
       OWNER.deleted = true;
       try {
-        const { launched, parent } = await launch('test.Open@1.0.0');
+        const { launched, parent } = await launch('test.MarkedOpen@1.0.0');
         expect(launched.success).toBe(false);
         expect(errorsOf(parent)[0].message).toMatch(/the owner of a workflow this run is part of has been deleted/);
       } finally {
@@ -441,10 +564,30 @@ describe('shared runs through the runner, on a real engine host', () => {
       }
     });
 
-    it('in the owner\'s own run, starts what the owner may start, unconstrained', async () => {
+    it('in the owner\'s own run, starts what the owner may start, marked or not', async () => {
       const parent = await finished((await owner().startWorkflow(id('Launcher'), { input: { target: 'test.Relay@1.0.0' } } as any)).id);
       const relay = await finished((parent.data as any).stepResults.launch.outputs.instanceId);
       expect(authorityOf(relay)).toEqual({ shared: false, owners: [], starterSecrets: [], startedByRun: true });
+
+      const unmarked = await finished((await owner().startWorkflow(id('Launcher'), { input: { target: 'test.Open@1.0.0' } } as any)).id);
+      const open = await finished((unmarked.data as any).stepResults.launch.outputs.instanceId);
+      expect(open.status).toBe(COMPLETE);
+      expect(authorityOf(open).shared).toBe(false);
+    });
+
+    it('warns at publish about a literal target a shared run may not start, and the owner\'s own run still starts it', async () => {
+      await owner().createUserWorkflow({ name: 'LiteralTargets', yaml: LITERAL_TARGETS });
+      const published = await owner().publishUserWorkflow(NAMESPACE, 'LiteralTargets');
+      expect(published).toMatchObject({ published: true, registered: true });
+      const warned = published.warnings.filter((w: any) => w.code === 'INVOKE_TARGET_OWNER_ONLY');
+      expect(warned.map((w: any) => w.stepId)).toEqual(['toOpen', 'toNowhere']);
+      expect(warned[0].message).toMatch(/test\.Open@1\.0\.0 starts only in runs you start yourself/);
+      // A missing target is warned about in the same words as an unmarked one.
+      expect(warned[1].message.split('test.Nowhere').join('<t>').split('toNowhere').join('<s>'))
+        .toBe(warned[0].message.split('test.Open').join('<t>').split('toOpen').join('<s>'));
+
+      const own = await finished((await owner().startWorkflow(id('LiteralTargets'), { input: {} } as any)).id);
+      expect((own.data as any).stepResults.toOpen.success).toBe(true);
     });
   });
 
@@ -519,6 +662,32 @@ describe('shared runs through the runner, on a real engine host', () => {
       expect(after).toMatchObject({ runCount: 0, lastInstanceId: null });
       expect(after.schedule.enabled).toBe(false);
       expect(after.disabledReason).toMatch(/belongs to someone else and this schedule names no version of it/);
+    });
+
+    it('needs from someone other than the owner only the secrets the schedule hands over, and from the owner the declared ones', async () => {
+      const target = { id: `${NAMESPACE}.WrittenSecret` };
+      const weekly = { cron: '0 9 * * 1' };
+      setOwnerSecretNameLookup(async () => []);
+      try {
+        const shared = await member().createWorkflowSchedule({ name: 'Member, declared secret', workflow: target, schedule: weekly } as any);
+        expect(shared).toMatchObject({ secretNames: [], pinnedVersion: '1.0.0' });
+        expect(await member().updateWorkflowSchedule(shared.id, { properties: { note: 'weekly' } } as any)).toMatchObject({ secretNames: [] });
+
+        await expect(member().createWorkflowSchedule({
+          name: 'Member, handed over', workflow: target, schedule: weekly, properties: { token: { $secret: SECRET_NAME } },
+        } as any)).rejects.toThrow(/the properties refer to secret\(s\) not in the owner's keychain: svc\.token/);
+        await expect(member().updateWorkflowSchedule(shared.id, { properties: { token: { $secret: SECRET_NAME } } } as any))
+          .rejects.toThrow(/the properties refer to secret\(s\) not in the owner's keychain: svc\.token/);
+
+        await expect(owner().createWorkflowSchedule({ name: 'Owner, declared secret', workflow: target, schedule: weekly } as any))
+          .rejects.toThrow(/the workflow requires secret\(s\) not in the owner's keychain: svc\.token/);
+      } finally {
+        setOwnerSecretNameLookup(async () => [SECRET_NAME]);
+      }
+      const handedOver = await member().createWorkflowSchedule({
+        name: 'Member, handed over', workflow: target, schedule: weekly, properties: { token: { $secret: SECRET_NAME } },
+      } as any);
+      expect(handedOver.secretNames).toEqual([SECRET_NAME]);
     });
   });
 });

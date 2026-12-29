@@ -14,7 +14,13 @@
  *
  * Warnings never stop a publish. Besides the parser's own, each
  * `${secrets.NAME}` reference is a warning: it resolves only in runs the owner
- * starts (`findOwnerOnlySecretReferences`).
+ * starts (`findOwnerOnlySecretReferences`). So is each `invoke_workflow` step
+ * whose literal target a shared run will not be allowed to start, when the
+ * caller passes `invokeTargetStartsInSharedRuns`.
+ *
+ * A draft that names `startFromSharedRuns` (an operator's mark for platform
+ * workflows, `YamlFlow/policy/SharedRunStartPolicy.ts`) has a problem: no
+ * user-owned definition may carry it.
  *
  * The result also carries what a saved draft records from its YAML: the
  * secrets the definition declares (`secrets:`), which nobody sets directly.
@@ -27,6 +33,14 @@ import {
   SECRET_REFERENCE_OWNER_ONLY_CODE,
   findOwnerOnlySecretReferences,
 } from '../YamlFlow/validators/SharedRunSecretValidator';
+import {
+  INVOKE_TARGET_OWNER_ONLY_CODE,
+  SHARED_RUN_START_FIELD,
+  SHARED_RUN_START_MARK_IN_DEFINITION_CODE,
+  findLiteralInvokeTargets,
+  invokeTargetOwnerOnlyMessage,
+  sharedRunStartMarkPaths,
+} from '../YamlFlow/policy/SharedRunStartPolicy';
 import type { IWorkflowSecretRequirement } from '../../models/WorkflowDefinition';
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
 import {
@@ -41,6 +55,7 @@ export const DRAFT_PROBLEM_CODES = {
   YAML_PARSE_ERROR: 'YAML_PARSE_ERROR',
   NOT_A_WORKFLOW: 'NOT_A_WORKFLOW',
   TOO_MANY_STEPS: 'USER_WORKFLOW_TOO_MANY_STEPS',
+  SHARED_RUN_START_MARK_IN_DEFINITION: SHARED_RUN_START_MARK_IN_DEFINITION_CODE,
 } as const;
 
 /** The version a draft is stamped with for checking when nothing is published yet. */
@@ -56,6 +71,12 @@ export interface IDraftCheckInput {
   steps: UserWorkflowStepLookup;
   /** The most steps allowed; null for no limit. */
   maxSteps?: number | null;
+  /**
+   * Whether a shared run will be allowed to start a literal `invoke_workflow`
+   * target, as the caller may know it. A target it answers false for gets a
+   * warning. Leave out to skip the warning.
+   */
+  invokeTargetStartsInSharedRuns?: (workflowId: string) => boolean;
 }
 
 export interface IDraftCheckResult {
@@ -162,6 +183,18 @@ export function checkWorkflowDraft(input: IDraftCheckInput): IDraftCheckResult {
         path: finding.path,
         stepId: finding.stepId,
       }));
+      const startsInSharedRuns = input.invokeTargetStartsInSharedRuns;
+      if (startsInSharedRuns) {
+        findLiteralInvokeTargets(parsed.workflow).forEach((target) => {
+          if (startsInSharedRuns(target.workflowId)) return;
+          warnings.push({
+            code: INVOKE_TARGET_OWNER_ONLY_CODE,
+            message: invokeTargetOwnerOnlyMessage(target),
+            path: target.path,
+            stepId: target.stepId,
+          });
+        });
+      }
     }
   } catch {
     // The validation below reports a definition the parser cannot read.
@@ -173,6 +206,13 @@ export function checkWorkflowDraft(input: IDraftCheckInput): IDraftCheckResult {
     yaml: stamped,
   } as WorkflowDefinitionRecord, steps);
   const problems: IUserWorkflowProblem[] = validation.ok === false ? [...validation.problems] : [];
+
+  sharedRunStartMarkPaths(data).forEach((path) => problems.push({
+    code: DRAFT_PROBLEM_CODES.SHARED_RUN_START_MARK_IN_DEFINITION,
+    message: `${path}: ${SHARED_RUN_START_FIELD} is an operator's mark for platform workflows and cannot be set ` +
+      'on a workflow you own',
+    path,
+  }));
 
   if (input.maxSteps !== undefined && input.maxSteps !== null && stepCount > input.maxSteps) {
     problems.push({

@@ -65,7 +65,16 @@ import {
   newestDefinitionVersion,
   INITIAL_WORKFLOW_VERSION,
 } from '@reactory/server-modules/reactory-core/workflow/definitions/versions';
+import YAML from 'yaml';
 import { checkWorkflowDraft, declaredSecrets, type IDraftCheckResult } from '@reactory/server-modules/reactory-core/workflow/definitions/draftChecks';
+import {
+  SHARED_RUN_START_FIELD,
+  sharedRunStartMarkPaths,
+} from '@reactory/server-modules/reactory-core/workflow/YamlFlow/policy/SharedRunStartPolicy';
+import {
+  isUserOwnedWorkflowEntry,
+  USER_WORKFLOW_NAMESPACE_PREFIX,
+} from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowEntry';
 import {
   definitionSourceBytes,
   readClientDefinitionLimits,
@@ -75,8 +84,10 @@ import type { IUserWorkflowProblem } from '@reactory/server-modules/reactory-cor
 import { isWorkflowAdminPrincipal } from '@reactory/server-modules/reactory-core/workflow/Scheduler/scheduleOwner';
 import type { IWorkflowSecretRequirement } from '@reactory/server-modules/reactory-core/models/WorkflowDefinition';
 import {
+  findStartTarget,
   isHiddenWorkflow,
   registeredWorkflowId,
+  startableFromSharedRuns,
   userWorkflowAccess,
   workflowAccessResource,
   workflowOriginOf,
@@ -106,6 +117,7 @@ export const DEFINITION_AUDIT_ACTIONS = Object.freeze({
 /** Input fields the server sets itself. An input that names one is refused. */
 export const SERVER_SET_DEFINITION_FIELDS: readonly string[] = Object.freeze([
   'nameSpace', 'namespace', 'clientId', 'clientKey', 'client', 'partner', 'ownerId', 'owner', 'trustTier', 'tier', 'origin',
+  SHARED_RUN_START_FIELD,
 ]);
 
 const PERMISSIONS: WorkflowPermission[] = ['view', 'execute', 'schedule', 'edit', 'manage'];
@@ -254,6 +266,25 @@ export function assertNoServerSetFields(input: unknown): void {
   const named = SERVER_SET_DEFINITION_FIELDS.filter((field) => (input as Record<string, unknown>)[field] !== undefined);
   if (named.length > 0) {
     throw new BadRequestError(`${named.join(', ')} ${named.length === 1 ? 'is' : 'are'} set by the server and cannot be given`);
+  }
+}
+
+/**
+ * Refuse YAML that names `startFromSharedRuns`, the operator's mark for
+ * platform workflows: a user-owned definition never carries it. YAML that does
+ * not parse is left to the draft checks.
+ */
+export function assertNoSharedRunStartMark(yaml: unknown): void {
+  if (typeof yaml !== 'string' || !yaml.includes(SHARED_RUN_START_FIELD)) return;
+  let data: unknown;
+  try {
+    data = YAML.parse(yaml);
+  } catch {
+    return;
+  }
+  const paths = sharedRunStartMarkPaths(data);
+  if (paths.length > 0) {
+    throw new BadRequestError(`${paths.join(', ')}: ${SHARED_RUN_START_FIELD} is set only on platform workflows, by an operator, and cannot be given`);
   }
 }
 
@@ -484,7 +515,33 @@ export class UserWorkflowDefinitionOperations {
       version,
       steps: definitions.getStepRegistry(),
       maxSteps: limits ? limits.maxSteps : null,
+      ...(typeof record.yaml === 'string' && record.yaml.includes('invoke_workflow')
+        ? { invokeTargetStartsInSharedRuns: await this.sharedRunTargetLookup() }
+        : {}),
     });
+  }
+
+  /**
+   * Whether a shared run will be allowed to start a literal `invoke_workflow`
+   * target, as the caller can know it: a user-owned target is left to the
+   * owner check at run time (no warning); a platform target is allowed only
+   * when it is marked `startFromSharedRuns` and the caller may view it. A
+   * target that is missing, or that the caller may not view, answers false
+   * like an unmarked one, so the warning reveals nothing about it.
+   */
+  private async sharedRunTargetLookup(): Promise<(workflowId: string) => boolean> {
+    const registry = await this.deps.registry().catch((): IRegisteredWorkflowEntry[] => []);
+    const access = this.deps.access();
+    const allowed = new Set<IRegisteredWorkflowEntry>();
+    for (const entry of registry) {
+      if (!startableFromSharedRuns(entry)) continue;
+      if (await access.can('view', workflowAccessResource(entry))) allowed.add(entry);
+    }
+    return (workflowId: string): boolean => {
+      const target = findStartTarget(registry, workflowId);
+      if (target) return isUserOwnedWorkflowEntry(target as any) || allowed.has(target);
+      return workflowId.startsWith(USER_WORKFLOW_NAMESPACE_PREFIX);
+    };
   }
 
   /** Record that a workflow administrator opened a private definition that is not theirs (D7). */
@@ -589,6 +646,7 @@ export class UserWorkflowDefinitionOperations {
   /** Create a workflow and its draft, owned by the caller in their current client. */
   async create(input: ICreateUserWorkflowInput): Promise<IUserWorkflowView> {
     assertNoServerSetFields(input);
+    assertNoSharedRunStartMark((input as any)?.yaml);
     if (!input || typeof input !== 'object') throw new BadRequestError('A workflow needs a name');
     const principal = await this.principal();
     if (!principal.userId) throw new InsufficientPermissions('Sign in to create a workflow');
@@ -643,6 +701,7 @@ export class UserWorkflowDefinitionOperations {
   /** Save the draft. It is stored whatever the checks find; the problems are returned. */
   async saveDraft(nameSpace: string, name: string, changes: ISaveUserWorkflowDraftInput): Promise<IUserWorkflowView> {
     assertNoServerSetFields(changes);
+    assertNoSharedRunStartMark((changes as any)?.yaml);
     if (!changes || typeof changes !== 'object') throw new BadRequestError('Nothing to save');
     const loaded = await this.load(nameSpace, name, 'edit');
     const { definitions, store, draft, ref, principal } = loaded;

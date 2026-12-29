@@ -189,6 +189,14 @@ export interface IWorkflow extends IUserOwnedWorkflowFields {
    * `core.WorkflowAccessService`; unset means the platform default applies.
    */
   roles?: string[];
+  /**
+   * Operator's mark: a run started by someone other than the owner of a
+   * user-owned workflow (a shared run) may start this platform workflow with
+   * `invoke_workflow`. Only `true` marks it; for YAML workflows
+   * `metadata.security.startFromSharedRuns` marks it too. Ignored on a
+   * user-owned entry. See `YamlFlow/policy/SharedRunStartPolicy.ts`.
+   */
+  startFromSharedRuns?: boolean;
   autoStart?: boolean;
   props?: any;
   isActive?: boolean;

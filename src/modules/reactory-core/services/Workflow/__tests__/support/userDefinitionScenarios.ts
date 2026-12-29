@@ -276,6 +276,7 @@ export function describeUserDefinitions(title: string, harness: IUserDefinitionM
         ['clientKey', { clientKey: 'client-b' }],
         ['ownerId', { ownerId: 'a20000000000000000000002' }],
         ['trustTier', { trustTier: 'trusted' }],
+        ['startFromSharedRuns', { startFromSharedRuns: true }],
       ])('refuses %s on create and on save, and stores nothing', async (field, extra) => {
         await expect(aliceCreates(extra)).rejects.toThrow(new RegExp(`${field} is set by the server`));
         expect(await harness.all()).toEqual([]);
@@ -284,6 +285,20 @@ export function describeUserDefinitions(title: string, harness: IUserDefinitionM
         const before = JSON.stringify(await harness.all());
         await expect(as(world.users.alice).saveUserWorkflowDraft(nsOf(world.users.alice), 'Greeter', { yaml: safeYaml('x'), ...extra } as any))
           .rejects.toBeInstanceOf(BadRequestError);
+        expect(JSON.stringify(await harness.all())).toBe(before);
+      });
+
+      it('refuses YAML that names the operator\'s mark for shared runs, on create and on save, and stores nothing', async () => {
+        const markedYaml = safeYaml().replace('steps:', 'metadata:\n  security:\n    startFromSharedRuns: true\nsteps:');
+        await expect(aliceCreates({ yaml: markedYaml })).rejects.toThrow(/metadata\.security\.startFromSharedRuns: startFromSharedRuns is set only on platform workflows/);
+        expect(await harness.all()).toEqual([]);
+
+        await aliceCreates();
+        const before = JSON.stringify(await harness.all());
+        for (const yaml of [markedYaml, safeYaml().replace('steps:', 'startFromSharedRuns: false\nsteps:')]) {
+          await expect(as(world.users.alice).saveUserWorkflowDraft(nsOf(world.users.alice), 'Greeter', { yaml }))
+            .rejects.toBeInstanceOf(BadRequestError);
+        }
         expect(JSON.stringify(await harness.all())).toBe(before);
       });
 

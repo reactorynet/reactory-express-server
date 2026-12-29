@@ -1902,6 +1902,28 @@ describe('ReactoryWorkflowService', () => {
       const targetFile = path.join(tmpDir, 'workflows', 'catalog', 'test', 'RawWaitEventWF', '1.0.0', 'RawWaitEventWF.yaml');
       expect(fs.existsSync(targetFile)).toBe(false);
     });
+
+    // WP-35: the mark that lets shared runs start a platform workflow is set
+    // only by an operator, in a file on the server or a module's registration.
+    it('refuses to save, through the API, a definition that names the shared-run start mark', async () => {
+      const definition = { ...waiterDefinition({}), metadata: JSON.stringify({ security: { startFromSharedRuns: true } }) };
+      const validation = await service.validateWorkflowDefinition(definition as any);
+      expect(validation.isValid).toBe(false);
+      expect(validation.errors).toContainEqual(expect.objectContaining({
+        code: 'SHARED_RUN_START_MARK_NOT_SETTABLE', field: 'metadata.security.startFromSharedRuns',
+      }));
+      const saved = await service.saveWorkflowDefinition(definition as any);
+      expect(saved.loadStatus).toBe('PARSE_ERROR');
+      expect(fs.existsSync(path.join(tmpDir, 'workflows', 'catalog', 'test', 'WaitEventWF', '1.0.0', 'WaitEventWF.yaml'))).toBe(false);
+
+      const yamlContent = ['nameSpace: test', 'name: RawMarked', 'version: 1.0.0', 'metadata:', '  security:', '    startFromSharedRuns: true',
+        'steps:', '  - id: a', '    type: log', '    config:', '      message: hi'].join('\n');
+      const raw = await service.saveWorkflowYaml('test', 'RawMarked', '1.0.0', yamlContent);
+      expect(raw.loadStatus).toBe('PARSE_ERROR');
+      expect(raw.errors).toEqual([expect.objectContaining({ code: 'SHARED_RUN_START_MARK_NOT_SETTABLE', message: expect.stringMatching(/not through the API/) })]);
+      expect(fs.existsSync(path.join(tmpDir, 'workflows', 'catalog', 'test', 'RawMarked', '1.0.0', 'RawMarked.yaml'))).toBe(false);
+      expect(registerWorkflow).not.toHaveBeenCalled();
+    });
   });
 
   // ════════════════════════════════════════════════════════════════════════════

@@ -143,6 +143,40 @@ describe('checkWorkflowDraft', () => {
     });
   });
 
+  describe('what a run by someone other than the owner may start (WP-35)', () => {
+    const header = 'nameSpace: x\nname: x\nversion: 1.0.0\n';
+    const invoking = (config: string) => `${header}steps:\n  - id: launch\n    type: invoke_workflow\n    config:\n${config}`;
+
+    it.each([
+      ['metadata.security', 'metadata:\n  security:\n    startFromSharedRuns: true\n', 'metadata.security.startFromSharedRuns'],
+      ['metadata', 'metadata:\n  startFromSharedRuns: false\n', 'metadata.startFromSharedRuns'],
+      ['the top level', 'startFromSharedRuns: yes\n', 'startFromSharedRuns'],
+    ])('stops a publish when the draft names the operator\'s mark in %s', (_where, mark, path) => {
+      const result = check(`${header}${mark}steps:\n  - id: a\n    type: log\n    config:\n      message: hi\n`);
+      expect(result.ok).toBe(false);
+      expect(result.problems).toContainEqual(expect.objectContaining({
+        code: DRAFT_PROBLEM_CODES.SHARED_RUN_START_MARK_IN_DEFINITION,
+        path,
+        message: expect.stringMatching(/operator's mark for platform workflows/),
+      }));
+    });
+
+    it('warns about a literal target the lookup says a shared run may not start, and about nothing else', () => {
+      const lookup = jest.fn((workflowId: string) => workflowId === 'test.Marked@1.0.0');
+      const yaml = invoking('      workflowId: test.Open@1.0.0\n')
+        + '  - id: marked\n    type: invoke_workflow\n    config:\n      workflowId: test.Marked@1.0.0\n'
+        + '  - id: templated\n    type: invoke_workflow\n    config:\n      workflowId: ${input.target}\n';
+      const result = checkWorkflowDraft({ record: record(yaml), steps, invokeTargetStartsInSharedRuns: lookup });
+      expect(result.ok).toBe(true);
+      expect(result.warnings.filter((w) => w.code === 'INVOKE_TARGET_OWNER_ONLY')).toEqual([
+        expect.objectContaining({ stepId: 'launch', path: 'steps[launch]', message: expect.stringMatching(/test\.Open@1\.0\.0 starts only in runs you start yourself/) }),
+      ]);
+      expect(lookup.mock.calls.map((call) => call[0])).toEqual(['test.Open@1.0.0', 'test.Marked@1.0.0']);
+      // Without a lookup there is no such warning.
+      expect(check(yaml).warnings.filter((w) => w.code === 'INVOKE_TARGET_OWNER_ONLY')).toEqual([]);
+    });
+  });
+
   it('reads the declared secrets from the YAML', () => {
     expect(declaredSecrets({ secrets: [
       { name: 'a.token', description: 'A' },
