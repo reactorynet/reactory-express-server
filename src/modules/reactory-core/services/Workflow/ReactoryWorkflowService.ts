@@ -2558,6 +2558,10 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       if (step.enabled !== undefined) yamlStep.enabled = step.enabled;
       if (step.continueOnError !== undefined) yamlStep.continueOnError = step.continueOnError;
       if (step.timeout !== undefined) yamlStep.timeout = step.timeout;
+      // retryPolicy was missing from this whitelist, so every save through this
+      // path (designer, executeYamlWorkflow register:true) silently dropped it and
+      // the step fell back to the engine default (4 attempts, 60 s apart).
+      if (step.retryPolicy) yamlStep.retryPolicy = tryParseJson(step.retryPolicy);
       if (step.inputs) yamlStep.inputs = tryParseJson(step.inputs);
       if (step.outputs) yamlStep.outputs = tryParseJson(step.outputs);
       if (step.condition) yamlStep.condition = step.condition;
