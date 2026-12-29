@@ -8,7 +8,7 @@ import { ObjectId } from "mongodb";
 import sha1 from "sha1";
 import Hash from "@reactory/server-core/utils/hash";
 import Reactory from "@reactorynet/reactory-core";
-import ApiError from "@reactory/server-core/exceptions";
+import ApiError, { InsufficientPermissions } from "@reactory/server-core/exceptions";
 import ReactoryFileModel from "@reactory/server-modules/reactory-core/models/CoreFile";
 import logger from "@reactory/server-core/logging";
 import { template } from "lodash";
@@ -1158,13 +1158,114 @@ export class ReactoryFileService
     throw new Error("Method not implemented.");
   }
 
-  @roles(["ADMIN", "${arguments[0].owner._id === context.user._id}"])
-  async getFileModel(id: string): Promise<Reactory.Models.IReactoryFileModel> {
+  /**
+   * The id of the signed-in caller, as a string, or undefined when there is no user.
+   */
+  private callerId(): string | undefined {
+    return ReactoryFileService.toIdString(this.context?.user?._id);
+  }
+
+  /**
+   * String form of a user reference: an ObjectId, a plain id string or a
+   * populated document all normalise to the same hex string.
+   */
+  private static toIdString(value: any): string | undefined {
+    if (value === null || value === undefined) return undefined;
+    // A populated document carries its id on _id; an ObjectId or a plain id
+    // string is its own id.
+    const candidate = value._id !== undefined ? value._id : value;
+    if (candidate === null || candidate === undefined) return undefined;
+    const text = candidate.toString();
+    return text.length > 0 ? text : undefined;
+  }
+
+  /**
+   * True when the caller is the file's owner. Both `owner` (legacy) and
+   * `uploadedBy` count as ownership.
+   */
+  private isFileOwner(file: Reactory.Models.IReactoryFileModel): boolean {
+    const caller = this.callerId();
+    if (!caller || !file) return false;
+    return ReactoryFileService.toIdString(file.owner) === caller
+      || ReactoryFileService.toIdString(file.uploadedBy) === caller;
+  }
+
+  private isAdmin(): boolean {
+    return this.context?.hasRole?.('ADMIN') === true;
+  }
+
+  private isDeveloper(): boolean {
+    return this.context?.hasRole?.('DEVELOPER') === true;
+  }
+
+  /**
+   * A file is readable by: an ADMIN, its owner/uploader, or anybody once it is
+   * marked public or published.
+   */
+  private canReadFile(file: Reactory.Models.IReactoryFileModel): boolean {
+    if (this.isAdmin()) return true;
+    if (this.isFileOwner(file)) return true;
+    return file.public === true || file.published === true;
+  }
+
+  /**
+   * Load the file document by id. An id that is not an ObjectId, or that does
+   * not resolve, gives null.
+   */
+  private async loadFileModel(id: string): Promise<Reactory.Models.IReactoryFileModel> {
     if (!id || !ObjectId.isValid(id)) return null;
-    const oid = ObjectId.createFromHexString(id);
+    const oid = ObjectId.createFromHexString(id as string);
     return await ReactoryFileModel.findOne({
       $or: [{ _id: oid }, { id: oid }],
     }).exec();
+  }
+
+  /**
+   * Read a file's metadata.
+   *
+   * The owner test used to be a `@roles` template —
+   * `${arguments[0].owner._id === context.user._id}` — but the decorator
+   * evaluates a template against the wrapper's own `arguments`, where
+   * `arguments[0]` is the id STRING. `arguments[0].owner` is undefined, reading
+   * `._id` throws, and decorators.ts swallows the error leaving the check
+   * false: the owner branch could never pass for anybody. The decision lives in
+   * the body now.
+   *
+   * ADMIN, the owner/uploader, or a public/published file is readable. Anything
+   * else answers null — the caller's "nothing to show" — which does not reveal
+   * whether the id exists. Callers must not turn that into an error.
+   */
+  @roles(["USER", "ADMIN"])
+  async getFileModel(id: string): Promise<Reactory.Models.IReactoryFileModel> {
+    const file = await this.loadFileModel(id);
+    if (!file) return null;
+    return this.canReadFile(file) ? file : null;
+  }
+
+  /**
+   * Mark a file readable by every signed-in user (public / published). Nothing
+   * else in the codebase sets these flags, so a tutor had no way to make a
+   * lesson attachment readable by a student. ADMIN or the owner/uploader only:
+   * anybody else is refused. Returns the updated model, or null when the id
+   * does not resolve.
+   */
+  @roles(["USER", "ADMIN"])
+  async setFileAccess(
+    id: string,
+    access: { public?: boolean; published?: boolean }
+  ): Promise<Reactory.Models.IReactoryFileModel> {
+    const file = await this.loadFileModel(id);
+    if (!file) return null;
+    if (this.isAdmin() === false && this.isFileOwner(file) === false) {
+      throw new InsufficientPermissions(
+        `User [${this.callerId() ?? 'anonymous'}] does not have permissions to execute setFileAccess`,
+        { id, access }
+      );
+    }
+    if (typeof access?.public === 'boolean') file.public = access.public;
+    if (typeof access?.published === 'boolean') file.published = access.published;
+    await file.save();
+    return file;
   }
   sync(): Promise<Reactory.Models.IReactoryFileModel[]> {
     throw new Error("Method not implemented.");
@@ -1403,14 +1504,19 @@ export class ReactoryFileService
   };
 
   /**
-   *
+   * Delete a file from disk. ADMIN and DEVELOPER may delete any file; everybody
+   * else only their own (owner/uploader). The owner test used to be a `@roles`
+   * template over `arguments[0].owner._id`, which could never pass — see
+   * getFileModel — so only ADMIN/DEVELOPER got through. It is checked here now.
    */
-  @roles([
-    "ADMIN",
-    "DEVELOPER",
-    "${arguments[0].owner._id === context.user._id}",
-  ])
+  @roles(["ADMIN", "DEVELOPER", "USER"])
   deleteFile(fileModel: Reactory.Models.IReactoryFileModel): boolean {
+    if (this.isAdmin() === false && this.isDeveloper() === false && this.isFileOwner(fileModel) === false) {
+      throw new InsufficientPermissions(
+        `User [${this.callerId() ?? 'anonymous'}] does not have permissions to execute deleteFile`,
+        {}
+      );
+    }
     let filepath = path.join(APP_DATA_ROOT, fileModel.path, fileModel.filename);
     if (fs.existsSync(filepath) === true) fs.unlinkSync(filepath);
 
