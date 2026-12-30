@@ -180,7 +180,7 @@ describe("MasterLock", () => {
     repository.findOneAndUpdate
       .mockResolvedValueOnce({ ownerId: "pod-a" })
       .mockRejectedValueOnce(new Error("database unavailable"));
-    const { spy: setIntervalSpy, unref } = spyOnSetInterval();
+    const { spy: setIntervalSpy } = spyOnSetInterval();
 
     const lock = await acquireMasterLock(
       "client-seed",
