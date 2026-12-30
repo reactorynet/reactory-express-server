@@ -1125,6 +1125,12 @@ When a shared run's start is refused, the error says the target is not marked on
 
 Limits for authors who are not workflow administrators come from the client setting `workflow.definitions.limits` (definitions per user, versions kept per workflow, source size, steps); `docs/ENVIRONMENT_CONFIGURATION.md` section 11 lists the defaults and what happens to the oldest version at the limit. Every create, publish, disable, enable, delete and sharing change is audited (`workflow_definition.*`), and so is a workflow administrator reading a private definition that is not theirs (decision D7).
 
+
+### Rollout, the per-client switch and the audit log
+
+User-owned workflows are off in a client until its setting `workflow.definitions.enabled` is `{ "enabled": true }` (`definitions/userWorkflowsSwitch.ts`). While it is off, the access service denies every permission on the client's user-owned workflows and on schedules of them, to everyone; the authoring calls refuse with "User-owned workflows are not enabled for this client"; the runner refuses to start them; and a personal schedule on one skips its slots and stays enabled. Runs in flight finish and nothing is deleted. A refused start, read by id, change or schedule writes `workflow_access.denied` (`services/Workflow/accessRefusals.ts`), and `workflowAuditLog` shows the client's workflow events to its workflow administrators (`services/Workflow/workflowAuditLog.ts`).
+
+The migration note for operators, with the steps before deploying, the roles, settings, secret keys, audit events and how to find out why someone cannot see or start a workflow, is `docs/USER_WORKFLOWS_ROLLOUT.md`. Who may do what is stated cell by cell in the access matrix, `services/Workflow/__tests__/support/accessMatrixTable.ts`.
 ## Monitoring and Observability
 
 ### Metrics Collection

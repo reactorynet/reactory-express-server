@@ -9,6 +9,7 @@ import { ThemeService } from './ThemeService';
 import { findUnknownRoles, normaliseRoles, resolveRoleCatalogue } from '../roles';
 import { RUNTIME_ROUTE_ORIGIN } from '../types/Artifact';
 import { invalidateValidatedClient } from '@reactory/server-core/express/middleware/validatedClientCache';
+import { recordUserWorkflowsSwitchChange } from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowsSwitch';
 
 
 interface IModuleValidationResult {
@@ -561,6 +562,10 @@ class SystemService implements Reactory.Service.IReactorySystemService {
   }
 
   async updateSettings(clientId: string, settings: unknown[]): Promise<Reactory.Models.TReactoryClient> {
+    // The settings before the change, to tell whether the user-owned workflows switch moved.
+    const previous = await Promise.resolve()
+      .then(() => ReactoryClient.findById(clientId).select('settings').lean().exec())
+      .catch((): null => null);
     const client = await ReactoryClient.findByIdAndUpdate(
       clientId,
       { $set: { settings } },
@@ -568,6 +573,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
     this.forgetCachedApplication(clientId, client);
+    await recordUserWorkflowsSwitchChange(this.context, { id: clientId, key: (client as any).key }, previous, client);
     return client;
   }
 

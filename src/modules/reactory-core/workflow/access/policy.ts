@@ -1,6 +1,12 @@
 /**
  * The workflow access policy: pure functions, no database, no context.
  *
+ * Before anything else, a user-owned workflow, or a schedule of one, is
+ * denied to everyone while its client has not turned user-owned workflows on
+ * (the feature switch, `workflow/definitions/userWorkflowsSwitch.ts`). The
+ * service resolves the switch into `options.userWorkflowClients`; a client
+ * missing from it counts as off.
+ *
  * Workflows are evaluated in this order (the first row that applies decides):
  *
  *   1. Platform role SYSADMIN or SYSTEM: allow.
@@ -412,6 +418,41 @@ export const evaluateInstanceAccess = (
   return deny('no-grant', 'Runs are visible to their initiator and to workflow administrators and operators');
 };
 
+/**
+ * The clients whose switch decides whether `resource` may be reached at all,
+ * or null when the switch does not apply: a user-owned workflow (it has an
+ * owner, or its origin is `user`) names its clients in `access.clients`; a
+ * schedule of a user-owned workflow names its own client. Runs and platform
+ * workflows are not covered.
+ */
+export const userWorkflowClientsOf = (resource: WorkflowAccessResource | null | undefined): string[] | null => {
+  if (!resource) return null;
+  if (resource.kind === 'workflow') {
+    const owned = !!nonEmptyId(resource.access?.ownerId) || resource.origin === 'user';
+    return owned ? listOf(resource.access?.clients) : null;
+  }
+  if (resource.kind === 'schedule' && resource.userOwnedWorkflow === true) {
+    const clientId = nonEmptyId(resource.clientId);
+    return clientId ? [clientId] : [];
+  }
+  return null;
+};
+
+/**
+ * The feature switch: a denial when `resource` is user-owned and any of its
+ * clients has not turned user-owned workflows on, otherwise null.
+ */
+export const evaluateUserWorkflowSwitch = (
+  resource: WorkflowAccessResource,
+  options: IWorkflowAccessPolicyOptions = {},
+): IWorkflowAccessDecision | null => {
+  const clients = userWorkflowClientsOf(resource);
+  if (clients === null) return null;
+  const enabled = options.userWorkflowClients ?? {};
+  if (clients.length > 0 && clients.every((client) => enabled[client] === true)) return null;
+  return deny('feature-disabled', 'User-owned workflows are not enabled for this client');
+};
+
 /** Evaluates any supported resource. */
 export const evaluateAccess = (
   principal: IWorkflowPrincipal,
@@ -419,6 +460,8 @@ export const evaluateAccess = (
   resource: WorkflowAccessResource,
   options: IWorkflowAccessPolicyOptions = {},
 ): IWorkflowAccessDecision => {
+  const switchedOff = resource ? evaluateUserWorkflowSwitch(resource, options) : null;
+  if (switchedOff) return switchedOff;
   switch (resource?.kind) {
     case 'workflow':
       return evaluateWorkflowAccess(principal, permission, resource, options);

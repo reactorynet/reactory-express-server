@@ -68,7 +68,7 @@ import {
   workflowBuildTier,
   type IUserOwnedWorkflowFields,
 } from '../definitions/userWorkflowEntry';
-import { assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
+import { assertUserWorkflowClientEnabled, assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
 import {
   WorkflowInstanceLifecycleRecorder,
   type ISalvageRecordInput,
@@ -1466,6 +1466,8 @@ export class WorkflowRunner {
     tdata[RUN_ORIGIN_KEY] = resolveRunOrigin(origin, { context, data });
     // A user-owned definition runs as a user, in its own client.
     assertUserWorkflowRunIdentity(workflow, tdata.__identity);
+    // ...and only while its client has user-owned workflows turned on (WP-62).
+    await assertUserWorkflowClientEnabled(workflow);
     // Whether this is a shared run, whose authority bounds it, and which secret
     // markers the starter passed (from their payload, before any default the
     // definition adds). Written by the server only; see RunAuthority.ts.

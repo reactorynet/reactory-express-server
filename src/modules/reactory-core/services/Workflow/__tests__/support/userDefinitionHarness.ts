@@ -24,6 +24,11 @@ import { selectWorkflowByName } from '../../workflowAccess';
 import { WORKFLOW_ACCESS_SERVICE_ID, WorkflowAccessService } from '../../../../workflow/access/WorkflowAccessService';
 import { UserWorkflowDefinitions } from '../../../../workflow/definitions/UserWorkflowDefinitions';
 import { FakeDefinitionRunner } from '../../../../workflow/definitions/__tests__/support/runnerScenarios';
+import {
+  setUserWorkflowsSwitchLookup,
+  USER_WORKFLOWS_ON_SETTING,
+  userWorkflowsSwitchFromClients,
+} from '../../../../workflow/definitions/userWorkflowsSwitch';
 
 export interface ITestClient {
   _id: string;
@@ -189,6 +194,9 @@ export interface IUserDefinitionWorld {
 export function createUserDefinitionWorld(model: any): IUserDefinitionWorld {
   const clientA = makeClient('ca2000000000000000000000', 'client-a');
   const clientB = makeClient('cb2000000000000000000000', 'client-b');
+  // Both clients have user-owned workflows turned on (WP-62); a test may turn them off.
+  [clientA, clientB].forEach((client) => client.settings.push({ ...USER_WORKFLOWS_ON_SETTING }));
+  setUserWorkflowsSwitchLookup(userWorkflowsSwitchFromClients([clientA, clientB]));
   const users = makeUsers(clientA, clientB);
   const audit = { logAuditEvent: jest.fn(async (params: unknown) => params) };
 
@@ -285,6 +293,7 @@ export function createUserDefinitionWorld(model: any): IUserDefinitionWorld {
     },
     stop: () => {
       setWorkflowSharingLookups(null);
+      setUserWorkflowsSwitchLookup(null);
     },
   };
 }

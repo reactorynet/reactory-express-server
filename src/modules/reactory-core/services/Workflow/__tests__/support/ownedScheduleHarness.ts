@@ -34,6 +34,11 @@ import { FakeFileScheduleStore, createClock } from '../../../../workflow/Schedul
 import { createInMemorySchedulerLockModel } from '../../../../workflow/Scheduler/__tests__/support/inMemoryScheduleModels';
 import UserKeychainService from '../../../Keychain/UserKeychainService';
 import { createInMemoryUserSecretModel } from '../../../Keychain/__tests__/support/inMemoryUserSecretModel';
+import {
+  setUserWorkflowsSwitchLookup,
+  USER_WORKFLOWS_ON_SETTING,
+  userWorkflowsSwitchFromClients,
+} from '../../../../workflow/definitions/userWorkflowsSwitch';
 
 export interface ITestClient {
   _id: string;
@@ -131,6 +136,9 @@ export async function createOwnedScheduleWorld(scheduleModel: any): Promise<IOwn
   const clientA = makeClient('ca1000000000000000000000', 'client-a');
   const clientB = makeClient('cb1000000000000000000000', 'client-b');
   const clients = [clientA, clientB];
+  // Both clients have user-owned workflows turned on (WP-62).
+  clients.forEach((client) => client.settings.push({ ...USER_WORKFLOWS_ON_SETTING }));
+  setUserWorkflowsSwitchLookup(userWorkflowsSwitchFromClients(clients));
   const users = makeUsers(clientA, clientB);
   const allUsers = () => Object.values(users);
   const registry = makeRegistry();
@@ -231,6 +239,7 @@ export async function createOwnedScheduleWorld(scheduleModel: any): Promise<IOwn
       resetWorkflowIdentityLoaders();
       resetScheduleOwnerLookups();
       setOwnerSecretNameLookup(null);
+      setUserWorkflowsSwitchLookup(null);
     },
   };
 }

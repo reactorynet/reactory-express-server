@@ -129,6 +129,8 @@ import { taskEventTenant } from './taskEventTenant';
 import type { IWorkflowRunOrigin } from '@reactory/server-modules/reactory-core/workflow/WorkflowRunner/runStamp';
 import { normaliseRunAuthority } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/execution/RunAuthority';
 import { assertOwnersMayStart, assertSharedRunMayStartTarget } from './sharedRunStarts';
+import { auditAccessRefusal, type AccessRefusalOperation } from './accessRefusals';
+import { readWorkflowAuditLog } from './workflowAuditLog';
 import {
   SHARED_RUN_START_MARK_NOT_SETTABLE_CODE,
   sharedRunStartMarkNotSettableMessage,
@@ -325,6 +327,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     nameSpace: string,
     name: string,
     version?: string,
+    refusal?: AccessRefusalOperation,
   ): Promise<any> {
     const match = runner?.getWorkflowByName(nameSpace, name, version);
     if (!match) return undefined;
@@ -332,7 +335,24 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     const sameName = (runner.getRegisteredWorkflows() || [])
       .filter((workflow: any) => workflow?.nameSpace === nameSpace && workflow?.name === name);
     const viewable = await this.permittedWorkflows('view', sameName as any[]);
-    return selectWorkflowByName(viewable, nameSpace, name, version);
+    const found = selectWorkflowByName(viewable, nameSpace, name, version);
+    if (!found && refusal) await this.auditRefusal(refusal, 'view', match);
+    return found;
+  }
+
+  /**
+   * Records that the caller was refused `permission` on a registered workflow
+   * (`accessRefusals.ts`). One event per refused call; never throws.
+   */
+  private async auditRefusal(operation: AccessRefusalOperation, permission: WorkflowPermission, workflow: any): Promise<void> {
+    try {
+      if (!workflow || isHiddenWorkflow(workflow)) return;
+      const resource = workflowAccessResource(workflow);
+      const decision = await this.getWorkflowAccess().explain(permission, resource);
+      await auditAccessRefusal(this.context, { operation, permission, resource, decision });
+    } catch {
+      /* the refusal stands whether or not it was recorded */
+    }
   }
 
   /**
@@ -347,6 +367,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     const access = this.getWorkflowAccess();
     const resource = target ? workflowAccessResource(target) : unregisteredWorkflowResource(workflowId);
     if (await access.can('execute', resource)) return;
+    if (target) await this.auditRefusal('start', 'execute', target);
     if (await access.can('view', resource)) {
       await access.assert('execute', resource);
     }
@@ -869,6 +890,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       
       // A workflow the caller may not view is reported exactly like an unknown one.
       if (!workflow || !(await this.isPermitted('view', workflow as any))) {
+        if (workflow) await this.auditRefusal('read', 'view', workflow);
         throw new Error(`Workflow with ID ${id} not found`);
       }
 
@@ -899,7 +921,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       const workflowRunner = await this.getWorkflowRunner();
       // The newest version the caller may view; one they may not view is
       // reported exactly like an unknown one.
-      const workflow = await this.findViewableWorkflowByName(workflowRunner, nameSpace, name) as RegisteredWorkflow;
+      const workflow = await this.findViewableWorkflowByName(workflowRunner, nameSpace, name, undefined, 'read') as RegisteredWorkflow;
       
       if (!workflow) {
         throw new Error(`Workflow ${nameSpace}.${name} not found`);
@@ -1105,7 +1127,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       // matching name. Only registrations the caller may view count: one they
       // may not view yields NOT_FOUND, the same as an unknown workflow.
       const exact = version ? await this.findViewableWorkflowByName(runner, nameSpace, name, version) : null;
-      return exact ?? (await this.findViewableWorkflowByName(runner, nameSpace, name)) ?? null;
+      return exact ?? (await this.findViewableWorkflowByName(runner, nameSpace, name, undefined, 'read_source')) ?? null;
     } catch (err) {
       errors.push({
         stage: 'REGISTRY',
@@ -2509,11 +2531,17 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
    */
   private async authorizeScheduleChange(runner: WorkflowRunner, entry: any, scheduleId: string): Promise<void> {
     const access = this.getWorkflowAccess();
+    const resource = scheduleAccessResource(entry);
+    const refused = async () => auditAccessRefusal(this.context, {
+      operation: 'change_schedule', permission: 'manage', resource, decision: await access.explain('manage', resource),
+    }).catch((): void => undefined);
     if (isOwnedSchedule(entry)) {
-      if (await access.can('manage', scheduleAccessResource(entry))) return;
+      if (await access.can('manage', resource)) return;
+      await refused();
       throw this.scheduleNotFound(scheduleId);
     }
     if (isWorkflowAdminPrincipal(await access.getPrincipal())) return;
+    await refused();
     const [visible] = await this.visibleSchedules(runner, [entry]);
     if (!visible) throw this.scheduleNotFound(scheduleId);
     throw new InsufficientPermissions('Only workflow administrators change platform schedules', { scheduleId });
@@ -2654,9 +2682,11 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     const workflow: any = runner?.getWorkflowByName(target.nameSpace, target.name, target.version);
     const access = this.getWorkflowAccess();
     if (!workflow || isHiddenWorkflow(workflow) || !(await access.can('view', workflowAccessResource(workflow), principal))) {
+      if (workflow) await this.auditRefusal('schedule', 'schedule', workflow);
       throw workflowNotRegisteredError(label, target.version || 'latest');
     }
     if (!(await access.can('schedule', workflowAccessResource(workflow), principal))) {
+      await this.auditRefusal('schedule', 'schedule', workflow);
       throw new InsufficientPermissions(`Scheduling workflow ${registeredWorkflowId(workflow)} is not permitted`, {
         workflowId: registeredWorkflowId(workflow),
       });
@@ -2966,6 +2996,9 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         entries = Array.from((scheduler?.getSchedules?.() || new Map()).values())
           .filter((held: any) => held?.ownerId === principal.userId && held?.clientId === principal.clientId);
       }
+      // A schedule on a user-owned workflow is out of reach while the client
+      // has user-owned workflows off (WP-62); the access service decides.
+      entries = await this.getWorkflowAccess().filter('view', entries, (entry) => scheduleAccessResource(entry), principal);
     }
     const schedules = await Promise.all(entries.map((entry) => this.presentSchedule(entry)));
     const startIndex = (page - 1) * limit;
@@ -2987,6 +3020,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
       entry = stored && !stored.deletedAt ? storedAsEntry(stored) : null;
     }
     if (!entry || entry.ownerId !== principal.userId || entry.clientId !== principal.clientId) return null;
+    if (!(await this.getWorkflowAccess().can('view', scheduleAccessResource(entry), principal))) return null;
     return this.presentSchedule(entry);
   }
 
@@ -3160,23 +3194,14 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   }
 
   // Audit and Monitoring
+  /**
+   * The workflow audit log of the caller's current client, for its workflow
+   * administrators: definition, schedule, refusal and switch events, newest
+   * first, paged (`workflowAuditLog.ts`).
+   */
   async getWorkflowAuditLog(filter?: IAuditFilterInput, pagination?: IPaginationInput): Promise<IPaginatedAuditLogs> {
     try {
-      // This would typically query MongoDB for audit logs
-      // For now, return empty structure
-      const entries: any[] = [];
-      const page = pagination?.page || 1;
-      const limit = pagination?.limit || 10;
-      
-      return {
-        entries,
-        pagination: {
-          page,
-          pages: 0,
-          limit,
-          total: 0
-        }
-      };
+      return await readWorkflowAuditLog(this.context, await this.getWorkflowAccess().getPrincipal(), filter, pagination);
     } catch (error) {
       this.context.log('Error getting workflow audit log', { error }, 'error');
       throw error;

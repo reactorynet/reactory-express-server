@@ -133,6 +133,12 @@ export interface IWorkflowScheduleAccessResource {
   ownerId?: string | null;
   /** Client id or key. Absent for platform (file) schedules. */
   clientId?: string | null;
+  /**
+   * True when the schedule starts a user-owned workflow. Such a schedule is
+   * out of reach while its client has not turned user-owned workflows on
+   * (`workflow/definitions/userWorkflowsSwitch.ts`).
+   */
+  userOwnedWorkflow?: boolean;
 }
 
 /** A workflow instance (a run). */
@@ -161,6 +167,11 @@ export type WorkflowPlatformDefault = 'legacy-open' | 'restricted';
 
 /** The rule that settled a decision. */
 export type WorkflowAccessRule =
+  /**
+   * Before step 1: the resource is a user-owned workflow, or a schedule of
+   * one, and its client has not turned user-owned workflows on.
+   */
+  | 'feature-disabled'
   /** Step 1: SYSADMIN or SYSTEM. */
   | 'platform-role'
   /** Step 2: the resource is bound to another client. */
@@ -225,4 +236,11 @@ export interface IWorkflowAccessPolicyOptions {
    * Resolved by the service; the policy never loads it.
    */
   businessUnitOrganizations?: Readonly<Record<string, string | null>>;
+  /**
+   * The per-client switch for user-owned workflows, keyed by the client key or
+   * id a resource names (`true`: on). Resolved by the service; the policy never
+   * loads it. A client that is absent counts as off, so a user-owned resource
+   * is denied unless its client is listed here as on.
+   */
+  userWorkflowClients?: Readonly<Record<string, boolean>>;
 }

@@ -795,6 +795,10 @@ enum AuditAction {
   PAUSE
   RESUME
   CANCEL
+  "A read that was allowed, such as a workflow administrator opening a private definition."
+  ACCESS
+  "A refused attempt to start, read, change or schedule a workflow, or to change a schedule."
+  DENY
 }
 
 enum AuditResource {
@@ -802,6 +806,8 @@ enum AuditResource {
   INSTANCE
   SCHEDULE
   CONFIGURATION
+  "Refused attempts (event workflow_access.denied); details.resourceKind says workflow or schedule."
+  ACCESS
 }
 
 # Input Types

@@ -29,6 +29,13 @@ export interface IAuditLogParams {
   organizationId?: string;
   moduleName?: string;
   moduleVersion?: string;
+  /**
+   * The client key to stamp on the row when the context has no client (a
+   * system job, such as the scheduler acting for a schedule's client). A
+   * context's own client always wins: a request can never write a row into
+   * another client.
+   */
+  clientKey?: string;
 }
 
 /**
@@ -200,7 +207,8 @@ export class ReactoryAuditService implements Reactory.Service.IReactoryDefaultSe
         errorMessage,
         organizationId,
         moduleName,
-        moduleVersion
+        moduleVersion,
+        clientKey,
       } = params;
 
       // Serialize before/after for storage
@@ -223,7 +231,7 @@ export class ReactoryAuditService implements Reactory.Service.IReactoryDefaultSe
 
       // Create audit entry
       const auditEntry = this.writeRepository.create({
-        clientKey: this.context?.partner?.key ?? null,
+        clientKey: this.context?.partner?.key ?? clientKey ?? null,
         user: user || this.context.user?._id?.toString() || 'system',
         action,
         source,

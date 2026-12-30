@@ -37,10 +37,18 @@
  *
  * **Audit (decision D7).** Create, publish, disable, enable, delete and every
  * sharing change are recorded, and so is a workflow administrator opening a
- * private definition that is not theirs.
+ * private definition that is not theirs. A caller refused a definition by name
+ * is recorded as `workflow_access.denied` (`accessRefusals.ts`).
+ *
+ * **Switch (WP-62).** While the caller's current client has not turned
+ * user-owned workflows on (`workflow.definitions.enabled`, see
+ * `workflow/definitions/userWorkflowsSwitch.ts`), every operation here refuses
+ * with `UserWorkflowsNotEnabledError`, whatever roles the caller holds.
  */
 import Reactory from '@reactorynet/reactory-core';
 import { BadRequestError, InsufficientPermissions, RecordNotFoundError } from '@reactory/server-core/exceptions';
+import { assertUserWorkflowsEnabled } from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowsSwitch';
+import { auditAccessRefusal } from './accessRefusals';
 import { YamlFlowParser } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/YamlFlowParser';
 import type { WorkflowAccessService } from '@reactory/server-modules/reactory-core/workflow/access/WorkflowAccessService';
 import type {
@@ -476,6 +484,7 @@ export class UserWorkflowDefinitionOperations {
    * Anything else is the same "not found".
    */
   private async load(nameSpace: string, name: string, permission: WorkflowPermission): Promise<ILoaded> {
+    await assertUserWorkflowsEnabled(this.context);
     const ownerId = ownerOfUserNamespace(nameSpace);
     if (!ownerId || !isValidWorkflowName(name)) throw userWorkflowNotFound(nameSpace, name);
     const definitions = await this.deps.definitions();
@@ -490,8 +499,12 @@ export class UserWorkflowDefinitionOperations {
     if (!draft) throw userWorkflowNotFound(nameSpace, name);
     const access = this.deps.access();
     const principal = await access.getPrincipal();
-    const decision = await access.explain(permission, definitionResource(draft), principal);
-    if (!decision.allowed) throw userWorkflowNotFound(nameSpace, name);
+    const resource = definitionResource(draft);
+    const decision = await access.explain(permission, resource, principal);
+    if (!decision.allowed) {
+      await auditAccessRefusal(this.context, { operation: permission === 'edit' || permission === 'manage' ? 'change' : 'read', permission, resource, decision });
+      throw userWorkflowNotFound(nameSpace, name);
+    }
     return { definitions, store, draft, ref, principal, decision };
   }
 
@@ -645,6 +658,7 @@ export class UserWorkflowDefinitionOperations {
 
   /** Create a workflow and its draft, owned by the caller in their current client. */
   async create(input: ICreateUserWorkflowInput): Promise<IUserWorkflowView> {
+    await assertUserWorkflowsEnabled(this.context);
     assertNoServerSetFields(input);
     assertNoSharedRunStartMark((input as any)?.yaml);
     if (!input || typeof input !== 'object') throw new BadRequestError('A workflow needs a name');
@@ -922,6 +936,7 @@ export class UserWorkflowDefinitionOperations {
     const limit = Math.min(100, Math.max(1, Math.floor(Number(pagination?.limit) || 10)));
     const empty = { definitions: [] as IUserWorkflowView[], pagination: { page, pages: 0, limit, total: 0 } };
 
+    await assertUserWorkflowsEnabled(this.context);
     const principal = await this.principal();
     if (!principal.userId || !principal.clientId) return empty;
     const isAdmin = isWorkflowAdminPrincipal(principal);

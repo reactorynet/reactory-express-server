@@ -21,6 +21,12 @@
  * `filter` look it up first and cache it on the service instance. `decide`
  * does not: it uses what is cached, and an unknown organisation fails closed.
  *
+ * The per-client switch for user-owned workflows works the same way:
+ * `can`, `assert`, `explain` and `filter` read the switch of every client a
+ * user-owned resource names (`workflow/definitions/userWorkflowsSwitch.ts`,
+ * which keeps each value for at most a minute) before deciding; `decide` uses
+ * what was read last, and a client not read is off.
+ *
  * Typical use:
  *
  *   const access = context.getService<WorkflowAccessService>('core.WorkflowAccessService@1.0.0');
@@ -30,7 +36,14 @@
 import Reactory from '@reactorynet/reactory-core';
 import { service } from '@reactory/server-core/application/decorators/service';
 import { InsufficientPermissions } from '@reactory/server-core/exceptions';
-import { businessUnitsNeedingOrganization, evaluateAccess, resolvePlatformDefault, type IResolvedPlatformDefault } from './policy';
+import {
+  businessUnitsNeedingOrganization,
+  evaluateAccess,
+  resolvePlatformDefault,
+  userWorkflowClientsOf,
+  type IResolvedPlatformDefault,
+} from './policy';
+import { isUserWorkflowsEnabled } from '../definitions/userWorkflowsSwitch';
 import {
   findBusinessUnitOrganizations,
   resolveWorkflowPrincipal,
@@ -61,6 +74,8 @@ export interface IWorkflowAccessServiceProps extends Partial<Reactory.Service.IR
   findBusinessUnits?: WorkflowBusinessUnitLookup;
   /** Replaces the query for the organisation of named business units. */
   findBusinessUnitOrganizations?: WorkflowBusinessUnitOrganizationLookup;
+  /** Replaces the read of the per-client switch for user-owned workflows. */
+  isUserWorkflowsEnabled?: (client: string) => Promise<boolean>;
 }
 
 @service({
@@ -91,6 +106,9 @@ export class WorkflowAccessService {
   /** Organisation of business units named by resources (null: not found). */
   private readonly businessUnitOrganizations: Record<string, string | null> = {};
 
+  /** The switch for user-owned workflows of each client a resource named, as last read. */
+  private readonly userWorkflowClients: Record<string, boolean> = {};
+
   constructor(props: IWorkflowAccessServiceProps, context: Reactory.Server.IReactoryContext) {
     this.props = props || {};
     this.context = context;
@@ -118,6 +136,7 @@ export class WorkflowAccessService {
       platformDefault: this.platformDefaultSetting.value,
       lockRule: this.props.lockRule,
       businessUnitOrganizations: this.businessUnitOrganizations,
+      userWorkflowClients: this.userWorkflowClients,
     };
   }
 
@@ -142,6 +161,7 @@ export class WorkflowAccessService {
    * failed lookup caches nothing, so those units stay unknown (fail closed).
    */
   private async prepare(resources: WorkflowAccessResource[], principal: IWorkflowPrincipal): Promise<void> {
+    await this.readUserWorkflowSwitches(resources);
     const missing = new Set<string>();
     resources.forEach((resource) => {
       if (resource?.kind !== 'workflow') return;
@@ -165,6 +185,27 @@ export class WorkflowAccessService {
         error: (error as Error)?.message,
       });
     }
+  }
+
+  /**
+   * Reads the switch for user-owned workflows of every client these resources
+   * name, again on every call, so a long-lived instance (the scheduler's)
+   * follows a change. The read never throws; anything unreadable is off.
+   */
+  private async readUserWorkflowSwitches(resources: WorkflowAccessResource[]): Promise<void> {
+    const clients = new Set<string>();
+    resources.forEach((resource) => (userWorkflowClientsOf(resource) || []).forEach((client) => clients.add(client)));
+    if (clients.size === 0) return;
+    const read = this.props.isUserWorkflowsEnabled ?? isUserWorkflowsEnabled;
+    await Promise.all(Array.from(clients).map(async (client) => {
+      let enabled = false;
+      try {
+        enabled = (await read(client)) === true;
+      } catch {
+        enabled = false;
+      }
+      this.userWorkflowClients[client] = enabled;
+    }));
   }
 
   /**

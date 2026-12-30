@@ -71,6 +71,12 @@ import { UserWorkflowStartError } from '../../definitions/userWorkflowStart';
 import { WorkflowDefinitionStore } from '../../definitions/WorkflowDefinitionStore';
 import { createInMemoryWorkflowDefinitionModel } from '../../definitions/__tests__/support/inMemoryWorkflowDefinitionModel';
 import { privilegedYaml, refusedExpressionYaml } from '../../definitions/__tests__/support/runnerScenarios';
+import { setUserWorkflowsSwitchLookup } from '../../definitions/userWorkflowsSwitch';
+
+// User-owned workflows are on in every client of this suite (WP-62); the
+// switch has its own tests in definitions/__tests__/userWorkflowsSwitch.test.ts.
+beforeAll(() => setUserWorkflowsSwitchLookup(async () => true));
+afterAll(() => setUserWorkflowsSwitchLookup(null));
 
 jest.setTimeout(60000);
 
