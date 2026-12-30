@@ -428,6 +428,95 @@ Potential improvements for future versions:
 5. **Configuration Versioning**: Track config history
 6. **Route Validation**: Verify component FQNs exist before sync
 
+## Startup reconciliation and the startup lock (REACTORY-302016408)
+
+`ReactoryClient.onStartup` takes a leader lock (`reactory-client-configuration-startup`,
+collection `reactory_master_locks`) before it reconciles client configurations, so that two
+pods do not install components and seed users at the same time. The lock is renewed by a
+heartbeat while the holder lives and is released in `onShutdown` — which `stopServer`
+awaits first (`src/express/server.ts`).
+
+### How a normal restart still skipped the reconciliation
+
+The 2026-12-30 incident that produced this ticket was **not** a crash. The previous process
+received SIGINT at 16:20:59.127Z, ran the graceful stop, and yet its lease was still live
+when the next process booted at 16:21:21Z, so that boot logged
+`Another pod is the client configuration startup master; skipping seed data` and skipped
+**all** client configuration work — routes, menus, settings. `reactory_clients.booktutor.routes`
+therefore never received the routes added to
+`src/data/clientConfigs/booktutor/routes`, and the PWA answered "No route matched".
+
+Three things made a graceful restart able to strand the lease, all of them fixed:
+
+1. `MasterLock.release()` returned early when the lock instance was no longer `active`, so a
+   lease lost to a single failed heartbeat renewal was never deleted (nor logged). It now
+   always attempts the delete, filtered by `ownerId`, so it can never remove a lock another
+   instance legitimately holds; the release is logged at info with the lock name, the owner
+   and the number of documents removed, and a lost renewal is logged at warn with the owner.
+2. The release sat at the end of `onShutdown`, after the per-client shutdown hooks were
+   awaited. It now runs **first**, so a stop that a dev watcher cuts short (the 2026-12-30
+   stop never reached `Express Server Stopped` / `Mongoose Connection Closed`) cannot leave
+   the lease behind.
+3. A boot that could not take the lock gave up for the whole process lifetime. It now
+   retries (see below).
+
+### What a boot does when the lock is held
+
+`REACTORY_CLIENT_CONFIGURATION_RETRY_ATTEMPTS` (default 20) and
+`REACTORY_CLIENT_CONFIGURATION_RETRY_DELAY_MS` (default 15000) give one full 5 minute lease
+window of coverage. The retry timer is `unref`'d (it never keeps the process alive), its
+handle is kept and cleared in `onShutdown`, and a retry reconciles only: component install,
+user seeding and the client lifecycle hooks run on the first attempt only, and the component
+ids already stored on the document are carried forward so a retry cannot clear them.
+
+Severity follows what the operator has to do:
+
+| Situation | Log |
+|---|---|
+| lock held, first attempt | `warn`: `Client configuration startup lock is held by <owner> until <iso>; ... was NOT reconciled by this instance. Retrying in 15000ms (attempt 1 of 20).` |
+| later attempts | `debug` |
+| retry is disabled (`REACTORY_CLIENT_CONFIGURATION_RETRY_ATTEMPTS=0`) | `info`, no error, no timer |
+| attempts used up, lease **still being renewed** (a healthy non-master pod) | `info` |
+| attempts used up, **no one renewing the lease** | `error`, naming the forced sync |
+
+A live holder keeps renewing its lease, so a running pod is never overtaken — the retry only
+takes over a lease nobody is renewing.
+
+### What every reconciliation logs
+
+At **info** level, per client, at startup and on a forced sync:
+
+```
+Client configuration sync for booktutor: routes +2 ~0 -0 =33, menus +0 ~4 -0 [startup]
+```
+
+### Forcing a reconciliation (no restart needed)
+
+When a boot could not reconcile the config, reconcile it by hand instead of adding routes
+one at a time with `ReactoryClientAddRoute`:
+
+```graphql
+mutation SyncClientConfig($clientKey: String!) {
+  ReactoryClientSyncConfig(clientKey: $clientKey) {
+    clientKey
+    clientId
+    routes { added updated removed unchanged errors }
+    menus { added updated removed unchanged errors }
+    messages
+  }
+}
+```
+
+Run as an ADMIN user in the client's context. The mutation loads the client's source config
+(`CoreData.clients`) and calls `upsertFromConfig` with the same route/menu reconciliation
+the startup uses, so routes the config added are inserted, changed ones updated and routes
+that left the config removed (routes added at runtime are kept). Other collections are
+applied from the config but never cleared, so a forced sync cannot wipe components,
+whitelist, plugins or settings the config does not mention.
+
+The same call is available in code as `ReactoryClient.syncClientConfig(clientKey, context)`
+or `syncClientConfig` from `models/ReactoryClient/statics`.
+
 ## Related Documentation
 
 - [ReactoryClient Schema](./schema.ts)

@@ -499,6 +499,28 @@ type ReactoryClientCreateError {
 
 union ReactoryClientCreateResult = ReactoryClientCreated | ReactoryClientCreateError
 
+"""
+Counts for one collection (routes or menus) reconciled from a client config.
+"""
+type ClientConfigSyncCounts {
+  added: Int!
+  updated: Int!
+  removed: Int!
+  unchanged: Int!
+  errors: Int!
+}
+
+"""
+What reconciling a client's configuration from its source config into the database did.
+"""
+type ClientConfigSyncResult {
+  clientKey: String!
+  clientId: ObjID
+  routes: ClientConfigSyncCounts!
+  menus: ClientConfigSyncCounts!
+  messages: [String!]!
+}
+
 extend type Query {
   """
   Restricted to ADMIN roles. Fetches all ReactoryClient applications
@@ -630,6 +652,18 @@ extend type Mutation {
   Creates a new ReactoryClient application
   """
   ReactoryClientCreate(input: CreateReactoryClient!): ReactoryClientCreateResult! @auth(roles: ["ADMIN"])
+
+  """
+  Reconciles the configuration of the given client key into the database without a
+  server restart: routes added to the source config are inserted, changed routes are
+  updated, routes that left the config are removed (routes added at runtime are kept),
+  and menus are reconciled. Restricted to ADMIN roles.
+
+  Use this when a startup could not reconcile the config (for example when another
+  instance still held the client configuration startup lock) instead of adding routes
+  one at a time with ReactoryClientAddRoute.
+  """
+  ReactoryClientSyncConfig(clientKey: String!): ClientConfigSyncResult! @auth(roles: ["ADMIN"])
 
   """
   Adds a new route to the specified ReactoryClient. Restricted to ADMIN roles.
