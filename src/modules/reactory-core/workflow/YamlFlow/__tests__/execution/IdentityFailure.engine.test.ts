@@ -9,8 +9,8 @@
  *      recorded reason, the failing step is logged to the instance log, and no
  *      step body ever runs — under the system context or any other;
  *   2. it is not retried, even when the step declares a retry policy;
- *   3. a transient lookup failure uses the engine's bounded retry and then
- *      dead-letters, still without running the step;
+ *   3. a transient lookup failure is retried under the step's retry policy and
+ *      then dead-letters, still without running the step;
  *   4. a run with no identity still runs under the system context;
  *   5. an identity persisted before `userId` existed (email only) still runs as
  *      that user.
@@ -233,9 +233,10 @@ describe('workflow identity failures on the engine', () => {
     expect(runs).toHaveLength(0);
   });
 
-  it('retries a transient lookup failure within the engine budget, then dead-letters without running the step', async () => {
+  it('retries a transient lookup failure under the step retry policy, then dead-letters without running the step', async () => {
     findUserById.mockRejectedValue(new Error('connection refused'));
-    const def = definition('identity-lookup-down', { retryPolicy: { maxAttempts: 1, initialDelay: 1 } });
+    // maxAttempts counts every attempt, the first included (see RetryPolicy.ts).
+    const def = definition('identity-lookup-down', { retryPolicy: { maxAttempts: 2, initialDelay: 1 } });
     const id = await start(def, freshData({ userId: ALICE._id, partnerKey: 'tenant-a' }));
     const instance = await runToEnd(persistence, id);
 

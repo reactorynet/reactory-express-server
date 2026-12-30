@@ -71,6 +71,7 @@ import {
   restrictedWhileCeiling,
 } from './execution/ExpressionGuard';
 import { makeLogger } from './execution/YamlStepBody';
+import { keepTerminatedByStep } from './execution/TerminatedByStep';
 import type { IDefinitionOwner } from './execution/RunAuthority';
 import {
   assertNoWaitEventTimeouts,
@@ -296,7 +297,11 @@ function restrictedInput(
       } catch {
         logger = null;
       }
-      throw failRunForExpression({ step, error: err, instance: context?.workflow, data, logger });
+      const failure = failRunForExpression({ step, error: err, instance: context?.workflow, data, logger });
+      // A refusal terminated the run; the engine must not dead-letter the throw.
+      // Any other error left the run alone and fails the step as before.
+      keepTerminatedByStep(context?.workflow, context?.pointer);
+      throw failure;
     }
   });
   return stepBuilder;

@@ -34,6 +34,7 @@ import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
 import { failStepForIdentity } from './WorkflowIdentity';
 import { refuseUntrustedStep } from './StepTrustGuard';
+import { keepTerminatedByStep } from './TerminatedByStep';
 import { resolveStepSecrets } from './StepSecretResolution';
 import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
 import { SecretRedactor, StepSecretValues } from '../secrets/StepSecrets';
@@ -581,6 +582,8 @@ export class YamlStepBody extends StepBody {
       tier: this.tier, step: def, registry: getYamlStepRegistry(), instance: context.workflow, data, logger,
     });
     if (refused) {
+      // The refusal terminated the run; the engine must not dead-letter the throw.
+      keepTerminatedByStep(context.workflow, (context as any).pointer);
       stampLastActivity(context.workflow);
       throw refused;
     }
@@ -591,7 +594,14 @@ export class YamlStepBody extends StepBody {
       reactoryContext = await createWorkflowContext(data.__identity);
     } catch (err) {
       stampLastActivity(context.workflow);
-      throw failStepForIdentity({ instance: context.workflow, data, step: def, error: err, logger });
+      const failure = failStepForIdentity({ instance: context.workflow, data, step: def, error: err, logger });
+      // A refused identity terminated the run: it is not retried.
+      if (keepTerminatedByStep(context.workflow, (context as any).pointer)) throw failure;
+      // The lookup itself failed. The step has not run, and the attempt is retried
+      // under the step's retry policy like any other failed attempt; when the budget
+      // is spent the final failure dead-letters the run. continueOnError does not
+      // apply: a step never runs, or is skipped, without its identity.
+      return this.handleFailure(context, def, failure.message, logger, `[${def.id}] `);
     }
     const registry = getYamlStepRegistry();
     // Whether this is a shared run, and whose authority bounds it: the run's
