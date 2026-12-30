@@ -24,6 +24,7 @@ These apply as soon as the release is deployed, whether or not any client turns 
 | The privileged core workflows (deploy, archive, purge, cluster sync and the like) | Locked to `ADMIN`, `WORKFLOW_ADMIN`, `SYSADMIN` and `SYSTEM`. Ordinary users cannot start them, and workflow operators no longer see them. |
 | Development workflows (`reactory-dev.*`) | Locked like the core ones, and not registered at all when `NODE_ENV=production` unless `REACTORY_DEV_WORKFLOWS=enabled`. |
 | Platform YAML definitions | A role list under `metadata.security.roles` locks a workflow. `metadata.security.startFromSharedRuns: true` marks a platform workflow that a shared run may start; nothing shipped is marked. |
+| The `user-` namespace | Belongs to the definition store. `saveWorkflowDefinition`, `saveWorkflowYaml` and `deleteWorkflowDefinition` refuse it for every caller, administrators included; the catalog scan skips a catalog folder with such a name, with a warning; nothing else registers a definition there. User-owned workflows change only through the user workflow API. |
 | Agent tools and other modules | Starting a workflow through the workflow service is checked as the caller (or, from a run, as the run's identity). |
 
 ### Runs and history
@@ -36,6 +37,7 @@ These apply as soon as the release is deployed, whether or not any client turns 
 | Runs whose user was deleted | Stop at their next step, terminated with a recorded reason. |
 | Identity of a running workflow | Read again at least every `WORKFLOW_CONTEXT_CACHE_TTL_MS` (five minutes), so role, membership and deletion changes reach running workflows within that time. |
 | Workflow tasks (approvals) | Read, completed, changed and deleted only by the task's user or a workflow administrator of the run's client. |
+| Deleting run history | Needs the same right as cancelling the run, within its client, behind the `ADMIN`/`WORKFLOW_ADMIN` gate. A run the caller may not control is answered as an unknown one. Clearing a workflow's history deletes only the runs of the caller's client, and never a run recorded without a client. |
 
 ### Schedules
 
@@ -61,11 +63,12 @@ These apply as soon as the release is deployed, whether or not any client turns 
 4. **Decide the default for platform workflows without roles.** `REACTORY_WORKFLOW_PLATFORM_ACCESS=legacy-open` (the default) keeps them open to signed-in users; `restricted` limits them to workflow administrators. Add `metadata.security.roles` to any platform workflow that should be limited either way.
 5. **Tell workflow operators** that they no longer see the locked core workflows, and grant `WORKFLOW_ADMIN` to those who must run them.
 6. **Check the engine store.** On stores other than MongoDB, ordinary users see no runs of their own until a later release.
-7. **Scan schedule files for credentials** with `bin/scan-schedule-credentials.sh` and move what it finds to keychains (see "Secrets in schedules").
-8. **Decide which platform workflows, if any, a shared run may start**, and mark them with `startFromSharedRuns: true` (in the module's registration, or under `metadata.security` in the YAML file). None is marked by default, so a shared run can start only user-owned workflows.
-9. **On several servers**, keep the default sync intervals (`REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS`, `REACTORY_SCHEDULE_SYNC_INTERVAL_MS`, 30 seconds each) or shorter, and give every server the same keyring.
-10. **Plan the roles per client**: who gets `WORKFLOW_AUTHOR`, `WORKFLOW_OPERATOR` and `WORKFLOW_ADMIN`.
-11. **Leave the switch off** until a client is ready, then turn it on (next section).
+7. **Look for catalog folders named `user-...`** in `<REACTORY_DATA>/workflows/catalog`. Such folders do not belong in the catalog: from this release the catalog scan skips them with a warning at start, and they can be deleted. After deleting one, check that the owner of that namespace can save, and that their published versions show `REGISTERED` (`userWorkflow`). On a fresh installation there are none.
+8. **Scan schedule files for credentials** with `bin/scan-schedule-credentials.sh` and move what it finds to keychains (see "Secrets in schedules").
+9. **Decide which platform workflows, if any, a shared run may start**, and mark them with `startFromSharedRuns: true` (in the module's registration, or under `metadata.security` in the YAML file). None is marked by default, so a shared run can start only user-owned workflows.
+10. **On several servers**, keep the default sync intervals (`REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS`, `REACTORY_SCHEDULE_SYNC_INTERVAL_MS`, 30 seconds each) or shorter, and give every server the same keyring.
+11. **Plan the roles per client**: who gets `WORKFLOW_AUTHOR`, `WORKFLOW_OPERATOR` and `WORKFLOW_ADMIN`.
+12. **Leave the switch off** until a client is ready, then turn it on (next section).
 
 ## Turning user-owned workflows on
 
@@ -166,10 +169,11 @@ Written through `core.ReactoryAuditService`. The first four groups are in the wo
 | `workflow_schedule.system_disable` | `workflow_schedule` | The scheduler disables a personal schedule at a firing. | With the reason. |
 | `workflow_access.denied` | `workflow_access` | A caller is refused a start, a read by id, a change or a schedule on a workflow, or a change to a schedule. | One per refused call, not per item filtered out of a list. Records the caller, the client, the permission, the operation and the rule. Not written when the item belongs to another client, so the log never tells an unknown item from one in another client. |
 | `workflow_settings.user_workflows` | `workflow_settings` | The switch is turned on or off through the admin API. | |
+| `workflow_run.delete` | `workflow_run` | Run history is deleted: one run, a batch, or a workflow's history cleared. | The caller, the client, the run ids or workflow, and how many were deleted. Only when something was deleted. |
 | `user_secret.set`, `.remove` | `user_secret` | A user sets or removes a secret. | Never the value. |
 | `user_secret.resolve` | `user_secret` | A step resolves a secret. | With the workflow, run, schedule and step that asked. A resolve whose audit cannot be written fails. |
 
-Filters of the workflow audit log: `nameSpace` with `workflowName`, `action` (`CREATE`, `UPDATE`, `DELETE`, `ACCESS`, `DENY`), `resource` (`WORKFLOW`, `SCHEDULE`, `ACCESS`, `CONFIGURATION`), `userId`, `success`, `timestampFrom`, `timestampTo`. Paged, newest first, at most 100 per page.
+Filters of the workflow audit log: `nameSpace` with `workflowName`, `action` (`CREATE`, `UPDATE`, `DELETE`, `ACCESS`, `DENY`), `resource` (`WORKFLOW`, `SCHEDULE`, `ACCESS`, `CONFIGURATION`, `INSTANCE`), `userId`, `success`, `timestampFrom`, `timestampTo`. Paged, newest first, at most 100 per page.
 
 ## Why can this person not see or start this workflow?
 
@@ -186,6 +190,10 @@ Work through these in order; the first that applies is the answer.
 9. **Look in the workflow audit log** for `workflow_access.denied` with the person's id (`userId`) or the workflow (`nameSpace`, `workflowName`): `details.rule` names the rule that refused (`feature-disabled`, `private`, `owner-only-permission`, `no-grant`, `platform-default` and so on).
 
 The person can see their own permissions on a workflow they can view in `RegisteredWorkflow.myPermissions`.
+
+## Not decided yet
+
+On a server with several clients, who may save or delete platform workflow definitions, run the retention sweep (`sweepWorkflowInstances`) and purge archives, each of which reaches every client, is still being decided. These release notes do not change them. The access matrix leaves those cells unchecked and marks them as under decision.
 
 ## Tests
 

@@ -414,6 +414,8 @@ Creating, saving and publishing a definition needs the per-client role `WORKFLOW
 
 Every user-owned definition runs in the restricted tier (section 8): there is no setting that makes one trusted.
 
+The namespace `user-<ownerId>` belongs to the definition store. The platform catalog operations (`saveWorkflowDefinition`, `saveWorkflowYaml`, `deleteWorkflowDefinition`) refuse any namespace that starts with `user-`, and the catalog scan at start skips a catalog folder with such a name, with a warning.
+
 ### Runs by someone other than the owner
 
 A run of a user-owned workflow by anyone but its owner, a workflow administrator included, and every run it starts, acts with no more authority than the owner has and with no secret the person starting it did not pass in: a `${secrets.NAME}` written in the workflow fails the step, `invoke_workflow` starts only user-owned workflows and platform workflows marked for such runs (below), and only what the owner may also start, and `service_invoke` calls only methods a service allowed for such runs. `src/modules/reactory-core/workflow/README.md` ("Shared runs") has the rules. There is no variable or setting for them; they cannot be turned off. A sharing change by an owner who is not a workflow administrator that names a role without an organisation or business unit is refused.

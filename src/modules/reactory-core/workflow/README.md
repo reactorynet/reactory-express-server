@@ -1130,6 +1130,8 @@ Limits for authors who are not workflow administrators come from the client sett
 
 User-owned workflows are off in a client until its setting `workflow.definitions.enabled` is `{ "enabled": true }` (`definitions/userWorkflowsSwitch.ts`). While it is off, the access service denies every permission on the client's user-owned workflows and on schedules of them, to everyone; the authoring calls refuse with "User-owned workflows are not enabled for this client"; the runner refuses to start them; and a personal schedule on one skips its slots and stays enabled. Runs in flight finish and nothing is deleted. A refused start, read by id, change or schedule writes `workflow_access.denied` (`services/Workflow/accessRefusals.ts`), and `workflowAuditLog` shows the client's workflow events to its workflow administrators (`services/Workflow/workflowAuditLog.ts`).
 
+The `user-` namespace belongs to the definition store (`definitions/reservedUserNamespace.ts`): the platform catalog API refuses it, the catalog scan skips such folders, and the runner registers nothing there that did not come from the store. Deleting run history needs the same right as cancelling the run, within its client (`services/Workflow/runHistoryDeletion.ts`).
+
 The migration note for operators, with the steps before deploying, the roles, settings, secret keys, audit events and how to find out why someone cannot see or start a workflow, is `docs/USER_WORKFLOWS_ROLLOUT.md`. Who may do what is stated cell by cell in the access matrix, `services/Workflow/__tests__/support/accessMatrixTable.ts`.
 ## Monitoring and Observability
 
