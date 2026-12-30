@@ -66,6 +66,7 @@ A workflow administrator may promote reviewed content of a user-owned workflow t
 - **Withdrawal** (`withdrawPromotion(ref, version, { actorId, reason })`) sets the version's status to `disabled`, as `disable` does, and marks the record withdrawn in the same write. `enable` refuses that version by name (`PROMOTION_WITHDRAWN`) and skips it when enabling every version.
 - **The loader** builds a version trusted only when `verifiedPromotionOf(record)` (`promotion.ts`) accepts it: `trustTier: 'trusted'`, a record with every field the promotion path writes, for this version, not withdrawn, and a promoted hash equal to both the document's `contentHash` and the hash of its YAML computed on load. Anything else (a tier field alone, an incomplete record, a hash that does not match, a record for another version) is checked and built restricted, with a warning naming why. The verified promotion is a frozen object only `promotion.ts` makes; the loader puts it on the entry (`promotion`), and `workflowBuildTier` trusts nothing else. A version built trusted whose promotion no longer holds is not enabled again on this server.
 - **Every server** reads the record from the store through the sync, so every server builds the version with the same tier.
+- **At run time**, a version built trusted runs its privileged steps only in its owner's runs; in any other run the step guard refuses the first privileged step and terminates the run (`YamlFlow/execution/StepTrustGuard.ts`, `decideStepTrust`).
 
 ## The registry entry
 

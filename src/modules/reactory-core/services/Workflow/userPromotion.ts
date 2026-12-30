@@ -125,6 +125,7 @@ export interface IPromotionHost<TView> {
   storeFailure: (error: unknown, nameSpace: string, name: string) => unknown;
 }
 
+/** A definition loaded for promotion: the caller has passed `assertMayPromoteDefinition`. */
 export interface ILoadedDefinition {
   definitions: UserWorkflowDefinitions;
   store: WorkflowDefinitionStore;
@@ -133,7 +134,12 @@ export interface ILoadedDefinition {
   principal: IWorkflowPrincipal;
 }
 
-/** Whether the principal may promote, or withdraw a promotion of, this definition. */
+/**
+ * Whether the principal may promote, or withdraw a promotion of, this
+ * definition: the one rule, called from one place (`assertMayPromoteDefinition`,
+ * which `UserWorkflowDefinitionOperations.loadForPromotion` calls before
+ * either operation).
+ */
 export function mayPromoteDefinition(
   principal: IWorkflowPrincipal | null | undefined,
   definition: Pick<WorkflowDefinitionRecord, 'clientId'>,
@@ -198,7 +204,6 @@ export async function promoteUserWorkflow<TView>(
   input: IPromoteUserWorkflowInput,
 ): Promise<IPromoteUserWorkflowResult<TView>> {
   const { definitions, store, draft, ref, principal } = loaded;
-  assertMayPromoteDefinition(principal, draft);
 
   const contentHash = typeof input?.contentHash === 'string' ? input.contentHash.trim().toLowerCase() : '';
   if (!isContentHash(contentHash)) {
@@ -298,7 +303,6 @@ export async function withdrawUserWorkflowPromotion<TView>(
   reason: string,
 ): Promise<TView> {
   const { definitions, store, draft, ref, principal } = loaded;
-  assertMayPromoteDefinition(principal, draft);
   const text = typeof reason === 'string' ? reason.trim() : '';
   if (!text) throw new BadRequestError('A withdrawal needs a reason');
   if (text.length > PROMOTION_TEXT_LIMIT) throw new BadRequestError(`The reason is longer than ${PROMOTION_TEXT_LIMIT} characters`);

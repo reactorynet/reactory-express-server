@@ -98,6 +98,7 @@ import {
 import { checkWorkflowSharing, type IWorkflowSharingInput } from './userDefinitionSharing';
 import { promotionFieldPaths } from '@reactory/server-modules/reactory-core/workflow/definitions/promotionChecks';
 import {
+  assertMayPromoteDefinition,
   promoteUserWorkflow,
   promotionView,
   versionTierView,
@@ -975,14 +976,23 @@ export class UserWorkflowDefinitionOperations {
    * the usual "not found".
    */
   async promote(nameSpace: string, name: string, input: IPromoteUserWorkflowInput): Promise<IPromoteUserWorkflowResult<IUserWorkflowView>> {
-    const loaded = await this.load(nameSpace, name, 'manage');
-    return promoteUserWorkflow(this.promotionHost(), loaded, input);
+    return promoteUserWorkflow(this.promotionHost(), await this.loadForPromotion(nameSpace, name), input);
   }
 
   /** Withdraw the promotion of one version, which disables it for good. Workflow administrators of its client only. */
   async withdrawPromotion(nameSpace: string, name: string, version: string, reason: string): Promise<IUserWorkflowView> {
+    return withdrawUserWorkflowPromotion(this.promotionHost(), await this.loadForPromotion(nameSpace, name), version, reason);
+  }
+
+  /**
+   * The definition, for a caller who may promote it. Who may is decided here
+   * and only here (`assertMayPromoteDefinition`); anyone who may not manage
+   * the definition gets the usual "not found" first.
+   */
+  private async loadForPromotion(nameSpace: string, name: string): Promise<ILoaded> {
     const loaded = await this.load(nameSpace, name, 'manage');
-    return withdrawUserWorkflowPromotion(this.promotionHost(), loaded, version, reason);
+    assertMayPromoteDefinition(loaded.principal, loaded.draft);
+    return loaded;
   }
 
   /* ----------------------------- reads ----------------------------------- */

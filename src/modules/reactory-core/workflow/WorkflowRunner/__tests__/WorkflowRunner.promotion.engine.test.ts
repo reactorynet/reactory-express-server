@@ -123,6 +123,39 @@ steps:
         said: hello
 `;
 
+/** A privileged step with a retry policy and continueOnError, then a safe one. */
+const GUARDED_YAML = `nameSpace: ignored
+name: ignored
+version: 1.0.0
+steps:
+  - id: probe
+    type: custom
+    continueOnError: true
+    retryPolicy:
+      maxAttempts: 3
+      backoffStrategy: fixed
+      initialDelay: 1500
+    config:
+      ran: probe
+  - id: after
+    type: set_variable
+    config:
+      action: set
+      key: after
+      value: ran
+`;
+
+/** The administrator's own workflow, which starts the owner's promoted Probe. */
+const CALLER_YAML = (target: string) => `nameSpace: ignored
+name: ignored
+version: 1.0.0
+steps:
+  - id: call
+    type: invoke_workflow
+    config:
+      workflowId: ${target}
+`;
+
 /** A service only an unrestricted run may call: no allowlist entry, no `sharedRuns`. */
 const echoCalls: any[] = [];
 const ECHO_SERVICE = { echo: async (params: any) => { echoCalls.push(params); return { echoed: params }; } };
@@ -166,18 +199,18 @@ describe('a promoted user-owned workflow on a real engine host', () => {
         return new WorkflowAccessService({ platformDefault: 'legacy-open', findTeamIds: teamIdsOf, findBusinessUnits: async () => [] }, context);
       }
       if (serviceId === 'test.EchoService@1.0.0') return ECHO_SERVICE;
+      // invoke_workflow starts its child through the workflow service, as the run's user.
+      if (serviceId === 'core.ReactoryWorkflowService@1.0.0') return serviceIn(context);
       return undefined;
     };
     return context;
   };
-  const serviceFor = (caller: any): ReactoryWorkflowService => {
-    const service = new ReactoryWorkflowService(
-      { scheduleStore: new MongoScheduleStore({ model: scheduleModel }) },
-      contextWith({ user: caller, partner: CLIENT }),
-    );
+  const serviceIn = (context: any): ReactoryWorkflowService => {
+    const service = new ReactoryWorkflowService({ scheduleStore: new MongoScheduleStore({ model: scheduleModel }) }, context);
     (service as any).workflowRunner = runner;
     return service;
   };
+  const serviceFor = (caller: any): ReactoryWorkflowService => serviceIn(contextWith({ user: caller, partner: CLIENT }));
   const owner = () => serviceFor(OWNER);
   const member = () => serviceFor(MEMBER);
   const admin = () => serviceFor(ADMIN);
@@ -301,6 +334,55 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     expect(errorsOf(run)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/runs only in runs of the workflow's owner/) }]);
     // The sharing change did not reset the promotion.
     expect(workflowBuildTier(runner.getWorkflowWithId(id('Probe')) as any)).toBe('trusted');
+  });
+
+  it('refuses the privileged step when a workflow administrator, not the owner, starts it', async () => {
+    const run = await finished((await admin().startWorkflow(id('Probe'), { input: {} } as any)).id);
+    expect(run.status).toBe(TERMINATED);
+    expect((run.data as any)[RUN_AUTHORITY_KEY]).toMatchObject({ shared: true });
+    expect(resultsOf(run).probe).toBeUndefined();
+    expect(errorsOf(run)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/runs only in runs of the workflow's owner/) }]);
+    expect((run.data as any).__reactory.termination).toMatchObject({
+      code: 'cancelled', source: 'step', message: expect.stringMatching(/runs only in runs of the workflow's owner/),
+    });
+  });
+
+  it('refuses the privileged step in a child run that another person\'s workflow started', async () => {
+    const adminNs = `user-${ADMIN._id}`;
+    await admin().createUserWorkflow({ name: 'Caller', yaml: CALLER_YAML(id('Probe')) });
+    expect(await admin().publishUserWorkflow(adminNs, 'Caller')).toMatchObject({ published: true, registered: true });
+
+    const parent = await finished((await admin().startWorkflow(`${adminNs}.Caller@1.0.0`, { input: {} } as any)).id);
+    expect(parent.status).toBe(COMPLETE);
+    const childId = resultsOf(parent).call?.outputs?.instanceId;
+    expect(childId).toBeTruthy();
+    const child = await finished(childId);
+    expect(child.status).toBe(TERMINATED);
+    expect((child.data as any).__identity).toMatchObject({ userId: ADMIN._id });
+    expect(resultsOf(child).probe).toBeUndefined();
+    expect(errorsOf(child)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/runs only in runs of the workflow's owner/) }]);
+  });
+
+  it('neither retries a refused step under its retry policy nor skips it with continueOnError', async () => {
+    await owner().createUserWorkflow({ name: 'Guarded', yaml: GUARDED_YAML });
+    expect(await promote('Guarded')).toMatchObject({ promoted: true, trustTier: 'TRUSTED' });
+    await owner().setUserWorkflowAccess(NAMESPACE, 'Guarded', { visibility: 'SHARED', teams: [TEAM] });
+
+    const own = await finished((await owner().startWorkflow(id('Guarded'), { input: {} } as any)).id);
+    expect(own.status).toBe(COMPLETE);
+    expect(resultsOf(own).probe).toMatchObject({ success: true });
+    expect(resultsOf(own).after).toMatchObject({ success: true });
+
+    const startedAt = Date.now();
+    const shared = await finished((await member().startWorkflow(id('Guarded'), { input: {} } as any)).id);
+    expect(shared.status).toBe(TERMINATED);
+    expect(errorsOf(shared)).toHaveLength(1);
+    expect(resultsOf(shared).probe).toBeUndefined();
+    expect(resultsOf(shared).after).toBeUndefined();
+    // A retry would wait 1.5 s before its second attempt.
+    expect(Date.now() - startedAt).toBeLessThan(1500);
+    const pointers = ((shared as any).executionPointers || []).filter((pointer: any) => pointer.stepName === 'probe');
+    expect(pointers).toHaveLength(1);
   });
 
   it('keeps the shared-run rules that do not depend on the tier: service_invoke as the starter is refused', async () => {

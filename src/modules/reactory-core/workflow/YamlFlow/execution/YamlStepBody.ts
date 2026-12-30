@@ -33,8 +33,7 @@ import { StepBody, StepExecutionContext, ExecutionResult } from '@reactorynet/wo
 import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/workflow/InstanceResourceManager';
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
 import { failStepForIdentity } from './WorkflowIdentity';
-import { refuseUntrustedStep } from './StepTrustGuard';
-import { sharedRunOfPromotedMessage, stepGuardTier } from './PromotedSharedRunGuard';
+import { decideStepTrust, recordStepTrustRefusal } from './StepTrustGuard';
 import { keepTerminatedByStep } from './TerminatedByStep';
 import { resolveStepSecrets } from './StepSecretResolution';
 import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
@@ -579,12 +578,14 @@ export class YamlStepBody extends StepBody {
     // also captured in the instance log, not just step-execution failures.
     const logger = makeLogger(context, data);
     // A privileged step in a restricted definition is refused before anything runs,
-    // and so is one in a shared run of a promoted user-owned definition (WP-34).
-    const guard = stepGuardTier(this.tier, this.definitionOwner, data);
-    const refused = refuseUntrustedStep({
-      tier: guard.tier, step: def, registry: getYamlStepRegistry(), instance: context.workflow, data, logger,
-      ...(guard.sharedRunOfPromoted ? { reasonFor: sharedRunOfPromotedMessage } : {}),
+    // and so is one of a promoted user-owned definition in a run that is not its
+    // owner's (WP-34). One decision, acted on here.
+    const trust = decideStepTrust({
+      tier: this.tier, definitionOwner: this.definitionOwner, data, step: def, registry: getYamlStepRegistry(),
     });
+    const refused = trust.outcome === 'refuse'
+      ? recordStepTrustRefusal({ decision: trust, step: def, instance: context.workflow, data, logger })
+      : null;
     if (refused) {
       // The refusal terminated the run; the engine must not dead-letter the throw.
       keepTerminatedByStep(context.workflow, (context as any).pointer);
