@@ -67,6 +67,32 @@ export const resetpasswordroute = {
 };
 
 /**
+ * The gallery of artifacts, and the address of an artifact without a route of
+ * its own. A client opts in by spreading these into its routes. Without them, an
+ * artifact can only be published with a route.
+ */
+export const artifactroutes = [
+  {
+    key: 'artifacts',
+    title: 'Artifacts',
+    path: '/artifacts',
+    exact: true,
+    public: false,
+    roles: ['USER'],
+    componentFqn: 'core.ReactoryArtifactGallery@1.0.0',
+  },
+  {
+    key: 'artifact',
+    title: 'Artifact',
+    path: '/artifacts/:slug',
+    exact: true,
+    public: false,
+    roles: ['USER'],
+    componentFqn: 'core.ReactoryArtifact@1.0.0',
+  },
+];
+
+/**
  * Communicator email-template editor.
  *
  * Deliberately NOT in the default array below: the communicator is a platform

@@ -525,6 +525,61 @@ describe('ReactorySupportService read paths — TOOLS-001', () => {
     });
   });
 
+  describe('pagedRequest status defaults — REACTORY-1631523692', () => {
+    const findCalls = (): any[] => mockTicketFind.mock.calls.map((call) => call[0]);
+
+    beforeEach(() => {
+      mockTicketFind.mockImplementation(() => queryReturning([ticketFixture()]));
+    });
+
+    it('excludes closed tickets when no status filter is supplied', async () => {
+      const service = new ReactorySupportService({} as any, CONTEXT_FOR(['SUPPORT']));
+
+      await service.pagedRequest({ excludeClosed: true } as any, { page: 1, pageSize: 10 });
+
+      expect(findCalls()[0].status).toEqual({ $nin: ['closed'] });
+    });
+
+    it('excludes closed tickets by default on the caller own list predicate', async () => {
+      const service = new ReactorySupportService({} as any, CONTEXT_FOR(['SUPPORT']));
+
+      await service.pagedRequest({ statusNot: ['closed'] } as any, { page: 1, pageSize: 10 });
+
+      expect(findCalls()[0].status).toEqual({ $nin: ['closed'] });
+    });
+
+    it('honours an explicit status filter, including closed, instead of the default', async () => {
+      const service = new ReactorySupportService({} as any, CONTEXT_FOR(['SUPPORT']));
+
+      await service.pagedRequest(
+        { status: ['closed'], excludeClosed: true } as any,
+        { page: 1, pageSize: 10 },
+      );
+
+      expect(findCalls()[0].status).toEqual({ $in: ['closed'] });
+    });
+
+    it('keeps the status predicate on the page query so paging totals match', async () => {
+      const service = new ReactorySupportService({} as any, CONTEXT_FOR(['SUPPORT']));
+
+      await service.pagedRequest({ excludeClosed: true } as any, { page: 1, pageSize: 10 });
+
+      // count() and the page fetch are separate find() calls; both must carry
+      // the non-closed predicate or paging.total would include closed rows.
+      expect(findCalls()).toHaveLength(2);
+      expect(findCalls()[0]).toEqual(findCalls()[1]);
+      expect(findCalls()[0].status).toEqual({ $nin: ['closed'] });
+    });
+
+    it('leaves the staff query (no excludeClosed flag) with every status', async () => {
+      const service = new ReactorySupportService({} as any, CONTEXT_FOR(['SUPPORT']));
+
+      await service.pagedRequest({}, { page: 1, pageSize: 10 });
+
+      expect(findCalls()[0].status).toBeUndefined();
+    });
+  });
+
   describe('list endpoints stay lean', () => {
     it('pagedRequest does not populate comments', async () => {
       const queries: any[] = [];

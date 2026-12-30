@@ -1,4 +1,5 @@
 import CorsDelegate, { tenantWhitelistCache, clearTenantWhitelistCache } from '../cors';
+import { clearRouteAccessCache } from '../routeAccess';
 
 describe('WP-A3: Tenant-scoped CORS', () => {
   beforeEach(() => {
@@ -153,5 +154,62 @@ describe('WP-A3: Tenant-scoped CORS', () => {
 
     const result = await runCors(req, 'https://global-admin.com');
     expect(result.allowed).toBe(true);
+  });
+});
+
+describe('route-access cors:false exemptions', () => {
+  const runCors = (req: any, origin: string): Promise<{ allowed: boolean; error?: Error }> =>
+    new Promise((resolve) => {
+      CorsDelegate(req, (err, options) => {
+        if (typeof options.origin === 'function') {
+          (options.origin as any)(origin, (originErr: Error | null, allowed: boolean) => {
+            resolve({ allowed: !!allowed, error: originErr || undefined });
+          });
+        } else {
+          resolve({ allowed: false });
+        }
+      });
+    });
+
+  beforeEach(() => {
+    clearRouteAccessCache();
+  });
+  afterEach(() => {
+    clearRouteAccessCache();
+  });
+
+  /**
+   * ReactoryCorsHandler is mounted with `app.use('*', ...)`, which rewrites
+   * `req.url` to '/'. The exemption must be matched on `originalUrl` or a
+   * path-scoped `cors: false` policy never applies (the Chrome extension's
+   * pairing POST was rejected `origin-not-allowed` for exactly this reason).
+   */
+  it('allows an arbitrary origin on a route with a cors:false policy, using originalUrl when url was rewritten to /', async () => {
+    const req: any = {
+      headers: {},
+      query: {},
+      params: {},
+      url: '/', // what app.use('*') leaves on req.url
+      originalUrl: '/auth/google/start', // default policy: /auth/google/ -> cors:false
+      method: 'POST',
+    };
+
+    const result = await runCors(req, 'chrome-extension://dlgabkgelfkckdiedhaljgbhapgoaldp');
+    expect(result.allowed).toBe(true);
+    expect(result.error).toBeUndefined();
+  });
+
+  it('still rejects an unknown origin on a path with no exemption', async () => {
+    const req: any = {
+      headers: {},
+      query: {},
+      params: {},
+      url: '/',
+      originalUrl: '/api/public',
+      method: 'POST',
+    };
+
+    const result = await runCors(req, 'chrome-extension://dlgabkgelfkckdiedhaljgbhapgoaldp');
+    expect(result.allowed).toBe(false);
   });
 });

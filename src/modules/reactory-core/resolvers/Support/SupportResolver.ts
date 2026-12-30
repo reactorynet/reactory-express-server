@@ -95,7 +95,21 @@ class SupportResolver {
     // Straight to the service: `tickets` is gated to support staff, and a user
     // listing their own tickets is not.
     const supportService: Reactory.Service.TReactorySupportService = context.getService("core.ReactorySupportService@1.0.0") as Reactory.Service.TReactorySupportService;
-    return supportService.pagedRequest({ ...params.filter, createdBy: context.user._id.toString() }, params.paging);
+    // The caller's own ticket list backs "My Open Tickets", so an absent status
+    // selection means "everything except closed". The flag is only set when the
+    // caller has not supplied a status predicate, and the service consumes it
+    // only in that same case, so an explicit filter (even one that includes
+    // `closed`) is always honoured verbatim. The staff `tickets` query never
+    // takes this path and deliberately keeps listing closed tickets.
+    const filter: Reactory.Models.IReactorySupportTicketFilter = {
+      ...params.filter,
+      createdBy: context.user._id.toString(),
+    };
+    if (!(Array.isArray(filter.status) && filter.status.length > 0)
+      && !(Array.isArray((filter as any).statusNot) && (filter as any).statusNot.length > 0)) {
+      (filter as any).excludeClosed = true;
+    }
+    return supportService.pagedRequest(filter, params.paging);
    }
 
   /**

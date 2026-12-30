@@ -1,6 +1,39 @@
 import Reactory from '@reactorynet/reactory-core';
 
 /**
+ * The route editor saves whole slots, so a field missing here is erased from the
+ * route the next time it is edited.
+ */
+const ROUTE_SLOT_FIELDS = `
+  show
+  title
+  componentFqn
+  props
+  propsMap
+  viewports { sizes minWidth maxWidth show componentFqn props propsMap }
+`;
+
+/**
+ * The menu editor saves whole menus, so a field missing here is erased from the
+ * entry the next time its menu is saved. The application status query loads
+ * three levels of entries, so this one does too.
+ */
+const MENU_ITEM_FIELDS = `
+  id
+  ordinal
+  label: title
+  route: link
+  external
+  icon
+  image
+  sx
+  viewports { sizes minWidth maxWidth sx }
+  roles
+  enabled
+  featureFlags
+`;
+
+/**
  * GraphQL definition for the Application dashboard form.
  * This defines the query to fetch application data by ID.
  */
@@ -39,25 +72,12 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
             enabled
             featureFlags
             items: entries {
-              id
-              ordinal
-              label: title
-              route: link
-              external
-              icon
-              roles
-              enabled
-              featureFlags
+              ${MENU_ITEM_FIELDS}
               items {
-                id
-                ordinal
-                label: title
-                route: link
-                external
-                icon
-                roles
-                enabled
-                featureFlags
+                ${MENU_ITEM_FIELDS}
+                items {
+                  ${MENU_ITEM_FIELDS}
+                }
               }
             }
           }
@@ -109,8 +129,11 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
             public
             roles
             componentFqn
+            redirect
             componentProps
-          }          
+            header { ${ROUTE_SLOT_FIELDS} }
+            footer { ${ROUTE_SLOT_FIELDS} }
+          }
           createdAt
           updatedAt
         }

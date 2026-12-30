@@ -451,3 +451,37 @@ The limits apply to the caller: a workflow administrator of the client is not li
 ### Audit
 
 Create, publish, disable, enable, delete and every sharing change write `workflow_definition.create`, `.publish`, `.disable`, `.enable`, `.delete` and `.share` to the audit log, with the acting user and the owner; a sharing change records the settings before and after. A workflow administrator reading a private definition that is not theirs (its draft through `userWorkflow` or `userWorkflows`, or its published source through `workflowYamlDefinition`) writes `workflow_definition.admin_read`.
+
+---
+
+## 12. Declaring and Inspecting Variables
+
+Each module lists the environment variables it uses in its `env.ts` file, which its `index.ts` exports as the module's `env` property. Code outside `src/modules` declares its variables in `src/modules/reactory-core/env.ts`, because the core module ships with every build.
+
+Add an entry whenever code starts to read a new variable:
+
+```ts
+{
+  key: 'EXAMPLE_API_KEY',
+  description: 'API key for the example service.',
+  secret: true,
+}
+```
+
+| Property | Meaning |
+|----------|---------|
+| `key` | Name of the variable |
+| `description` | What the variable does |
+| `defaultValue` | Value used when the variable is not set. Leave it out for a secret |
+| `secret` | Whether the value must be hidden. A key that looks like a password, token or key is hidden when this is not set |
+| `componentFqn` | Client component that edits the variable. A text or password field is used when this is not set |
+
+Users with the `ADMIN` role can see these variables on the `/environment` page, which the `reactory` client lists in its main menu. The API never returns the value of a secret.
+
+Changing a variable needs more than `ADMIN`, because `ADMIN` is a role in one application and a variable applies to every application on the server. The user must hold `ADMIN` in all of them (an application-level membership, not one of an organization), or hold it in the current application and have the `SYSADMIN` or `SYSTEM` role on the user itself. On a server with one application, its administrators can change variables as before. Every change is written to the audit log.
+
+A change on that page:
+
+- applies only to the server process that handled the request
+- is lost when that process restarts, so update the `.env` file too
+- has no effect on code that read the variable at startup

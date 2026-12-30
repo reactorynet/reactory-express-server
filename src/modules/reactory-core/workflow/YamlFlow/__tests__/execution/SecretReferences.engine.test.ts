@@ -397,6 +397,43 @@ describe('secret references on the engine', () => {
       expect(JSON.stringify(instance.executionPointers)).toContain('module step choked on [secret:svc.token]');
       expect(everythingStored(instance)).not.toContain(ALICE_TOKEN);
     });
+
+    it('an error it throws is redacted in the retry state when the step is retried', async () => {
+      const instance = await run(
+        definition('careless-throw-retried', [
+          {
+            id: 'careless',
+            type: 'careless_module_step',
+            config: { mode: 'throw', ref: '${secrets.svc.token}' },
+            retryPolicy: { maxAttempts: 2, initialDelay: 1 },
+          },
+        ]),
+      );
+
+      expect(instance.status).toBe(DEAD_LETTERED);
+      // Between the two attempts the pointer slept with the first error in its retry state.
+      expect(persisted.some((state) => state.includes('"lastError":"module step choked on [secret:svc.token]"'))).toBe(true);
+      expect(errorsOf(instance)).toHaveLength(2);
+      expect(everythingStored(instance)).not.toContain(ALICE_TOKEN);
+    });
+  });
+
+  it('a failed result that quotes the secret is redacted in the retry state when the step is retried', async () => {
+    const instance = await run(
+      definition('secret-service-fail-retried', [
+        {
+          id: 'svc',
+          type: 'service_invoke',
+          config: { service: 'test.EchoService@1.0.0', method: 'fail', params: { token: '${secrets.svc.token}' } },
+          retryPolicy: { maxAttempts: 2, initialDelay: 1 },
+        },
+      ]),
+    );
+
+    expect(instance.status).toBe(DEAD_LETTERED);
+    expect(echoService.fail).toHaveBeenCalledTimes(2);
+    expect(persisted.some((state) => /"lastError":"[^"]*upstream refused credential \[secret:svc\.token\]/.test(state))).toBe(true);
+    expect(everythingStored(instance)).not.toContain(ALICE_TOKEN);
   });
 
   it('resolves a { "$secret": NAME } marker in the run inputs, and stores only the marker', async () => {

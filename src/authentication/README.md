@@ -185,6 +185,7 @@ JWT_SUB=reactory-auth
 JWT_AUD=app.reactory.net
 JWT_EXP_AMOUNT=24
 JWT_EXP_UNIT=h
+JWT_MAX_SESSION_DAYS=30
 ```
 
 **Usage:**
@@ -196,7 +197,13 @@ Authorization: Bearer <jwt-token>
 GET /api/data?auth_token=<jwt-token>
 ```
 
-**See:** [JWT Strategy Documentation](./strategies/JWTStrategy.ts)
+**Renewal:** `POST /auth/refresh` with a valid bearer token returns `{ token, exp }`: a new token for the same session that lives another `JWT_EXP_AMOUNT` `JWT_EXP_UNIT`. The session's stored token is replaced, so a later sign-in from the same host gets the renewed one. Earlier tokens for the session stay valid until their own expiry.
+
+- No renewal reaches past `JWT_MAX_SESSION_DAYS` after the first sign-in (the `auth_time` claim). After that the answer is `401 { error: "session_too_old" }` and the user signs in again.
+- The anonymous token and tokens without a session (`sid`) get `401 { error: "not_renewable" }`. A session that no longer exists gets `401 { error: "session_revoked" }`.
+- The route keeps the default client-key and origin checks, and is registered by the JWT provider, so disabling `jwt` disables it too.
+
+**See:** [JWT Strategy Documentation](./strategies/JWTStrategy.ts), [Token renewal](./strategies/refresh.ts)
 
 ---
 
@@ -725,6 +732,7 @@ class MyService {
 | `JWT_AUD` | No | `app.reactory.net` | JWT audience claim |
 | `JWT_EXP_AMOUNT` | No | `24` | Token expiration amount |
 | `JWT_EXP_UNIT` | No | `h` | Token expiration unit (h/d/m) |
+| `JWT_MAX_SESSION_DAYS` | No | `30` | Days after the first sign-in that `POST /auth/refresh` may keep a session alive |
 | `AUTH_REALM` | No | `Reactory` | HTTP Basic Auth realm |
 | `REACTORY_APPLICATION_EMAIL` | Yes | - | System user email |
 | `REACTORY_DISABLED_AUTH_PROVIDERS` | No | `` | Comma-separated list of disabled providers |

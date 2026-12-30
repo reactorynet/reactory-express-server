@@ -6,6 +6,7 @@ import {
   getContextBoundInstance,
   unwrapContextBoundInstance,
 } from "@reactory/server-core/services/serviceExecutionContext";
+import { ensureServiceLogger } from "@reactory/server-core/services/serviceLogger";
 
 type DependencySetter = <T>(deps: T) => void;
 
@@ -275,32 +276,8 @@ class ServiceManager {
         svc.context = context;
       }
 
-      const svcFQN = `${svc.nameSpace}.${svc.name}@${svc.version}`;
       // add a logger to the service if it doesn't have one
-      if (!svc.logger || typeof svc.logger !== "object") {
-        svc.logger = {
-          log: (message: string, meta: Reactory.Service.LoggingMeta = null, type: Reactory.Service.LOG_TYPE = "debug") => {
-            const logMessage = `${message}`;
-            context.log(logMessage, meta, type, svcFQN);
-          },
-          debug: (message: string, meta: Reactory.Service.LoggingMeta = null) => {
-            const logMessage = ` ${message}`;
-            context.debug(logMessage, meta, svcFQN);
-          },
-          info: (message: string, meta: Reactory.Service.LoggingMeta = null) => {
-            const logMessage = `${message}`;
-            context.info(logMessage, meta, svcFQN);
-          },
-          warn: (message: string, meta: Reactory.Service.LoggingMeta = null) => {
-            const logMessage = `${message}`;
-            context.warn(logMessage, meta, svcFQN);
-          },
-          error: (message: string, error?: Error,  meta: Reactory.Service.LoggingMeta = {}) => {
-            const logMessage = `${message}`;
-            context.error(logMessage, { error: error, ...meta }, svcFQN);
-          }
-        }
-      }
+      ensureServiceLogger(svc, context);
 
       // add telemetry shortcut to the service
       if (!svc.telemetry || typeof svc.telemetry !== "object") {

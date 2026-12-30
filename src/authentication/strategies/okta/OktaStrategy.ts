@@ -14,6 +14,7 @@ import { ReactoryClient } from '@reactory/server-modules/reactory-core/models';
 import { ErrorSanitizer, AuthAuditLogger, VerifiedStateStore } from '../security';
 import AuthTelemetry from '../telemetry';
 import { beginTenantOAuth, completeTenantOAuth, isCallbackFailure } from '../tenantOAuth';
+import { loginFailureUrl, providerError, providerFailureReason, toLoginFailureReason } from '../loginFailure';
 
 const {
   OKTA_CLIENT_ID = 'OKTA_CLIENT_ID',
@@ -258,12 +259,12 @@ export const useOktaRoutes = (app: Application) => {
         passport.authenticate(strategyName, { failureRedirect }, (err: any, user: any) => {
           if (err) {
             logger.error('Okta authentication error in callback', { error: err });
-            return res.redirect(failureRedirect);
+            return res.redirect(`${failureRedirect}&error=${providerFailureReason(req)}`);
           }
 
           if (!user) {
-            logger.warn('Okta authentication returned no user');
-            return res.redirect(failureRedirect);
+            logger.warn('Okta authentication returned no user', { clientKey, ...providerError(req) });
+            return res.redirect(`${failureRedirect}&error=${providerFailureReason(req)}`);
           }
 
           const token = typeof user === 'object' && 'token' in user
@@ -307,7 +308,7 @@ export const useOktaRoutes = (app: Application) => {
         res.clearCookie('connect.sid');
         
         if (partner) {
-          res.redirect(`${partner.siteUrl}/error?auth_token=&message=Could not login via Okta`);
+          res.redirect(loginFailureUrl(partner.siteUrl, 'okta', toLoginFailureReason(error)));
         } else {
           res.status(401).send({
             error: 'Authentication with Okta failed',

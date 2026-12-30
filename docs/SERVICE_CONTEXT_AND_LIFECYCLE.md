@@ -48,6 +48,21 @@ Facades carry no shared mutable state and are therefore race-free.
 The unused `ServiceManager.context` field (assigned in the constructor, never
 read) was removed.
 
+## Start-up
+
+`startServices` (`src/services/index.ts`) calls `onStartup(context)` on each
+registered service, one after the other.
+
+- `this.logger` is set before `onStartup` runs, also on dependencies. A logger
+  the service sets itself is kept (`src/services/serviceLogger.ts`).
+- A service that cannot be created, or whose `onStartup` throws, is logged. The
+  services after it are still started. The last log line names every service
+  that failed, and `startServices` returns `false`.
+- After the first failure, each later `onStartup` gets 10 seconds before the
+  next service starts. It may be waiting for the service that failed, and the
+  server only accepts requests once this step is done. Without a failure there
+  is no limit.
+
 ## Writing a service
 
 - Prefer passing the actor/tenant explicitly on identity-sensitive methods

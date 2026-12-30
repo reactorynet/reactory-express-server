@@ -1,5 +1,22 @@
 import Reactory from '@reactorynet/reactory-core';
 
+const slotViewports: Reactory.Schema.IArraySchema = {
+  type: 'array',
+  title: 'Viewports',
+  items: {
+    type: 'object',
+    properties: {
+      sizes: { type: 'array', title: 'Sizes', items: { type: 'string' } },
+      minWidth: { type: 'number', title: 'Minimum Width' },
+      maxWidth: { type: 'number', title: 'Maximum Width' },
+      show: { type: 'boolean', title: 'Show' },
+      componentFqn: { type: 'string', title: 'Component FQN' },
+      props: { type: 'object', title: 'Props', additionalProperties: true },
+      propsMap: { type: 'object', title: 'Props Map', additionalProperties: true },
+    },
+  },
+};
+
 const schema: Reactory.Schema.ISchema = {
   type: 'object',
   required: ['key', 'path', 'componentFqn'],
@@ -59,6 +76,7 @@ const schema: Reactory.Schema.ISchema = {
         componentFqn: { type: 'string', title: 'Component FQN' },
         props: { type: 'object', title: 'Props', additionalProperties: true },
         propsMap: { type: 'object', title: 'Props Map', additionalProperties: true },
+        viewports: slotViewports,
       },
     },
     footer: {
@@ -70,6 +88,7 @@ const schema: Reactory.Schema.ISchema = {
         componentFqn: { type: 'string', title: 'Component FQN' },
         props: { type: 'object', title: 'Props', additionalProperties: true },
         propsMap: { type: 'object', title: 'Props Map', additionalProperties: true },
+        viewports: slotViewports,
       },
     },
   },

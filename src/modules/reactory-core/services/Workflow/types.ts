@@ -526,6 +526,8 @@ export interface IWorkflowStepInput {
   enabled?: boolean;
   continueOnError?: boolean;
   timeout?: number;
+  /** Step retry policy (maxAttempts, backoffStrategy, initialDelay, maxDelay, retryOnErrors). */
+  retryPolicy?: any;
   inputs?: any;
   outputs?: any;
   condition?: string;

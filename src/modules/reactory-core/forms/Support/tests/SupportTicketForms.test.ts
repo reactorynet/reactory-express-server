@@ -33,6 +33,25 @@ describe('support ticket forms', () => {
     const ids = (CoreForms as any[]).map((form) => form.id);
     expect(ids).toEqual(expect.arrayContaining(['core.SupportTickets@1.0.0', 'core.SupportTicketsAdmin@1.0.0']));
   });
+
+  it('declares a non-closed default for the caller own list', () => {
+    const query = (SupportTickets.graphql as any).queries.openTickets;
+    expect(query.props?.defaultFilter).toEqual({ excludeClosed: true });
+    expect(query.variables['props.defaultFilter.excludeClosed']).toBe('filter.excludeClosed');
+    expect(query.variables['formContext.props.defaultFilter.excludeClosed']).toBe('filter.excludeClosed');
+  });
+
+  it('maps the caller own list query through the my-tickets resolver, not the staff list', () => {
+    const text = listText(SupportTickets);
+    expect(text).toMatch(/query ReactoryMySupportTickets\(/);
+    expect(text).toMatch(/ReactorySupportTickets: ReactoryMySupportTickets\(/);
+  });
+
+  it('does not apply the non-closed default to the staff list', () => {
+    const query = (SupportTicketsAdmin.graphql as any).queries.openTickets;
+    expect(query.name).toBe('ReactorySupportTickets');
+    expect(query.props).toEqual({});
+  });
 });
 
 /**

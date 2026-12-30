@@ -1,6 +1,34 @@
 import mongoose from 'mongoose';
 
-const { ObjectId } = mongoose.Schema.Types;
+const { ObjectId, Mixed } = mongoose.Schema.Types;
+
+/**
+ * Style of a menu entry at some screen sizes, as MUI `sx` objects. No default:
+ * Mongoose gives an array path an empty array otherwise, and every entry would
+ * then be stored with styles it never configured.
+ */
+const MenuItemViewports = {
+  type: [
+    {
+      sizes: [String],
+      minWidth: Number,
+      maxWidth: Number,
+      sx: Mixed,
+      _id: false,
+    },
+  ],
+  default: undefined as undefined,
+};
+
+/** What a menu entry looks like, besides its title. */
+const MenuItemAppearance = {
+  icon: String,
+  /** Picture shown in place of the icon. */
+  image: String,
+  /** MUI `sx` style for the entry at every size. */
+  sx: Mixed,
+  viewports: MenuItemViewports,
+};
 
 /**
  * Schema for a menu entry item. Supports n-level nesting
@@ -12,8 +40,7 @@ const MenuEntrySchema = new mongoose.Schema({
   title: String,
   link: String,
   external: Boolean,
-  icon: String,
-  image: String,
+  ...MenuItemAppearance,
   roles: [String],
   enabled: {
     type: Boolean,
@@ -33,8 +60,7 @@ const MenuItemSchema = new mongoose.Schema({
   title: String,
   link: String,
   external: Boolean,
-  icon: String,
-  image: String,
+  ...MenuItemAppearance,
   roles: [String],
   enabled: {
     type: Boolean,

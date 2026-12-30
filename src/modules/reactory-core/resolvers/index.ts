@@ -5,6 +5,7 @@ import DemographicResolver from './Demographics/DemographicResolver';
 import BusinessUnitResolver from './Organization/BusinessUnitResolver';
 import TeamResolver from './Organization/TeamResolver';
 import ReactoryContent from './ReactoryContent';
+import ReactoryArtifactResolver from './ReactoryArtifact';
 import UserEmail from './Emails/UserEmails';
 import TemplateResolver from './Template/TemplateResolver';
 import { 
@@ -32,6 +33,8 @@ import TaskResolver from './Task/TaskResolver';
 import AuditResolver from './System/AuditResolver';
 import FeatureFlagResolver from './System/FeatureFlagResolver';
 import ReactoryRoleResolver from './System/ReactoryRoleResolver';
+import ReactoryModuleResolver from './System/ReactoryModuleResolver';
+import EnvironmentResolver from './System/EnvironmentResolver';
 import SubresourceIntegrityResolver from './System/SubresourceIntegrityResolver';
 
 import { mergeGraphResolver } from '@reactory/server-core/utils';
@@ -52,6 +55,7 @@ export default mergeGraphResolver([
   UserMembershipResolver,
   UserKeychainResolver,
   ReactoryContent,
+  ReactoryArtifactResolver,
   ProfileResolver,
   ReactorySQLResolver,
   ReactoryGraphQLResolver,
@@ -73,4 +77,6 @@ export default mergeGraphResolver([
   AuditResolver,
   FeatureFlagResolver,
   ReactoryRoleResolver,
+  ReactoryModuleResolver,
+  EnvironmentResolver,
 ]);

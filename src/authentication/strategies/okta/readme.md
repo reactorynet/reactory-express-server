@@ -126,6 +126,22 @@ the `openid` scope. It does not validate the ID token as an OIDC client
 would; the access token is exchanged server-side over TLS. Moving to a
 certified OIDC client is a planned follow-on.
 
+### When sign-in fails
+
+The browser returns to the tenant's login page, `<siteUrl>/login?auth_error=<reason>&provider=okta`, and
+the login form shows a message for the reason:
+
+| `auth_error` | Cause |
+|---|---|
+| `not_assigned` | The person, or their group, is not assigned to the Okta application |
+| `denied` | Okta refused the sign-in, or the person cancelled it |
+| `expired` | More than 5 minutes between start and callback, or the state was already used |
+| `failed` | Anything else, for example a wrong client secret |
+
+Only these codes are in the URL. Okta's own error text is in the server log
+(`Okta authentication returned no user`, `Okta authentication error in callback`).
+All providers use the same codes (`strategies/loginFailure.ts`).
+
 ## Authorization Server Options
 
 ### Default Authorization Server

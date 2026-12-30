@@ -56,7 +56,7 @@ export class WorkflowIdentityError extends Error {
 
   /**
    * True when the failure may be transient (a lookup threw rather than answered
-   * "no such user"). The step body lets the engine's bounded retry handle those
+   * "no such user"). The step body retries those under the step's retry policy
    * and terminates the run immediately for the rest.
    */
   public readonly retryable: boolean;
@@ -289,9 +289,11 @@ const ENGINE_STATUS_TERMINATED = 3;
  *    status set to Terminated, on the instance object the engine persists right
  *    after the step, so it costs no extra write. The engine still marks the
  *    pointer Failed when the error is thrown, but it only re-queues Runnable
- *    instances, so the step is not retried;
- *  - a lookup failure (`retryable`) leaves the status alone, so the engine's
- *    bounded retry and dead-letter handling apply.
+ *    instances, so the step is not retried. The step body keeps the engine from
+ *    dead-lettering that throw (see TerminatedByStep.ts);
+ *  - a lookup failure (`retryable`) leaves the status alone. The step body
+ *    retries it under the step's retry policy (see RetryPolicy.ts), and the
+ *    final failure dead-letters the run.
  *
  * In neither case does the step run, and in neither case under another identity.
  */

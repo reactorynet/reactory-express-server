@@ -35,9 +35,16 @@ const ROOT = path.resolve(__dirname, '../..');
 const BASELINE = path.join(ROOT, 'typecheck-baseline.json');
 const update = process.argv.includes('--update');
 
+// Bun runs the sources as ES modules and compiles one file at a time, so it cannot see
+// that an imported name is only a type. In a class with decorators such a name stays in
+// the compiled code, and the server does not start: "Export named 'X' not found". Node
+// never shows this, because Babel drops the import. With these two options tsc reports
+// it (TS1272, and TS1205 for re-exports). The fix is `import type`.
+const BUN_CHECKS = ['--isolatedModules', '--module', 'esnext'];
+
 const tsc = spawnSync(
   process.execPath,
-  [require.resolve('typescript/bin/tsc', { paths: [ROOT] }), '--noEmit', '--pretty', 'false', '-p', 'tsconfig.json'],
+  [require.resolve('typescript/bin/tsc', { paths: [ROOT] }), '--noEmit', '--pretty', 'false', '-p', 'tsconfig.json', ...BUN_CHECKS],
   { cwd: ROOT, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, env: { ...process.env, NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=8192' } },
 );
 
