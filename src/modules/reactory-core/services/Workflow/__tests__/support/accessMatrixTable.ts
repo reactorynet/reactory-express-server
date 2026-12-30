@@ -156,7 +156,6 @@ export interface IMatrixRow {
 const rows = (door: string, resources: MatrixResource[], cellsOf: (resource: MatrixResource) => string, extra: Partial<IMatrixRow> = {}): IMatrixRow[] =>
   resources.map((resource) => ({ door, resource, cells: cellsOf(resource), ...extra }));
 
-const CATALOG_FINDING = 'catalog doors: awaiting a change tracked by the workflow program';
 const HISTORY_FINDING = 'run history deletion: awaiting a change tracked by the workflow program';
 
 /** The GraphQL operations of the workflow, schedule and keychain APIs. */
@@ -172,13 +171,14 @@ export const GRAPHQL_ROWS: IMatrixRow[] = [
   ...rows('startWorkflow', WORKFLOWS, (r) => and(SIGNED_IN, VIEW[r])),
   // Given a full id, as here; a bare name never reaches a user-owned workflow (WP-31).
   ...rows('startWorkflowLegacy', WORKFLOWS, (r) => and(SIGNED_IN, VIEW[r])),
-  // Workflows: the platform catalog
+  // Workflows: the platform catalog. A user namespace belongs to the
+  // definition store (section 3.3): nobody writes it through the catalog.
   ...rows('saveWorkflowDefinition', ['openWorkflow', 'lockedWorkflow'], () => PLATFORM_WIDE_UNDECIDED, { undecided: PLATFORM_WIDE_QUESTION }),
-  ...rows('saveWorkflowDefinition', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r]), { knownFinding: CATALOG_FINDING }),
+  ...rows('saveWorkflowDefinition', USER_WORKFLOWS, () => NEVER),
   ...rows('saveWorkflowYaml', ['openWorkflow', 'lockedWorkflow'], () => PLATFORM_WIDE_UNDECIDED, { undecided: PLATFORM_WIDE_QUESTION }),
-  ...rows('saveWorkflowYaml', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r]), { knownFinding: CATALOG_FINDING }),
+  ...rows('saveWorkflowYaml', USER_WORKFLOWS, () => NEVER),
   ...rows('deleteWorkflowDefinition', ['openWorkflow', 'lockedWorkflow'], () => PLATFORM_WIDE_UNDECIDED, { undecided: PLATFORM_WIDE_QUESTION }),
-  ...rows('deleteWorkflowDefinition', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r]), { knownFinding: CATALOG_FINDING }),
+  ...rows('deleteWorkflowDefinition', USER_WORKFLOWS, () => NEVER),
   { door: 'validateWorkflowDefinition', resource: 'none', cells: SIGNED_IN },
   // User-owned definitions
   { door: 'createUserWorkflow', resource: 'none', cells: and(SIGNED_IN, AUTHORS), userWorkflowDoor: true },

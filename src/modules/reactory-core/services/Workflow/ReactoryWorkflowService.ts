@@ -131,6 +131,8 @@ import { normaliseRunAuthority } from '@reactory/server-modules/reactory-core/wo
 import { assertOwnersMayStart, assertSharedRunMayStartTarget } from './sharedRunStarts';
 import { auditAccessRefusal, type AccessRefusalOperation } from './accessRefusals';
 import { readWorkflowAuditLog } from './workflowAuditLog';
+import { catalogNamespaceRefusal } from './catalogNamespace';
+import { userNamespaceRefusal } from '@reactory/server-modules/reactory-core/workflow/definitions/reservedUserNamespace';
 import {
   SHARED_RUN_START_MARK_NOT_SETTABLE_CODE,
   sharedRunStartMarkNotSettableMessage,
@@ -3493,6 +3495,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async saveWorkflowDefinition(
     definition: IWorkflowDefinitionInput
   ): Promise<IYamlWorkflowDefinitionResult> {
+    const reserved = catalogNamespaceRefusal(definition?.nameSpace, definition?.name, definition?.version);
+    if (reserved) return reserved;
     const validation = await this.validateWorkflowDefinition(definition);
     if (!validation.isValid) {
       return {
@@ -3796,6 +3800,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         };
       }
     }
+    const reservedNamespace = catalogNamespaceRefusal(nameSpace, name, version);
+    if (reservedNamespace) return reservedNamespace;
 
     const reactoryData = process.env.REACTORY_DATA;
     if (!reactoryData) {
@@ -3920,6 +3926,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
         return { success: false, message: `${field} contains invalid characters` };
       }
     }
+    const reservedNamespace = userNamespaceRefusal(nameSpace);
+    if (reservedNamespace) return { success: false, message: reservedNamespace.message };
 
     const { unlinkSync, existsSync, readdirSync, rmdirSync } = await import('fs');
     const path = await import('path');
