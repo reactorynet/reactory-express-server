@@ -34,6 +34,7 @@ import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
 import { failStepForIdentity } from './WorkflowIdentity';
 import { refuseUntrustedStep } from './StepTrustGuard';
+import { sharedRunOfPromotedMessage, stepGuardTier } from './PromotedSharedRunGuard';
 import { keepTerminatedByStep } from './TerminatedByStep';
 import { resolveStepSecrets } from './StepSecretResolution';
 import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
@@ -577,9 +578,12 @@ export class YamlStepBody extends StepBody {
     // Build the logger up front so setup failures (config validation, etc.) are
     // also captured in the instance log, not just step-execution failures.
     const logger = makeLogger(context, data);
-    // A privileged step in a restricted definition is refused before anything runs.
+    // A privileged step in a restricted definition is refused before anything runs,
+    // and so is one in a shared run of a promoted user-owned definition (WP-34).
+    const guard = stepGuardTier(this.tier, this.definitionOwner, data);
     const refused = refuseUntrustedStep({
-      tier: this.tier, step: def, registry: getYamlStepRegistry(), instance: context.workflow, data, logger,
+      tier: guard.tier, step: def, registry: getYamlStepRegistry(), instance: context.workflow, data, logger,
+      ...(guard.sharedRunOfPromoted ? { reasonFor: sharedRunOfPromotedMessage } : {}),
     });
     if (refused) {
       // The refusal terminated the run; the engine must not dead-letter the throw.

@@ -1373,7 +1373,8 @@ export class WorkflowRunner {
     if (this.registeredYamlIds.has(engineId)) {
       return;
     }
-    // User-owned definitions build restricted; everything else as before.
+    // User-owned definitions build restricted unless the loader verified a
+    // promotion for this version (WP-34); everything else as before.
     // A user-owned definition's owner is bound into its steps as well, so a run
     // of it by anyone else is a shared run whatever its data says (RunAuthority.ts).
     const WorkflowClass = buildYamlWorkflowClass(definition, workflowBuildTier(workflow), definitionOwnerOf(workflow));

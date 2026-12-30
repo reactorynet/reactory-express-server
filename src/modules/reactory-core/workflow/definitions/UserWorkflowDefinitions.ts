@@ -9,7 +9,11 @@
  *   before the engine host starts, so a persisted run of a user-owned
  *   definition resumes against a registered definition. Every published, not
  *   disabled, not deleted version is checked (`validateUserWorkflowDefinition`)
- *   and registered, always built as `restricted`.
+ *   and registered. It is built `restricted`, unless the stored version
+ *   carries a complete promotion record for its own content (WP-34,
+ *   `promotion.ts`); then it is built `trusted`, and checked with the
+ *   findings a promotion lifts left out. Every server reads the record from
+ *   the store, so every server builds the same version with the same tier.
  * - **On this server** the package that publishes (WP-32) calls
  *   `registerPublished(record)` with the version the store returned, and
  *   `refreshWorkflow(nameSpace, name)` after a disable, enable, delete or
@@ -49,6 +53,7 @@ import {
   isUserOwnedWorkflowEntry,
   type UserWorkflowRetirementReason,
 } from './userWorkflowEntry';
+import { promotionRecordProblems, verifiedPromotionOf, type IVerifiedPromotion } from './promotion';
 import {
   USER_WORKFLOW_PROBLEM_CODES,
   validateUserWorkflowDefinition,
@@ -505,6 +510,13 @@ export class UserWorkflowDefinitions {
       if (!wasRetired && timeOf(entry.definitionUpdatedAt) === timeOf(record.updatedAt) && sameOwnership(entry, fields)) {
         return { id, change: 'unchanged' };
       }
+      // A version built trusted is enabled again only while its promotion
+      // still holds: a withdrawn promotion keeps it retired (WP-34).
+      if (wasRetired && entry.promotion && !verifiedPromotionOf(record)) {
+        entry.definitionUpdatedAt = record.updatedAt;
+        logger.warn(`User-owned workflow ${id} was built trusted and its promotion no longer holds; it stays retired`);
+        return { id, change: 'unchanged' };
+      }
       // A version's content never changes, so only its owner, client and
       // sharing settings are refreshed.
       Object.assign(entry, fields, { retired: null });
@@ -518,16 +530,27 @@ export class UserWorkflowDefinitions {
       return { id, change: 'rejected', problems: known.problems, cached: true };
     }
 
-    const validation = validateUserWorkflowDefinition(record, this.runner.getStepRegistry());
+    // The tier comes from the stored promotion record, checked against the
+    // version's own content, and from nothing else (WP-34).
+    const promotion = verifiedPromotionOf(record);
+    if (!promotion && (record.trustTier === 'trusted' || (record as any).promotion)) {
+      logger.warn(
+        `User-owned workflow ${id} is marked trusted but its promotion does not hold; it is checked and built restricted `
+        + `(${promotionRecordProblems(record).join('; ')})`,
+      );
+    }
+    const validation = validateUserWorkflowDefinition(
+      record, this.runner.getStepRegistry(), { tier: promotion ? 'trusted' : 'restricted' },
+    );
     if (validation.ok === false) return this.reject(record, validation.problems);
 
     try {
-      this.runner.registerWorkflow(this.entryFor(record, validation.definition));
+      this.runner.registerWorkflow(this.entryFor(record, validation.definition, promotion));
     } catch (error) {
       return this.reject(record, [{ code: USER_WORKFLOW_PROBLEM_CODES.BUILD_FAILED, message: messageOf(error) }]);
     }
     this.rejections.delete(id);
-    logger.info(`Registered user-owned workflow ${id} (restricted)`);
+    logger.info(`Registered user-owned workflow ${id} (${promotion ? 'trusted, promoted' : 'restricted'})`);
     return { id, change: 'registered' };
   }
 
@@ -538,13 +561,16 @@ export class UserWorkflowDefinitions {
       clientId: hex(record.clientId),
       clientKey: String(record.clientKey),
       access: accessOf(record),
-      trustTier: 'restricted',
       definitionId: hex(record._id),
       definitionUpdatedAt: record.updatedAt,
     };
   }
 
-  private entryFor(record: WorkflowDefinitionRecord, definition: YamlWorkflowDefinition): IWorkflow {
+  private entryFor(
+    record: WorkflowDefinitionRecord,
+    definition: YamlWorkflowDefinition,
+    promotion: IVerifiedPromotion | null,
+  ): IWorkflow {
     return {
       nameSpace: record.nameSpace,
       name: record.name,
@@ -557,6 +583,9 @@ export class UserWorkflowDefinitions {
       isActive: true,
       props: definition,
       ...this.ownershipFields(record),
+      // Informational; the builder asks `workflowBuildTier`, which trusts only `promotion`.
+      trustTier: promotion ? 'trusted' : 'restricted',
+      promotion,
       retired: null,
     } as IWorkflow;
   }

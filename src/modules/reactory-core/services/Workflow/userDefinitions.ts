@@ -24,8 +24,10 @@
  *
  * **What a caller cannot set.** The namespace (`user-<ownerId>`), the client
  * (the caller's current client), the owner (the caller) and the trust tier
- * (always restricted). An input that names any of them is refused. The
- * namespace, name and version written in the YAML are replaced on publish.
+ * (restricted; only a workflow administrator's promotion, `userPromotion.ts`,
+ * writes a trusted version). An input that names any of them is refused, and
+ * so is YAML that names a promotion field. The namespace, name and version
+ * written in the YAML are replaced on publish.
  *
  * **Checks.** Saving runs the draft checks (`draftChecks.ts`) and stores the
  * draft whatever they find; publishing is refused while any problem remains.
@@ -35,8 +37,8 @@
  * once; disable, enable, delete and sharing changes refresh the registry
  * entries of the workflow at once. Other servers follow on their next sync.
  *
- * **Audit (decision D7).** Create, publish, disable, enable, delete and every
- * sharing change are recorded, and so is a workflow administrator opening a
+ * **Audit (decision D7).** Create, publish, disable, enable, delete, every
+ * sharing change, a promotion and its withdrawal are recorded, and so is a workflow administrator opening a
  * private definition that is not theirs.
  */
 import Reactory from '@reactorynet/reactory-core';
@@ -94,6 +96,17 @@ import {
   type IRegisteredWorkflowEntry,
 } from './workflowAccess';
 import { checkWorkflowSharing, type IWorkflowSharingInput } from './userDefinitionSharing';
+import { promotionFieldPaths } from '@reactory/server-modules/reactory-core/workflow/definitions/promotionChecks';
+import {
+  promoteUserWorkflow,
+  promotionView,
+  versionTierView,
+  withdrawUserWorkflowPromotion,
+  type IPromoteUserWorkflowInput,
+  type IPromoteUserWorkflowResult,
+  type IPromotionHost,
+  type IUserWorkflowPromotionView,
+} from './userPromotion';
 
 /* ------------------------------------------------------------------------- */
 /* Constants                                                                 */
@@ -112,12 +125,15 @@ export const DEFINITION_AUDIT_ACTIONS = Object.freeze({
   delete: 'workflow_definition.delete',
   share: 'workflow_definition.share',
   adminRead: 'workflow_definition.admin_read',
+  promote: 'workflow_definition.promote',
+  withdrawPromotion: 'workflow_definition.promotion_withdraw',
 });
 
 /** Input fields the server sets itself. An input that names one is refused. */
 export const SERVER_SET_DEFINITION_FIELDS: readonly string[] = Object.freeze([
   'nameSpace', 'namespace', 'clientId', 'clientKey', 'client', 'partner', 'ownerId', 'owner', 'trustTier', 'tier', 'origin',
   SHARED_RUN_START_FIELD,
+  'promotion', 'promotedBy', 'promotedAt',
 ]);
 
 const PERMISSIONS: WorkflowPermission[] = ['view', 'execute', 'schedule', 'edit', 'manage'];
@@ -174,6 +190,11 @@ export interface IUserWorkflowVersionView {
   registration: UserWorkflowRegistration;
   /** Why the runner refused it, when it did. */
   problems: IUserWorkflowProblem[];
+  /** The tier this version is built with: TRUSTED only for a version a promotion created and that still holds. */
+  trustTier: 'TRUSTED' | 'RESTRICTED';
+  contentHash: string | null;
+  /** Who promoted it and when; null for a version the owner published. */
+  promotion: IUserWorkflowPromotionView | null;
 }
 
 /** A user-owned workflow as its owner or a workflow administrator sees it. */
@@ -188,8 +209,11 @@ export interface IUserWorkflowView {
   clientId: string;
   clientKey: string;
   origin: 'USER';
+  /** The tier a publish of the draft gets: always RESTRICTED. Each version carries its own. */
   trustTier: 'RESTRICTED';
   status: UserWorkflowStatus;
+  /** The draft's content hash: what a workflow administrator names to promote the draft. */
+  contentHash: string | null;
   yaml: string;
   designer: string | null;
   latestVersion: string | null;
@@ -285,6 +309,25 @@ export function assertNoSharedRunStartMark(yaml: unknown): void {
   const paths = sharedRunStartMarkPaths(data);
   if (paths.length > 0) {
     throw new BadRequestError(`${paths.join(', ')}: ${SHARED_RUN_START_FIELD} is set only on platform workflows, by an operator, and cannot be given`);
+  }
+}
+
+/**
+ * Refuse YAML that names a promotion field (`promotionChecks.ts`): only a
+ * workflow administrator's promotion sets the tier. YAML that does not parse
+ * is left to the draft checks.
+ */
+export function assertNoPromotionFields(yaml: unknown): void {
+  if (typeof yaml !== 'string') return;
+  let data: unknown;
+  try {
+    data = YAML.parse(yaml);
+  } catch {
+    return;
+  }
+  const paths = promotionFieldPaths(data);
+  if (paths.length > 0) {
+    throw new BadRequestError(`${paths.join(', ')}: the trust tier and promotion are set only by a workflow administrator's promotion and cannot be given`);
   }
 }
 
@@ -509,12 +552,14 @@ export class UserWorkflowDefinitionOperations {
     record: WorkflowDefinitionRecord,
     version: string,
     limits: IDefinitionLimits | null,
+    tier: 'restricted' | 'trusted' = 'restricted',
   ): Promise<IDraftCheckResult> {
     return checkWorkflowDraft({
       record,
       version,
       steps: definitions.getStepRegistry(),
       maxSteps: limits ? limits.maxSteps : null,
+      tier,
       ...(typeof record.yaml === 'string' && record.yaml.includes('invoke_workflow')
         ? { invokeTargetStartsInSharedRuns: await this.sharedRunTargetLookup() }
         : {}),
@@ -600,6 +645,9 @@ export class UserWorkflowDefinitionOperations {
         updatedAt: record.updatedAt ?? null,
         registration,
         problems: rejection ? rejection.problems : [],
+        trustTier: versionTierView(record),
+        contentHash: record.contentHash ?? null,
+        promotion: promotionView(record),
       };
     });
 
@@ -623,6 +671,7 @@ export class UserWorkflowDefinitionOperations {
       origin: 'USER',
       trustTier: 'RESTRICTED',
       status,
+      contentHash: draft.contentHash ?? null,
       yaml: typeof draft.yaml === 'string' ? draft.yaml : '',
       designer: typeof draft.designer === 'string' ? draft.designer : null,
       latestVersion: newestPublished ? String(newestPublished.version) : null,
@@ -647,6 +696,7 @@ export class UserWorkflowDefinitionOperations {
   async create(input: ICreateUserWorkflowInput): Promise<IUserWorkflowView> {
     assertNoServerSetFields(input);
     assertNoSharedRunStartMark((input as any)?.yaml);
+    assertNoPromotionFields((input as any)?.yaml);
     if (!input || typeof input !== 'object') throw new BadRequestError('A workflow needs a name');
     const principal = await this.principal();
     if (!principal.userId) throw new InsufficientPermissions('Sign in to create a workflow');
@@ -702,6 +752,7 @@ export class UserWorkflowDefinitionOperations {
   async saveDraft(nameSpace: string, name: string, changes: ISaveUserWorkflowDraftInput): Promise<IUserWorkflowView> {
     assertNoServerSetFields(changes);
     assertNoSharedRunStartMark((changes as any)?.yaml);
+    assertNoPromotionFields((changes as any)?.yaml);
     if (!changes || typeof changes !== 'object') throw new BadRequestError('Nothing to save');
     const loaded = await this.load(nameSpace, name, 'edit');
     const { definitions, store, draft, ref, principal } = loaded;
@@ -897,6 +948,41 @@ export class UserWorkflowDefinitionOperations {
       metadata: { before, after: accessView(recordAccess(updated)) },
     });
     return this.present(definitions, updated, principal);
+  }
+
+  /* ----------------------------- promotion (WP-34) ----------------------- */
+
+  /** What `userPromotion.ts` needs from these operations. */
+  private promotionHost(): IPromotionHost<IUserWorkflowView> {
+    return {
+      context: this.context,
+      registry: () => this.deps.registry(),
+      check: (definitions, record, version, limits, tier) => this.check(definitions, record, version, limits, tier),
+      nextVersion: (store, draft) => this.nextVersion(store, draft),
+      removeOldVersions: (store, ref, draft, limits, principal) => this.removeOldVersions(store, ref, draft, limits, principal),
+      present: (definitions, draft, principal) => this.present(definitions, draft, principal),
+      audit: (action, draft, metadata) => auditDefinitionEvent(this.context, action, {
+        nameSpace: draft.nameSpace, name: draft.name, ownerId: hex(draft.ownerId), clientId: hex(draft.clientId), metadata,
+      }),
+      sharing: (draft) => accessView(recordAccess(draft)),
+      storeFailure,
+    };
+  }
+
+  /**
+   * Promote reviewed content to the trusted tier: a workflow administrator of
+   * the workflow's client only. Anyone who may not manage the workflow gets
+   * the usual "not found".
+   */
+  async promote(nameSpace: string, name: string, input: IPromoteUserWorkflowInput): Promise<IPromoteUserWorkflowResult<IUserWorkflowView>> {
+    const loaded = await this.load(nameSpace, name, 'manage');
+    return promoteUserWorkflow(this.promotionHost(), loaded, input);
+  }
+
+  /** Withdraw the promotion of one version, which disables it for good. Workflow administrators of its client only. */
+  async withdrawPromotion(nameSpace: string, name: string, version: string, reason: string): Promise<IUserWorkflowView> {
+    const loaded = await this.load(nameSpace, name, 'manage');
+    return withdrawUserWorkflowPromotion(this.promotionHost(), loaded, version, reason);
   }
 
   /* ----------------------------- reads ----------------------------------- */

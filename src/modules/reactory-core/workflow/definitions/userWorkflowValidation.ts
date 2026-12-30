@@ -19,8 +19,13 @@
  *    secret over, and a marker the author wrote never resolves for anyone the
  *    workflow is shared with.
  *
- * The tier is always `restricted` here; nothing in the document is read to
- * decide it.
+ * A version is checked as `restricted` unless the caller says it is
+ * promoted (`options.tier`), which only the loader does, and only for a
+ * version whose promotion record it verified (`promotion.ts`). Checked as
+ * `trusted`, the findings a promotion lifts (`promotionChecks.ts`) are
+ * dropped and every other check stays; a step type no module registers is
+ * then reported as `STEP_TYPE_UNKNOWN`. Nothing in the document's YAML is read
+ * to decide the tier.
  */
 import { YamlFlowParser } from '../YamlFlow/YamlFlowParser';
 import type { YamlWorkflowDefinition } from '../YamlFlow/types/WorkflowDefinition';
@@ -42,6 +47,7 @@ import type { ISecretAcceptanceLookup } from '../YamlFlow/secrets/SecretReferenc
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
 import { isValidDefinitionVersion } from './versions';
 import { USER_WORKFLOW_NAMESPACE_PREFIX } from './userWorkflowEntry';
+import { PROMOTION_FINDING_CODES, remainingAfterPromotion } from './promotionChecks';
 
 /** Codes of the problems this file reports, besides the validators' own. */
 export const USER_WORKFLOW_PROBLEM_CODES = {
@@ -99,7 +105,9 @@ const storeShapeProblems = (record: WorkflowDefinitionRecord): IUserWorkflowProb
 export function validateUserWorkflowDefinition(
   record: WorkflowDefinitionRecord,
   steps: UserWorkflowStepLookup,
+  options: { tier?: 'restricted' | 'trusted' } = {},
 ): UserWorkflowValidation {
+  const trusted = options.tier === 'trusted';
   const shape = storeShapeProblems(record);
   if (shape.length > 0) return { ok: false, problems: shape };
 
@@ -128,8 +136,18 @@ export function validateUserWorkflowDefinition(
   }
   if (identity.length > 0) return { ok: false, problems: identity };
 
-  const problems: IUserWorkflowProblem[] = [
-    ...findStepTrustViolations(definition, 'restricted', steps).map((violation) => ({
+  const stepViolations = findStepTrustViolations(definition, 'restricted', steps);
+  const unknownSteps: IUserWorkflowProblem[] = trusted
+    ? stepViolations.filter((violation) => violation.reason === 'unregistered').map((violation) => ({
+      code: PROMOTION_FINDING_CODES.STEP_TYPE_UNKNOWN,
+      message: `Step "${violation.stepId}" has type "${violation.stepType}", which no module registers`,
+      path: violation.path,
+      stepId: violation.stepId,
+    }))
+    : [];
+  const found: IUserWorkflowProblem[] = [
+    ...unknownSteps,
+    ...stepViolations.map((violation) => ({
       code: STEP_NOT_ALLOWED_CODE,
       message: violation.message,
       path: violation.path,
@@ -154,5 +172,6 @@ export function validateUserWorkflowDefinition(
       ...(finding.stepId ? { stepId: finding.stepId } : {}),
     })),
   ];
+  const problems = trusted ? remainingAfterPromotion(found) : found;
   return problems.length > 0 ? { ok: false, problems } : { ok: true, definition };
 }

@@ -20,7 +20,11 @@
  *
  * A draft that names `startFromSharedRuns` (an operator's mark for platform
  * workflows, `YamlFlow/policy/SharedRunStartPolicy.ts`) has a problem: no
- * user-owned definition may carry it.
+ * user-owned definition may carry it. So does a draft that names a promotion
+ * field (`promotionChecks.ts`): only a promotion sets the tier (WP-34).
+ *
+ * A promotion checks the content with `tier: 'trusted'`, which drops the
+ * findings a promotion lifts and keeps every other.
  *
  * The result also carries what a saved draft records from its YAML: the
  * secrets the definition declares (`secrets:`), which nobody sets directly.
@@ -42,6 +46,7 @@ import {
   sharedRunStartMarkPaths,
 } from '../YamlFlow/policy/SharedRunStartPolicy';
 import type { IWorkflowSecretRequirement } from '../../models/WorkflowDefinition';
+import { PROMOTION_FINDING_CODES, promotionFieldPaths } from './promotionChecks';
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
 import {
   USER_WORKFLOW_PROBLEM_CODES,
@@ -56,6 +61,7 @@ export const DRAFT_PROBLEM_CODES = {
   NOT_A_WORKFLOW: 'NOT_A_WORKFLOW',
   TOO_MANY_STEPS: 'USER_WORKFLOW_TOO_MANY_STEPS',
   SHARED_RUN_START_MARK_IN_DEFINITION: SHARED_RUN_START_MARK_IN_DEFINITION_CODE,
+  PROMOTION_FIELD_IN_DEFINITION: PROMOTION_FINDING_CODES.PROMOTION_FIELD_IN_DEFINITION,
 } as const;
 
 /** The version a draft is stamped with for checking when nothing is published yet. */
@@ -77,6 +83,12 @@ export interface IDraftCheckInput {
    * warning. Leave out to skip the warning.
    */
   invokeTargetStartsInSharedRuns?: (workflowId: string) => boolean;
+  /**
+   * `trusted` only when a workflow administrator is promoting the content
+   * (WP-34): the findings a promotion lifts are dropped (`promotionChecks.ts`).
+   * Anything else checks as restricted.
+   */
+  tier?: 'restricted' | 'trusted';
 }
 
 export interface IDraftCheckResult {
@@ -204,13 +216,20 @@ export function checkWorkflowDraft(input: IDraftCheckInput): IDraftCheckResult {
     ...record,
     version,
     yaml: stamped,
-  } as WorkflowDefinitionRecord, steps);
+  } as WorkflowDefinitionRecord, steps, { tier: input.tier === 'trusted' ? 'trusted' : 'restricted' });
   const problems: IUserWorkflowProblem[] = validation.ok === false ? [...validation.problems] : [];
 
   sharedRunStartMarkPaths(data).forEach((path) => problems.push({
     code: DRAFT_PROBLEM_CODES.SHARED_RUN_START_MARK_IN_DEFINITION,
     message: `${path}: ${SHARED_RUN_START_FIELD} is an operator's mark for platform workflows and cannot be set ` +
       'on a workflow you own',
+    path,
+  }));
+
+  promotionFieldPaths(data).forEach((path) => problems.push({
+    code: DRAFT_PROBLEM_CODES.PROMOTION_FIELD_IN_DEFINITION,
+    message: `${path}: the trust tier and promotion of a workflow you own are set only by a workflow administrator's ` +
+      'promotion, never in the definition',
     path,
   }));
 

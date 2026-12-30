@@ -391,7 +391,7 @@ Users can author their own workflows through GraphQL (`createUserWorkflow`, `sav
 
 Creating, saving and publishing a definition needs the per-client role `WORKFLOW_AUTHOR`, or a workflow administrator role (ADMIN or WORKFLOW_ADMIN of the client, or a platform role), in the client the user is signed in to. Nobody holds it by default: grant it per user, in each client that should allow authoring. The role is declared by the core module and offered by the `reactory` client (`src/data/clientConfigs/reactory/authentication/roles.ts`). An owner who loses the role keeps their definitions and can still read, disable, enable, share and delete them, but cannot save or publish.
 
-Every user-owned definition runs in the restricted tier (section 8): there is no setting that makes one trusted.
+Every user-owned definition runs in the restricted tier (section 8), except a version a workflow administrator of its client promoted after reviewing it (`promoteUserWorkflow`; `src/modules/reactory-core/workflow/README.md`, "Promotion to the trusted tier"). No variable or setting makes a user-owned definition trusted, and none turns promotion on or off: the tier comes only from a promotion record that the promotion path writes and that every server checks against the version's content when it loads it. A promotion creates a new version; anything the owner publishes afterwards is restricted. In a run of a promoted version by anyone but its owner, privileged steps are still refused.
 
 ### Runs by someone other than the owner
 

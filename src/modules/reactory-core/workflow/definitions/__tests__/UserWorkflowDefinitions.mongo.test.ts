@@ -22,6 +22,7 @@ jest.mock('../../../../../logging', () => ({ debug: jest.fn(), info: jest.fn(), 
 import mongoose from 'mongoose';
 import WorkflowDefinition, { IWorkflowDefinitionDocument } from '../../../models/WorkflowDefinition';
 import { describeUserWorkflowDefinitions } from './support/runnerScenarios';
+import { describeWorkflowPromotion } from './support/promotionScenarios';
 import type { StoreScope } from './support/storeScenarios';
 
 jest.setTimeout(60_000);
@@ -66,6 +67,14 @@ describe('the definition collection on MongoDB', () => {
 });
 
 describeUserWorkflowDefinitions('UserWorkflowDefinitions (MongoDB)', () => ({
+  model,
+  reset: async (scope) => {
+    await model.deleteMany(scoped(scope));
+  },
+  documents: async (scope) => model.find(scoped(scope)).lean(),
+}));
+
+describeWorkflowPromotion('Promotion to the trusted tier (MongoDB)', () => ({
   model,
   reset: async (scope) => {
     await model.deleteMany(scoped(scope));

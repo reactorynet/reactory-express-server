@@ -3029,6 +3029,16 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     return this.userWorkflows().setAccess(nameSpace, name, access);
   }
 
+  /** Promote reviewed content of a user-owned workflow to the trusted tier (WP-34; userPromotion.ts). */
+  async promoteUserWorkflow(nameSpace: string, name: string, contentHash: string, note?: string | null): Promise<any> {
+    return this.userWorkflows().promote(nameSpace, name, { contentHash, note });
+  }
+
+  /** Withdraw the promotion of one version, which disables it for good (WP-34). */
+  async withdrawUserWorkflowPromotion(nameSpace: string, name: string, version: string, reason: string): Promise<IUserWorkflowView> {
+    return this.userWorkflows().withdrawPromotion(nameSpace, name, version, reason);
+  }
+
   /** One user-owned workflow in every state, for its owner or a workflow administrator of its client. */
   async getUserWorkflow(nameSpace: string, name: string): Promise<IUserWorkflowView> {
     return this.userWorkflows().get(nameSpace, name);

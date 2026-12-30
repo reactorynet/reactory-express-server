@@ -59,6 +59,8 @@ export function refuseUntrustedStep(args: {
   data: { __errors?: Array<{ stepId: string; message: string }> };
   logger: { error: (message: string, meta?: any) => void };
   now?: Date;
+  /** The reason to give instead of the restricted tier's (WP-34: a shared run of a promoted definition). */
+  reasonFor?: (stepType: string, registered: boolean) => string;
 }): StepTrustRefusedError | null {
   const { step, registry, instance, data, logger } = args;
   // An unknown tier value fails closed: normaliseWorkflowTier throws, and so does
@@ -70,7 +72,7 @@ export function refuseUntrustedStep(args: {
 
   const registered = typeof registry.hasStep === 'function' ? registry.hasStep(stepType) : true;
   const label = `Step "${step.id}" (${stepType})`;
-  const reason = stepNotAllowedMessage(stepType, registered);
+  const reason = (args.reasonFor || stepNotAllowedMessage)(stepType, registered);
   const error = new StepTrustRefusedError(`${label} was refused: ${reason}`, step.id, stepType);
   const now = args.now || new Date();
 

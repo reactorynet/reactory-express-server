@@ -74,6 +74,32 @@ export interface IWorkflowDefinitionAccess {
   teams: string[];
 }
 
+/**
+ * How a published version became trusted (WP-34, decision D2). Written only
+ * by `WorkflowDefinitionStore.promote`, on the new version it creates; never
+ * on a draft, never by a publish. A version is built trusted only when this
+ * record is complete, belongs to the version, and its `contentHash` equals the
+ * hash of the version's own YAML (`workflow/definitions/promotion.ts`).
+ */
+export interface IWorkflowDefinitionPromotion {
+  /** The version this record belongs to: the document's own `version`. */
+  version: string;
+  /** The content the administrator promoted (see `contentHash`). */
+  contentHash: string;
+  /** The workflow administrator who promoted it. */
+  promotedBy: mongoose.Types.ObjectId;
+  promotedAt: Date;
+  /** Where the content was read from: a version, or null for the draft. */
+  sourceVersion?: string | null;
+  note?: string | null;
+  /** True when the administrator is also the owner. */
+  selfPromotion: boolean;
+  /** Set when an administrator withdrew the promotion; the version is then disabled for good. */
+  withdrawnAt?: Date | null;
+  withdrawnBy?: mongoose.Types.ObjectId | null;
+  withdrawalReason?: string | null;
+}
+
 /** A secret the workflow needs, declared by name. Never a value. */
 export interface IWorkflowSecretRequirement {
   name: string;
@@ -103,6 +129,8 @@ export interface IWorkflowDefinition {
   clientKey: string;
   access: IWorkflowDefinitionAccess;
   trustTier: WorkflowDefinitionTrustTier;
+  /** Present only on a version created by a promotion (WP-34). */
+  promotion?: IWorkflowDefinitionPromotion | null;
   status: WorkflowDefinitionStatus;
   secrets: IWorkflowSecretRequirement[];
   createdAt: Date;
@@ -137,6 +165,22 @@ const WorkflowSecretRequirementSchema = new mongoose.Schema<IWorkflowSecretRequi
     name: { type: String, required: true, trim: true },
     description: { type: String, default: null },
     required: { type: Boolean, default: true },
+  },
+  { _id: false },
+);
+
+const WorkflowDefinitionPromotionSchema = new mongoose.Schema<IWorkflowDefinitionPromotion>(
+  {
+    version: { type: String, required: true },
+    contentHash: { type: String, required: true },
+    promotedBy: { type: ObjectId, ref: 'User', required: true },
+    promotedAt: { type: Date, required: true },
+    sourceVersion: { type: String, default: null },
+    note: { type: String, default: null },
+    selfPromotion: { type: Boolean, required: true, default: false },
+    withdrawnAt: { type: Date, default: null },
+    withdrawnBy: { type: ObjectId, ref: 'User', default: null },
+    withdrawalReason: { type: String, default: null },
   },
   { _id: false },
 );
@@ -178,6 +222,7 @@ const WorkflowDefinitionSchema = new mongoose.Schema<IWorkflowDefinitionDocument
     required: true,
     default: 'restricted',
   },
+  promotion: { type: WorkflowDefinitionPromotionSchema, default: null },
   status: {
     type: String,
     enum: WORKFLOW_DEFINITION_STATUSES,
