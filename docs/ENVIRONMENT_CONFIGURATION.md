@@ -257,13 +257,15 @@ A workflow definition is built either `trusted` (module and catalog definitions,
 | `REACTORY_WORKFLOW_OUTBOUND_TIMEOUT_MS` | `30000` | `api_call`: the default and the maximum time for one call, DNS and redirects included. A step's own `timeout` can only lower it. |
 | `REACTORY_WORKFLOW_OUTBOUND_MAX_RESPONSE_BYTES` | `5242880` (5 MiB) | `api_call`: the largest response body accepted. A larger one fails the step. |
 | `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` | `2592000000` (30 days) | `delay`: the longest wait. A longer one fails the step; it is not shortened. |
-| `REACTORY_WORKFLOW_RESTRICTED_REGEX_TIMEOUT_MS` | `100` | `validation`: the longest one pattern test may run. A step's tests share a budget of ten times this value, and at least one second. |
+| `REACTORY_WORKFLOW_RESTRICTED_REGEX_TIMEOUT_MS` | `100` | `validation` patterns and `retryOnErrors` patterns (`/…/` entries of a step's or the workflow's `retryPolicy`): the longest one pattern test may run. A `validation` step's tests share a budget of ten times this value, and at least one second; so do the `retryOnErrors` tests made for one failed attempt. |
 
 A missing, non-numeric, zero or negative value means the default. Values are read when a step runs, so no restart is needed after a change.
 
 The loop limits for restricted runs are in section 7 (`REACTORY_WORKFLOW_RESTRICTED_MAX_WHILE_ITERATIONS`, `REACTORY_WORKFLOW_RESTRICTED_MAX_FOREACH_ITEMS`).
 
-Fixed limits, not configurable: at most 5 redirects per `api_call`; at most 5 retries and 60 seconds between retries for `api_call`; `validation` patterns of at most 1,000 characters, tested against values of at most 100,000 characters.
+Fixed limits, not configurable: at most 5 redirects per `api_call`; at most 5 retries and 60 seconds between retries for `api_call`; `validation` and `retryOnErrors` patterns of at most 1,000 characters, tested against values (for `retryOnErrors`, the step's error message) of at most 100,000 characters.
+
+When a `retryOnErrors` pattern reaches one of these limits, the retry filter cannot be evaluated: the failed attempt is not retried, and the step's final error says that the filter could not be evaluated within its limits. Saving a user-owned draft reports a `retryOnErrors` pattern over 1,000 characters (`USER_WORKFLOW_RETRY_PATTERN_TOO_LONG`), and such a draft cannot be published. Plain-text entries (no slashes) are a substring test and have no limit.
 
 ### Outbound requests (`api_call`)
 
