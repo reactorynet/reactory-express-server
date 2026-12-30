@@ -5,11 +5,16 @@
  * client, and platform roles (`runAccess.ts`, `RUN_CONTROL`); the resolvers'
  * role gate (ADMIN, WORKFLOW_ADMIN) still comes first.
  *
- * - `deleteWorkflowHistory(id)`: a run the caller may not control is answered
- *   exactly as an unknown one, and nothing is deleted.
+ * History is deleted only for a run that was loaded and that the caller may
+ * control; a run that cannot be loaded (unknown, or its read failed) is never
+ * deleted.
+ *
+ * - `deleteWorkflowHistory(id)`: a run the caller may not control, or that
+ *   cannot be loaded, is answered exactly as an unknown one, and nothing is
+ *   deleted.
  * - `deleteWorkflowHistoryBatch(ids)`: every id is checked; an id the caller
- *   may not control is not deleted and counts like an id that does not exist.
- *   The count is of what was deleted.
+ *   may not control, or that cannot be loaded, is left out and counts like an
+ *   id that does not exist. The count is of what was deleted.
  * - `clearWorkflowHistory(definitionId)`: only runs in the caller's list scope
  *   are deleted (`runListScope`: the caller's client, and only their own runs
  *   unless they see every run of the client), enforced in the query. A caller
@@ -82,10 +87,20 @@ export async function auditRunDeletion(
   }
 }
 
-/** Whether the caller may delete this run's history: a run that cannot be loaded is left to the lifecycle manager (it deletes nothing). */
+/**
+ * Whether the caller may delete this run's history: only a run that was
+ * loaded and that the caller may control. A run that cannot be loaded (it does
+ * not exist, or reading it failed) is never passed on to be deleted.
+ */
 async function mayDelete(runAccess: WorkflowRunAccess, lifecycleManager: any, instanceId: string): Promise<boolean> {
-  const run = await loadRun(lifecycleManager, instanceId);
-  return !run || runAccess.can(RUN_CONTROL, run);
+  let run: any = null;
+  try {
+    run = await loadRun(lifecycleManager, instanceId);
+  } catch {
+    run = null;
+  }
+  if (!run) return false;
+  return runAccess.can(RUN_CONTROL, run);
 }
 
 export async function deleteRunHistory(

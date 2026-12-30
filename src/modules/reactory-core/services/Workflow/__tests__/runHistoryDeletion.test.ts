@@ -64,7 +64,7 @@ describe('deleting run history', () => {
       expect(result).toMatchObject({ success: true, data: { deletedCount: 2 } });
       expect(ids()).toEqual(['run-private', 'run-shared']);
       expect(world.auditEvents(RUN_DELETE_AUDIT_ACTION)[0].metadata).toEqual({
-        operation: 'delete_batch', deletedCount: 2, instanceIds: ['run-open', 'run-locked', 'run-missing'],
+        operation: 'delete_batch', deletedCount: 2, instanceIds: ['run-open', 'run-locked'],
       });
     });
 
@@ -82,6 +82,52 @@ describe('deleting run history', () => {
       await world.serviceFor('user').deleteWorkflowHistoryBatch(['run-open', 'run-shared']);
       expect(ids()).toContain('run-shared');
       expect(world.auditEvents(RUN_DELETE_AUDIT_ACTION).map((event) => event.metadata.instanceIds)).toEqual([['run-open']]);
+    });
+  });
+
+  describe('a run that cannot be read', () => {
+    const lifecycle = () => world.runner.lifecycleManager as any;
+    const provider = () => lifecycle().persistence;
+
+    it.each([
+      ['its read answers nothing', () => jest.spyOn(lifecycle(), 'getWorkflowHistoryById').mockResolvedValue(null)],
+      ['its read throws', () => jest.spyOn(lifecycle(), 'getWorkflowHistoryById').mockRejectedValue(new Error('read failed'))],
+    ])('is never deleted when %s, alone or in a batch, and is answered as an unknown run', async (_label, breakRead) => {
+      const service = world.serviceFor('admin');
+      const unknownSingle = await service.deleteWorkflowHistory('run-missing');
+      const unknownBatch = await service.deleteWorkflowHistoryBatch(['run-missing']);
+      breakRead();
+      provider().deleteWorkflowInstance.mockClear();
+      provider().deleteWorkflowInstances.mockClear();
+
+      const single = await service.deleteWorkflowHistory('run-open');
+      const batch = await service.deleteWorkflowHistoryBatch(['run-open']);
+
+      expect(single).toEqual({ ...unknownSingle, message: unknownSingle.message.replace('run-missing', 'run-open') });
+      expect(batch).toEqual(unknownBatch);
+      expect(provider().deleteWorkflowInstance).not.toHaveBeenCalled();
+      expect(provider().deleteWorkflowInstances).not.toHaveBeenCalled();
+      expect(ids()).toContain('run-open');
+      expect(world.auditEvents(RUN_DELETE_AUDIT_ACTION)).toEqual([]);
+    });
+
+    it('leaves such an id out of a batch and deletes the rest', async () => {
+      const read = lifecycle().getWorkflowHistoryById.bind(lifecycle());
+      jest.spyOn(lifecycle(), 'getWorkflowHistoryById').mockImplementation(async (id: string) => (id === 'run-open' ? null : read(id)));
+      const result = await world.serviceFor('admin').deleteWorkflowHistoryBatch(['run-open', 'run-locked']);
+      expect(result).toMatchObject({ data: { deletedCount: 1 } });
+      expect(ids()).toContain('run-open');
+      expect(ids()).not.toContain('run-locked');
+      expect(world.auditEvents(RUN_DELETE_AUDIT_ACTION)[0].metadata.instanceIds).toEqual(['run-locked']);
+    });
+
+    it('uses a run this server holds in memory, under the same rule', async () => {
+      const memory = { id: 'run-open', workflowId: 'core.Open@1.0.0', tenantId: 'client-a', data: { __identity: { userId: world.users.user._id, partnerKey: 'client-a' } } };
+      jest.spyOn(lifecycle(), 'getWorkflowInstance').mockImplementation((id: string) => (id === 'run-open' ? memory : undefined));
+      await expect(world.serviceFor('adminB').deleteWorkflowHistory('run-open')).resolves.toMatchObject({ success: false });
+      expect(ids()).toContain('run-open');
+      await expect(world.serviceFor('admin').deleteWorkflowHistory('run-open')).resolves.toMatchObject({ success: true });
+      expect(ids()).not.toContain('run-open');
     });
   });
 

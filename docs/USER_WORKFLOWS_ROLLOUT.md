@@ -37,7 +37,7 @@ These apply as soon as the release is deployed, whether or not any client turns 
 | Runs whose user was deleted | Stop at their next step, terminated with a recorded reason. |
 | Identity of a running workflow | Read again at least every `WORKFLOW_CONTEXT_CACHE_TTL_MS` (five minutes), so role, membership and deletion changes reach running workflows within that time. |
 | Workflow tasks (approvals) | Read, completed, changed and deleted only by the task's user or a workflow administrator of the run's client. |
-| Deleting run history | Needs the same right as cancelling the run, within its client, behind the `ADMIN`/`WORKFLOW_ADMIN` gate. A run the caller may not control is answered as an unknown one. Clearing a workflow's history deletes only the runs of the caller's client, and never a run recorded without a client. |
+| Deleting run history | Needs the same right as cancelling the run, within its client, behind the `ADMIN`/`WORKFLOW_ADMIN` gate. Only a run that can be read and that the caller may control is deleted; any other is answered as an unknown one. Clearing a workflow's history deletes only the runs of the caller's client, and never a run recorded without a client. |
 
 ### Schedules
 
