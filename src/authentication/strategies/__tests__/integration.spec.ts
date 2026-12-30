@@ -135,14 +135,16 @@ describe('Authentication Strategies Integration', () => {
 
   describe('Strategy Types', () => {
     it('should have simple strategies that require no configuration', () => {
-      const simpleStrategies = ['anon', 'jwt'];
-      
-      simpleStrategies.forEach(strategyName => {
-        const provider = PassportProviders.find(p => p.name === strategyName);
-        expect(provider).toBeDefined();
-        // These strategies should not have configure functions
-        expect(provider?.configure).toBeUndefined();
-      });
+      const provider = PassportProviders.find(p => p.name === 'anon');
+      expect(provider).toBeDefined();
+      expect(provider?.configure).toBeUndefined();
+    });
+
+    it('should configure token renewal with the jwt strategy', () => {
+      const provider = PassportProviders.find(p => p.name === 'jwt');
+      const app = { post: jest.fn(), get: jest.fn() };
+      provider?.configure?.(app as any);
+      expect(app.post).toHaveBeenCalledWith('/auth/refresh', expect.any(Function), expect.any(Function));
     });
 
     it('should have OAuth strategies that require route configuration', () => {

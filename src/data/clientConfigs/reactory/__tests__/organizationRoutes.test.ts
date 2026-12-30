@@ -29,6 +29,12 @@
  * WP-2 (communicator) adds ONE path, `/communicator/templates`, for the email
  * template editor. It is in this pinned list on purpose: the guard exists so a
  * route appears or disappears only when someone decides it should.
+ *
+ * `/environment` is the administrators' page for environment variables.
+ *
+ * Chrome Browser Bridge adds TWO paths, `/reactor/chrome` (the pairing / device
+ * overview) and `/reactor/chrome/:sessionId` (one session). Both are pinned in
+ * the list below on purpose, with roles ADMIN / DEVELOPER / CHROME_USER.
  */
 
 import routes from '../routes';
@@ -418,6 +424,12 @@ const MANAGE_BASE = '/organizations/manage';
  * that needle — it only adds `componentProps`. If a later change genuinely adds
  * or removes a route, update this array in the same commit and say so in the PR;
  * a failure here means the desired-state seed drifted silently.
+ *
+ * P0-09 (LMS Readiness) adds ONE path —
+ * `/library/:category?/:subcategory?/?search=:searchTerm?` for
+ * `library-category-home` -> `kb.LibraryHome@1.0.0`, mirrored from the booktutor
+ * client config. The regression guard for it is
+ * ./knowledgeBaseLibraryRoute.test.ts.
  */
 const EXPECTED_PATHS_AT_BASE = [
   '/',
@@ -429,6 +441,8 @@ const EXPECTED_PATHS_AT_BASE = [
   '/admin/ai/usage',
   '/admin/ai/usage/:userId',
   '/applications/:applicationId',
+  '/artifacts',
+  '/artifacts/:slug',
   '/blog/:blog_slug',
   '/communicator/templates',
   '/content',
@@ -437,11 +451,13 @@ const EXPECTED_PATHS_AT_BASE = [
   '/data/sql-editor/*',
   '/docs/',
   '/docs/:slug',
+  '/environment',
   '/forgot',
   '/forms/*',
   '/forms/:formId',
   '/forms/:formId/:mode',
   '/forms/:formId/:mode/:id/*',
+  '/library/:category?/:subcategory?/?search=:searchTerm?',
   '/login',
   '/logout',
   '/my/comments',
@@ -455,6 +471,8 @@ const EXPECTED_PATHS_AT_BASE = [
   '/reactor/ai/models',
   '/reactor/ai/providers',
   '/reactor/chat/*',
+  '/reactor/chrome',
+  '/reactor/chrome/:sessionId',
   '/reactor/graph/:projectId?/:nodeId?',
   '/reactor/project/:id',
   '/reactor/projects',

@@ -6,6 +6,7 @@ import passport from 'passport';
 import logger from '@reactory/server-core/logging';
 import AuthTelemetry from '../telemetry';
 import { beginTenantOAuth, completeTenantOAuth, isCallbackFailure } from '../tenantOAuth';
+import { loginFailureUrl, providerFailureReason } from '../loginFailure';
 
 const { 
   GOOGLE_CLIENT_ID = 'GOOGLE_CLIENT_ID',
@@ -171,7 +172,7 @@ export const useGoogleRoutes = (app: Application) => {
         AuthTelemetry.recordCSRFValidation('google', true);
 
         const { partner, strategyName } = resolved;
-        const failureRedirectUrl = `${partner.siteUrl}/auth/google/failure`;
+        const failureRedirectUrl = loginFailureUrl(partner.siteUrl, 'google', providerFailureReason(req));
 
         const onCompletion = (err: any, user: { token: string } | false) => {
           if (err) {

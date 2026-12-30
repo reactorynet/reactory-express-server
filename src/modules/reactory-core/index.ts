@@ -10,6 +10,7 @@ import routes from './routes';
 import translations from './data/translations';
 import Reactory from '@reactorynet/reactory-core';
 import middleware from './middleware';
+import env from './env';
 
 const ReactoryCoreModule: Reactory.Server.IReactoryModule = {
   id: 'reactory-core',
@@ -18,6 +19,7 @@ const ReactoryCoreModule: Reactory.Server.IReactoryModule = {
   name: 'ReactoryServer',
   dependencies: [],
   priority: 0,
+  env,
   graphDefinitions: {
     Resolvers: coreResolvers,
     Types: [...coreTypes],

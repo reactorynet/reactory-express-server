@@ -41,6 +41,15 @@ import type { WorkflowTrustTier } from '../types/StepTrust';
 import { StepCreationParams } from '../types/WorkflowDefinition';
 import { StepControlDirective, StepExecutionResult } from '../steps/interfaces/IYamlStep';
 import { stampLastActivity } from '../../termination/TerminationReason';
+import {
+  computeRetryDelay,
+  describeRetryPolicy,
+  hasAttemptsLeft,
+  isRetryableError,
+  resolveRetryPolicy,
+  RetryPolicyInput,
+} from './RetryPolicy';
+
 
 /**
  * The serializable workflow-instance state (TData) for engine-run YAML
@@ -418,10 +427,16 @@ export class FinalizeStepBody extends StepBody {
 /** workflow-es numeric statuses for terminal detection. */
 const ENGINE_STATUS_COMPLETE = 2;
 const ENGINE_STATUS_TERMINATED = 3;
+/**
+ * Retries exhausted. This is where a failing YAML step now ends (the final failure
+ * dead-letters the instance), so it must count as terminal and failed. Without it,
+ * the sweeper never closed the instance log of a dead-lettered run.
+ */
+const ENGINE_STATUS_DEAD_LETTERED = 4;
 
 /**
  * Finalize the instance log manager IFF the engine instance has reached a
- * terminal state (Complete or Terminated). Used by the WorkflowRunner's
+ * terminal state (Complete, Terminated or DeadLettered). Used by the WorkflowRunner's
  * out-of-graph sweeper so the manager is closed even when a step fails and the
  * workflow terminates (the happy path is closed in-graph by FinalizeStepBody).
  *
@@ -440,8 +455,12 @@ export async function finalizeInstanceIfTerminal(
   } catch {
     return false; // not persisted yet / transient — keep watching
   }
-  if (status === ENGINE_STATUS_COMPLETE || status === ENGINE_STATUS_TERMINATED) {
-    const failed = status === ENGINE_STATUS_TERMINATED;
+  if (
+    status === ENGINE_STATUS_COMPLETE ||
+    status === ENGINE_STATUS_TERMINATED ||
+    status === ENGINE_STATUS_DEAD_LETTERED
+  ) {
+    const failed = status !== ENGINE_STATUS_COMPLETE;
     await closeInstanceManager(
       instanceId,
       failed
@@ -470,6 +489,60 @@ export class YamlStepBody extends StepBody {
   public tier?: WorkflowTrustTier;
   /** Owner of a user-owned definition, bound by the builder (never from instance data). */
   public definitionOwner?: IDefinitionOwner | null;
+  /** Workflow-level `metadata.retryPolicy`, injected at build time. Steps inherit it field by field. */
+  public workflowRetryPolicy?: RetryPolicyInput;
+
+  /**
+   * Apply the step's retry policy to a failed attempt.
+   *
+   * Retries are scheduled HERE, not by the engine: the step sleeps its own pointer
+   * for the backoff delay and re-runs. The attempt count travels in that pointer's
+   * persistence data (`__retry`), so it is per instance, survives a restart, and
+   * never touches the step definition that all instances share. The engine only
+   * sees the FINAL failure: the builder registers leaves with a retry budget of 0,
+   * so that throw dead-letters the instance at once with this message as the
+   * recorded reason. Inside a saga the leaf has no engine error behaviour, so the
+   * final throw runs the compensation instead.
+   *
+   * A failure is final when the attempt budget is spent or when `retryOnErrors`
+   * rules the error out.
+   *
+   * The caller passes a message that is already redacted, and the redacting
+   * logger: the message is logged, persisted in the pointer (`__retry.lastError`)
+   * and thrown to the engine, and none of those may carry a resolved secret.
+   */
+  private handleFailure(
+    context: StepExecutionContext,
+    def: any,
+    message: string,
+    logger: { warn: (m: string) => void; error: (m: string) => void },
+    thrownPrefix: string,
+  ): Promise<ExecutionResult> {
+    const policy = resolveRetryPolicy(def.retryPolicy, this.workflowRetryPolicy);
+    const persisted = ((context as any).persistenceData || {}) as Record<string, any>;
+    const previous = persisted.__retry && typeof persisted.__retry.attempt === 'number' ? persisted.__retry.attempt : 0;
+    const attempt = previous + 1;
+    const retryable = isRetryableError(policy, message);
+    const label = `Step "${def.id}" (${def.type}) attempt ${attempt} of ${policy.maxAttempts}`;
+
+    if (retryable && hasAttemptsLeft(policy, attempt)) {
+      const delay = computeRetryDelay(policy, attempt);
+      logger.warn(`${label} failed: ${message} — retrying in ${delay}ms (${describeRetryPolicy(policy)})`);
+      return ExecutionResult.sleep(new Date(Date.now() + delay), {
+        ...persisted,
+        __stepId: def.id,
+        __retry: { attempt, lastError: message, at: new Date().toISOString() },
+      });
+    }
+
+    const why = !retryable
+      ? `not retried: the error matches none of retryOnErrors [${policy.retryOnErrors.join(', ')}]`
+      : policy.maxAttempts <= 1
+        ? 'no retries configured'
+        : `all ${policy.maxAttempts} attempts failed`;
+    logger.error(`${label} failed: ${message} — ${why}; the workflow stops here`);
+    throw new Error(`${thrownPrefix}${message} (${why})`);
+  }
 
   public async run(context: StepExecutionContext): Promise<ExecutionResult> {
     // LAST-ACTIVITY HEARTBEAT.
@@ -671,9 +744,14 @@ export class YamlStepBody extends StepBody {
           stepLogger.debug(
             `Step "${def.id}" (${def.type}) sleeping until ${until.toISOString()}`,
           );
+          // Carry the retry counter across a poll-style sleep: the engine replaces
+          // persistenceData on every result, and a step that fails between two
+          // sleeps must keep counting toward the same attempt budget.
+          const retryState = ((context as any).persistenceData || {}).__retry;
           return ExecutionResult.sleep(until, {
             ...(control.persist || {}),
             __stepId: def.id,
+            ...(retryState ? { __retry: retryState } : {}),
           });
         }
       }
@@ -683,29 +761,35 @@ export class YamlStepBody extends StepBody {
         data.__errors = data.__errors || [];
         data.__errors.push({ stepId: def.id, message });
 
-        // continueOnError: record + log a warning and proceed; otherwise log the
-        // error and throw so the engine's error handling (retry / suspend /
-        // terminate / compensate) takes over.
+        // continueOnError: record + log a warning and proceed; otherwise hand the
+        // failure to handleFailure, which either sleeps and retries under the step's
+        // retry policy or throws the final failure for the engine to act on.
         if (def.continueOnError === true) {
           stepLogger.warn(`Step "${def.id}" (${def.type}) failed (continueOnError): ${message}`);
           return ExecutionResult.next();
         }
-        stepLogger.error(`Step "${def.id}" (${def.type}) failed: ${message}`);
-        throw new Error(`${thrownPrefix}${message}`);
+        return await this.handleFailure(context, def, message, stepLogger, thrownPrefix);
       }
 
       return ExecutionResult.next();
     } catch (err) {
-      // Catch-all so setup/timeout/unexpected exceptions are logged to the
-      // instance log too. Skip the !result.success path (already logged above).
+      // Catch-all for setup/timeout/unexpected exceptions, which are retried under
+      // the same policy as a failed result. The final failure thrown by handleFailure
+      // carries the marker prefix, so it passes straight through.
+      //
+      // The message is redacted before anything else uses it, and what is rethrown
+      // is redacted too: the engine records and logs what is thrown, never a value.
       const msg = redactor.redactString(err instanceof Error ? err.message : String(err));
-      if (!msg.startsWith(thrownPrefix)) {
-        data.__errors = data.__errors || [];
-        data.__errors.push({ stepId: def.id, message: msg });
-        stepLogger.error(`Step "${def.id}" (${def.type}) error: ${msg}`);
+      if (msg.startsWith(thrownPrefix)) throw redactor.redactError(err);
+
+      data.__errors = data.__errors || [];
+      data.__errors.push({ stepId: def.id, message: msg });
+      if (def.continueOnError === true) {
+        // Same contract as a failed result: record, warn, carry on.
+        stepLogger.warn(`Step "${def.id}" (${def.type}) error (continueOnError): ${msg}`);
+        return ExecutionResult.next();
       }
-      // The engine records and logs what is thrown: never a value.
-      throw redactor.redactError(err);
+      return this.handleFailure(context, def, msg, stepLogger, thrownPrefix);
     } finally {
       // Anything the step wrote into TData by reference (variables, its own
       // keys) loses every resolved value before the engine persists it.

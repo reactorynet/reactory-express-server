@@ -28,6 +28,25 @@ yarn typecheck:update-baseline # rewrite typecheck-baseline.json
 yarn typecheck:full            # plain `tsc --noEmit`, every error, no gate
 ```
 
+## Types in classes with decorators (Bun)
+
+The gate also runs tsc with `--isolatedModules --module esnext`, to catch code that
+starts on Node and not on Bun (`bin/start.sh reactory local --bun`).
+
+Bun compiles one file at a time, so it cannot tell that an imported name is only a
+type. When a class with decorators uses the name in a method signature, the import
+stays in the compiled code, and the server stops at startup with
+`SyntaxError: Export named 'X' not found in module ...`. Babel drops such an import,
+so Node never shows it. tsc reports it as `TS1272`. Import the type as a type:
+
+```ts
+import { ENVIRONMENT_SERVICE_ID } from '../../services/ReactoryEnvironmentService';
+import type { IEnvironmentVariableQuery } from '../../services/ReactoryEnvironmentService';
+```
+
+CI checks out the server alone. Run `yarn typecheck` in a checkout that has your
+module to check the module too.
+
 ## "Not checked" — absent modules
 
 A Reactory backend is any combination of modules, and each module under

@@ -285,6 +285,15 @@ class ReactoryFileImportPackageManager implements Reactory.IReactoryImportPackag
         $files.push(files[x]);
       } else {
         const file = await this.fileService.getFileModel(file_id);
+        // getFileModel answers null when the caller may not read the file —
+        // not ADMIN, not the owner/uploader, not public/published — as well as
+        // for an id that does not resolve.
+        if (!file) {
+          return {
+            success: false,
+            message: `File not found: ${file_id}`
+          }
+        }
         if(file.exists() === true) {
           //file might not be on disk
           fs.unlinkSync(file.getServerFilename());          

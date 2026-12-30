@@ -4,6 +4,7 @@ import {
   useReactoryLocalRoutes,
 } from './LocalStrategy';
 import { default as JwtStrategy } from './JWTStrategy';
+import { useTokenRefreshRoute } from './refresh';
 import { default as GoogleStrategy, useGoogleRoutes } from './google/GoogleStrategy';
 import { default as FacebookStrategy, useFacebookRoutes } from './facebook/FacebookStrategy';
 import { default as GithubStrategy, useGithubRoutes } from './github/GithubStrategy';
@@ -27,6 +28,8 @@ const PassportProviders: Reactory.Server.ReactoryPassportProviders = [
   {
     name: 'jwt',
     strategy: JwtStrategy,
+    // POST /auth/refresh: renew a still-valid token (see ./refresh)
+    configure: useTokenRefreshRoute,
   },
   {
     name: 'google',

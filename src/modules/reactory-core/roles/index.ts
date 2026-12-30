@@ -16,6 +16,10 @@ import Reactory from '@reactorynet/reactory-core';
  * reflects the modules that are actually loaded rather than a hand-maintained
  * list that can drift.
  *
+ * Some roles are named by an administrator in data instead, such as one that limits an AI
+ * provider. A module that keeps such roles registers a source ({@link registerRoleSource}),
+ * and {@link resolveRoleCatalogue} adds what it reports.
+ *
  * Two role sets are provided by the platform itself and are therefore always
  * available regardless of which modules are loaded:
  *
@@ -72,7 +76,36 @@ export interface IReactoryRoleCatalogue {
   systemRoles: string[];
   /** Module role groups, core module first, then by priority and name. */
   modules: IReactoryRoleGroup[];
+  /**
+   * Roles that come from the server's data rather than a module's code, e.g. one an
+   * administrator set on an AI provider. Also in `roles`, and in their own groups.
+   */
+  accessRoles: string[];
 }
+
+/**
+ * Where roles come from when an administrator defines them in data. A module registers one
+ * at load; the catalogue asks it for its roles whenever the catalogue is read.
+ */
+export interface IReactoryRoleSource {
+  /** Stable identifier; registering the same id again replaces the source. */
+  id: string;
+  nameSpace: string;
+  name: string;
+  version: string;
+  description?: string;
+  roles: (context: Reactory.Server.IReactoryContext) => Promise<string[]> | string[];
+}
+
+const roleSources = new Map<string, IReactoryRoleSource>();
+
+export const registerRoleSource = (source: IReactoryRoleSource): void => {
+  roleSources.set(source.id, source);
+};
+
+export const unregisterRoleSource = (id: string): void => {
+  roleSources.delete(id);
+};
 
 const normaliseRole = (role: unknown): string | null => {
   if (typeof role !== 'string') return null;
@@ -159,6 +192,54 @@ export const buildRoleCatalogue = (
     platformRoles: [...platformRoles].sort((a, b) => a.localeCompare(b)),
     systemRoles: [...systemRoles].sort((a, b) => a.localeCompare(b)),
     modules: groups,
+    accessRoles: [],
+  };
+};
+
+/**
+ * The role catalogue with the roles that come from data: what the modules declare, plus what
+ * each registered source reports. A role a module already declares is not repeated.
+ *
+ * A source that fails is logged and skipped. Its roles are then missing from the catalogue,
+ * which an administrator can retry, rather than no catalogue at all.
+ */
+export const resolveRoleCatalogue = async (
+  context: Reactory.Server.IReactoryContext,
+): Promise<IReactoryRoleCatalogue> => {
+  const catalogue = buildRoleCatalogue(context?.modules);
+  const known = new Set<string>(catalogue.roles);
+  const accessRoles: string[] = [];
+  const groups: IReactoryRoleGroup[] = [];
+
+  for (const source of roleSources.values()) {
+    let provided: string[] = [];
+    try {
+      provided = normaliseRoleList(await source.roles(context));
+    } catch (error) {
+      context?.warn?.(`Role source ${source.id} failed; its roles are not in the catalogue: ${(error as Error)?.message}`);
+      continue;
+    }
+    const added = provided.filter((role) => !known.has(role));
+    if (added.length === 0) continue;
+    added.forEach((role) => known.add(role));
+    accessRoles.push(...added);
+    groups.push({
+      id: source.id,
+      nameSpace: source.nameSpace,
+      name: source.name,
+      version: source.version,
+      description: source.description,
+      priority: 1000,
+      isCore: false,
+      roles: added,
+    });
+  }
+
+  return {
+    ...catalogue,
+    roles: Array.from(known).sort((a, b) => a.localeCompare(b)),
+    modules: [...catalogue.modules, ...groups],
+    accessRoles: accessRoles.sort((a, b) => a.localeCompare(b)),
   };
 };
 

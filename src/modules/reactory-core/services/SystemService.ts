@@ -6,7 +6,9 @@ import { queryGraph as execql, mutateGraph as execml } from '@reactory/server-co
 import { map } from 'lodash';
 import { ComponentFQN, FQN2ID } from '@reactory/server-core/utils/string';
 import { ThemeService } from './ThemeService';
-import { buildRoleCatalogue, findUnknownRoles, normaliseRoles } from '../roles';
+import { findUnknownRoles, normaliseRoles, resolveRoleCatalogue } from '../roles';
+import { RUNTIME_ROUTE_ORIGIN } from '../types/Artifact';
+import { invalidateValidatedClient } from '@reactory/server-core/express/middleware/validatedClientCache';
 
 
 interface IModuleValidationResult {
@@ -15,6 +17,27 @@ interface IModuleValidationResult {
   errors: string[];
   warnings: string[];
 }
+
+/** A route added while the server runs. See `SystemService.upsertRuntimeRoute`. */
+export interface IRuntimeRoute {
+  key: string;
+  path: string;
+  title?: string;
+  componentFqn: string;
+  componentProps?: Record<string, unknown>;
+  roles?: string[];
+  public?: boolean;
+  header?: Record<string, unknown>;
+  footer?: Record<string, unknown>;
+}
+
+const ROUTE_KEY = /^[A-Za-z][\w-]*$/;
+const ROUTE_PATH = /^(?:\/:?[A-Za-z0-9][\w-]*)+$/;
+
+/** Two paths that match the same addresses have the same shape. */
+const routeShape = (path: string): string =>
+  (path || '').replace(/\/+$/, '').replace(/:[^/]+/g, ':').toLowerCase() || '/';
+
 class SystemService implements Reactory.Service.IReactorySystemService {
 
   props: Reactory.Service.IReactoryServiceProps;
@@ -304,6 +327,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     (client as any).routes = routes;
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -330,6 +354,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     (client as any).routes = routes;
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -345,7 +370,99 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     );
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
+  }
+
+  /**
+   * Adds one route to an application, or replaces the runtime route that has the
+   * same key. Other routes stay as they are, and the route survives a restart.
+   *
+   * A route that comes from the application's configuration cannot be changed
+   * here: the next restart would put the configured one back.
+   */
+  async upsertRuntimeRoute(clientId: string, route: IRuntimeRoute): Promise<Reactory.Models.TReactoryClient> {
+    if (!route?.key || !ROUTE_KEY.test(route.key)) {
+      throw new Error('A route key starts with a letter and holds only letters, digits, "-" and "_".');
+    }
+    if (!route.path || !ROUTE_PATH.test(route.path)) {
+      throw new Error(`"${route.path}" is not a valid route path. Use a path such as "/reports/sales" or "/reports/:id".`);
+    }
+    if (!route.componentFqn) throw new Error('A route needs a componentFqn.');
+
+    const client: any = await ReactoryClient.findById(clientId).exec();
+    if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+
+    const routes: any[] = (client.routes || []).map((existing: any) =>
+      (typeof existing.toObject === 'function' ? existing.toObject() : existing));
+    const sameKey = routes.find((existing) => existing.key === route.key);
+    if (sameKey && sameKey.origin !== RUNTIME_ROUTE_ORIGIN) {
+      throw new Error(`Route "${route.key}" is part of the application's configuration and cannot be replaced.`);
+    }
+    const samePath = routes.find((existing) =>
+      existing.key !== route.key && routeShape(existing.path) === routeShape(route.path));
+    if (samePath) {
+      throw new Error(`The path "${route.path}" is already used by route "${samePath.key || samePath.path}".`);
+    }
+
+    const next = { id: route.key, exact: true, public: false, roles: ['USER'], ...route, origin: RUNTIME_ROUTE_ORIGIN };
+    client.routes = sameKey
+      ? routes.map((existing) => (existing.key === route.key ? next : existing))
+      : [...routes, next];
+    client.markModified('routes');
+    await client.save();
+    this.refreshPartnerRoutes(client);
+    this.forgetCachedApplication(clientId, client);
+    return client;
+  }
+
+  /** Removes a route that was added with `upsertRuntimeRoute`. */
+  async removeRuntimeRoute(clientId: string, key: string): Promise<boolean> {
+    const client: any = await ReactoryClient.findById(clientId).exec();
+    if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+
+    const route = (client.routes || []).find((existing: any) => existing.key === key);
+    if (!route) return false;
+    if (route.origin !== RUNTIME_ROUTE_ORIGIN) {
+      throw new Error(`Route "${key}" is part of the application's configuration and cannot be removed.`);
+    }
+    client.routes = client.routes.filter((existing: any) => existing.key !== key);
+    client.markModified('routes');
+    await client.save();
+    this.refreshPartnerRoutes(client);
+    this.forgetCachedApplication(clientId, client);
+    return true;
+  }
+
+  /**
+   * The client middleware keeps an application's record for five minutes.
+   * `forgetCachedApplication` drops it for the next request; this updates the
+   * copy that the current request already holds. Other server processes
+   * follow when their copy expires.
+   *
+   * The routes are already stored, so they must not count as a change to this
+   * copy. Other code saves it, for example to add a setting, and saving these
+   * routes with it would fail on the version of the document.
+   */
+  private refreshPartnerRoutes(client: any): void {
+    const partner: any = this.context?.partner;
+    if (!partner || String(partner._id) !== String(client._id)) return;
+    partner.routes = client.routes;
+    if (typeof partner.unmarkModified === 'function') partner.unmarkModified('routes');
+  }
+
+  /**
+   * Drops this application from the client middleware's cache once a change
+   * to it is stored, so the next request loads the stored application and
+   * answers with the change. The credential is checked again on that request.
+   * Other applications keep their entries.
+   *
+   * This reaches only this server process. Others follow when their copy
+   * expires, after five minutes at most.
+   */
+  private forgetCachedApplication(clientId: string, client?: unknown): void {
+    const key = (client as { key?: unknown } | null | undefined)?.key;
+    invalidateValidatedClient({ id: clientId, key: typeof key === 'string' ? key : undefined });
   }
 
   async reorderRoutes(clientId: string, routeIds: string[]): Promise<Reactory.Models.TReactoryClient> {
@@ -376,6 +493,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     (client as any).routes = reordered;
     (client as any).markModified('routes');
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -399,6 +517,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { $set: { menus: menuIds } },
       { new: true },
     ).exec();
+    this.forgetCachedApplication(clientId, updated);
     return updated!;
   }
 
@@ -416,7 +535,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
    */
   async updateApplicationRoles(clientId: string, roles: string[]): Promise<Reactory.Models.TReactoryClient> {
     const requested = normaliseRoles(roles);
-    const catalogue = buildRoleCatalogue(this.context?.modules);
+    const catalogue = await resolveRoleCatalogue(this.context);
     const unknownRoles = findUnknownRoles(requested, catalogue);
 
     if (unknownRoles.length > 0) {
@@ -437,6 +556,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { new: true },
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -447,6 +567,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { new: true },
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -457,6 +578,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       { new: true },
     ).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -471,6 +593,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
     flags[index] = { ...flags[index].toObject?.() ?? flags[index], ...(featureFlag as any) };
     (client as any).featureFlags = flags;
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -482,6 +605,7 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       (f: any) => f.feature !== feature,
     );
     await (client as any).save();
+    this.forgetCachedApplication(clientId, client);
     return client;
   }
 
@@ -501,15 +625,19 @@ class SystemService implements Reactory.Service.IReactorySystemService {
 
     // `requireExisting: false` preserves the historical contract: the pointer
     // was stored verbatim, without checking the client's theme list.
-    return this.themeService()
+    const updated = await this.themeService()
       .setActiveTheme(client as any, themeName, undefined, { requireExisting: false });
+    this.forgetCachedApplication(clientId, client);
+    return updated;
   }
 
   async saveTheme(clientId: string, theme: any): Promise<Reactory.Models.TReactoryClient> {
     const client = await ReactoryClient.findById(clientId).exec();
     if (!client) throw new Error(`ReactoryClient ${clientId} not found`);
 
-    return this.themeService().saveTheme(client as any, theme);
+    const updated = await this.themeService().saveTheme(client as any, theme);
+    this.forgetCachedApplication(clientId, client);
+    return updated;
   }
 
   async deleteTheme(clientId: string, themeName: string): Promise<Reactory.Models.TReactoryClient> {
@@ -518,7 +646,9 @@ class SystemService implements Reactory.Service.IReactorySystemService {
 
     // Clients historically fell back to the default theme name rather than a
     // null pointer when the last theme was removed.
-    return this.themeService().deleteTheme(client as any, themeName, { emptyFallback: 'reactory' });
+    const updated = await this.themeService().deleteTheme(client as any, themeName, { emptyFallback: 'reactory' });
+    this.forgetCachedApplication(clientId, client);
+    return updated;
   }
 
   async publishThemeCss(themeName: string, cssContent: string, clientId?: string): Promise<boolean> {
@@ -535,7 +665,9 @@ class SystemService implements Reactory.Service.IReactorySystemService {
       }
     }
 
-    return this.themeService().publishThemeCss(themeName, cssContent, holder);
+    const published = await this.themeService().publishThemeCss(themeName, cssContent, holder);
+    if (holder) this.forgetCachedApplication(clientId, holder);
+    return published;
   }
 
   async getThemeCss(themeName: string): Promise<string> {

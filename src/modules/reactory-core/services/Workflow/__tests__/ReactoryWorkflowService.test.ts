@@ -1803,6 +1803,39 @@ describe('ReactoryWorkflowService', () => {
       // It should instead contain a proper YAML mapping key
       expect(rawYaml).toMatch(/url:/);
     });
+
+    it('keeps a step retryPolicy (native object or JSON string) when saving', async () => {
+      // retryPolicy used to be missing from the step whitelist, so every save dropped it
+      // and the step fell back to the engine default of 4 attempts 60 s apart.
+      await service.saveWorkflowDefinition({
+        nameSpace: 'test',
+        name: 'TestWF',
+        version: '1.0.0',
+        steps: [
+          { id: 'native', type: 'cli_command', retryPolicy: { maxAttempts: 1, initialDelay: 100 }, config: { command: 'true' } } as any,
+          { id: 'stringified', type: 'cli_command', retryPolicy: JSON.stringify({ maxAttempts: 2, backoffStrategy: 'linear' }) as any, config: { command: 'true' } } as any,
+          { id: 'none', type: 'cli_command', config: { command: 'true' } },
+        ],
+      });
+
+      const written = yaml.load(fs.readFileSync(yamlFilePath(tmpDir), 'utf8')) as any;
+      const byId = Object.fromEntries(written.steps.map((s: any) => [s.id, s]));
+      expect(byId.native.retryPolicy).toEqual({ maxAttempts: 1, initialDelay: 100 });
+      expect(byId.stringified.retryPolicy).toEqual({ maxAttempts: 2, backoffStrategy: 'linear' });
+      expect(byId.none.retryPolicy).toBeUndefined();
+    });
+
+    it('keeps a step retryPolicy when re-saving over an existing file', async () => {
+      const def = {
+        nameSpace: 'test', name: 'TestWF', version: '1.0.0',
+        steps: [{ id: 'gate', type: 'cli_command', retryPolicy: { maxAttempts: 1 }, config: { command: 'true' } } as any],
+      };
+      await service.saveWorkflowDefinition(def);
+      await service.saveWorkflowDefinition(def); // merge path: existing file, existing step node
+
+      const written = yaml.load(fs.readFileSync(yamlFilePath(tmpDir), 'utf8')) as any;
+      expect(written.steps[0].retryPolicy).toEqual({ maxAttempts: 1 });
+    });
   });
 
   // ─── REACTORY-302016408: wait_event must not declare `timeout` ─────────────

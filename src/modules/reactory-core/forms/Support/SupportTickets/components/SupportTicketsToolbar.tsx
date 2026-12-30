@@ -1,4 +1,5 @@
 import Reactory from '@reactorynet/reactory-core';
+import { canonicalSupportTicketStatus } from '../../shared/ticketStatus';
 
 interface QuickFilterDefinition {
   id: string;
@@ -85,12 +86,18 @@ interface SupportTicketsToolbarProps {
 }
 
 /**
- * Open tickets span several status values. The persistence layer stores
- * snake_case (`in_progress`) while this toolbar historically used kebab-case
- * (`in-progress`); both forms are included so the badge count and the outgoing
- * filter match regardless of which convention produced the stored value.
+ * "Open" in the quick-filter chip is the product's explicit active-work set.
+ * The route's *default* is broader: every non-closed status (see
+ * `shared/ticketStatus`), which is why the default list can contain pending,
+ * on-hold, blocked and resolved tickets that this chip does not count.
+ *
+ * Both spellings of `in_progress` are emitted because persistence has used
+ * kebab-case and snake_case; the service expands either form via
+ * `enumVariants`. The badge counts the same canonical set the chip filters so
+ * the number always matches the rows a click returns.
  */
 const OPEN_STATUS_VALUES = ['new', 'open', 'in-progress', 'in_progress'];
+const OPEN_STATUS_CANONICAL = new Set(OPEN_STATUS_VALUES.map(canonicalSupportTicketStatus));
 
 /**
  * Custom toolbar for Support Tickets with Quick Filters, Search, Advanced Filters, and Bulk Actions
@@ -158,7 +165,7 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
     return {
       myTickets: data?.data?.filter((t: Partial<Reactory.Models.IReactorySupportTicket>) => t.assignedTo?.id === userId).length || 0,
       unassigned: data?.data?.filter((t: Partial<Reactory.Models.IReactorySupportTicket>) => !t.assignedTo).length || 0,
-      open: data?.data?.filter(t => OPEN_STATUS_VALUES.includes(t.status || '')).length || 0,
+      open: data?.data?.filter(t => OPEN_STATUS_CANONICAL.has(canonicalSupportTicketStatus(t.status))).length || 0,
       urgent: data?.data?.filter((t: Partial<Reactory.Models.IReactorySupportTicket>) => ['critical', 'high'].includes(t.priority || '')).length || 0,
       overdue: data?.data?.filter((t: Partial<Reactory.Models.IReactorySupportTicket>) => t.isOverdue).length || 0,
       resolvedToday: data?.data?.filter((t: Partial<Reactory.Models.IReactorySupportTicket>) => {
@@ -267,6 +274,8 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
         { label: 'Resolved', value: 'resolved' },
         { label: 'Closed', value: 'closed' },
         { label: 'On Hold', value: 'on-hold' },
+        { label: 'Pending', value: 'pending' },
+        { label: 'Blocked', value: 'blocked' },
       ],
     },
     {
@@ -345,7 +354,15 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
     } else {
       params.delete('search');
     }
-    const { searchString: _ignore, ...restFilters } = filterObj || {};
+    // `statusNot`/`excludeClosed` are route-default markers, not user selections.
+    // Keep them out of the URL so the default view stays a clean /support/open
+    // and the URL remains a faithful record of what the user explicitly chose.
+    const {
+      searchString: _ignore,
+      statusNot: _statusNot,
+      excludeClosed: _excludeClosed,
+      ...restFilters
+    } = filterObj || {};
     if (Object.keys(restFilters).length > 0) {
       params.set('filters', encodeURIComponent(JSON.stringify(restFilters)));
     } else {
@@ -366,11 +383,28 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
       const currentSearch = queryVariables?.filter?.searchString || '';
       const currentFilter = queryVariables?.filter || {};
       
-      // Compare if URL search or any filter actually differs
+      // Compare the *persisted* filter state. `searchString` is stored under the
+      // separate `search` URL key, and `statusNot`/`excludeClosed` are route
+      // defaults that are deliberately never written to the URL, so none of
+      // them may participate in this comparison. Leaving the default marker in
+      // `currentFilter` while it is absent from `urlFilter` made every render
+      // look like a filter change and re-ran the query forever. Use the union of
+      // keys so removing the last user filter (back from `?filters=...` to a
+      // clean URL) is detected, not just added/changed values.
       let hasFilterDiff = false;
-      const urlFilterKeys = Object.keys(urlFilter);
-      for (const k of urlFilterKeys) {
-        if (JSON.stringify(urlFilter[k]) !== JSON.stringify(currentFilter[k])) {
+      const ignoredFilterKeys = new Set(['searchString', 'statusNot', 'excludeClosed']);
+      const urlPersistedFilter: any = { ...(urlFilter || {}) };
+      const currentPersistedFilter: any = { ...(currentFilter || {}) };
+      ignoredFilterKeys.forEach((key) => {
+        delete urlPersistedFilter[key];
+        delete currentPersistedFilter[key];
+      });
+      const filterKeys = new Set([
+        ...Object.keys(urlPersistedFilter),
+        ...Object.keys(currentPersistedFilter),
+      ]);
+      for (const k of filterKeys) {
+        if (JSON.stringify(urlPersistedFilter[k]) !== JSON.stringify(currentPersistedFilter[k])) {
           hasFilterDiff = true;
           break;
         }
@@ -378,13 +412,22 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
 
       const needsUpdate = urlSearch !== currentSearch || hasFilterDiff;
       if (needsUpdate) {
+        // Rebuild from the URL, not from the previous query state. Spreading
+        // `queryVariables.filter` here re-introduced filters the user had just
+        // removed (e.g. going back from `?filters={status:closed}` to a clean
+        // URL kept `status: ['closed']`), which also made this effect fire on
+        // every render. The URL is the source of truth; the non-closed default
+        // is re-applied only when the URL carries no explicit status.
+        const nextFilter: any = {
+          ...urlFilter,
+          searchString: urlSearch,
+        };
+        if (!(Array.isArray(nextFilter.status) && nextFilter.status.length > 0)) {
+          nextFilter.excludeClosed = true;
+        }
         onQueryChange('supportTickets', {
           ...queryVariables,
-          filter: {
-            ...queryVariables?.filter,
-            searchString: urlSearch,
-            ...urlFilter
-          },
+          filter: nextFilter,
           paging: { ...queryVariables?.paging, page: 1 }
         });
       }
@@ -467,6 +510,14 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
     delete filterUpdates.endDate;
     delete filterUpdates.dateFields;
 
+    // The route default is "every status except closed". A non-status quick
+    // filter (My Tickets / Unassigned / Urgent / Overdue) must not re-include
+    // closed rows, and clearing a chip must return to that same default rather
+    // than to "all statuses". The query definition also carries this default,
+    // but it is repeated here so the URL never needs to encode it.
+    delete filterUpdates.statusNot;
+    filterUpdates.excludeClosed = true;
+
     if (activeFilters.length === 0) {
       // No filters - reset to base state
       onQueryChange('supportTickets', {
@@ -494,18 +545,22 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
     switch (firstFilter) {
       case 'my-tickets':
         filterUpdates.assignedTo = userId ? [userId] : [];
+        filterUpdates.excludeClosed = true;
         break;
       case 'unassigned':
         filterUpdates.unassignedOnly = true;
+        filterUpdates.excludeClosed = true;
         break;
       case 'open':
         filterUpdates.status = OPEN_STATUS_VALUES;
         break;
       case 'urgent':
         filterUpdates.priority = ['critical', 'high'];
+        filterUpdates.excludeClosed = true;
         break;
       case 'overdue':
         filterUpdates.showOverdueOnly = true;
+        filterUpdates.excludeClosed = true;
         break;
       case 'resolved-today':
         filterUpdates.status = ['resolved'];
@@ -534,8 +589,16 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
       searchString: searchInput // Preserve search
     };
 
+    // Rebuild the panel-owned fields from the applied set. The default
+    // non-closed predicate belongs to the query definition/resolver, so it must
+    // never be persisted as a user-selected filter in the URL.
+    delete filterUpdates.status;
+    delete filterUpdates.statusNot;
+    delete filterUpdates.excludeClosed;
+
     if (filters.length === 0) {
-      // Clear advanced filters
+      // Clear advanced filters -> route default (non-closed).
+      filterUpdates.excludeClosed = true;
       onQueryChange('supportTickets', {
         ...queryVariables,
         filter: filterUpdates,
@@ -552,6 +615,8 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
     filters.forEach(filter => {
       switch (filter.field) {
         case 'status':
+          // An explicit selection is authoritative; the service ignores
+          // excludeClosed whenever `status` is present, so Closed is reachable.
           filterUpdates.status = Array.isArray(filter.value) ? filter.value : [filter.value];
           break;
         case 'priority':
@@ -769,7 +834,8 @@ const SupportTicketsToolbar = (props: SupportTicketsToolbarProps) => {
         initialFilters={(() => {
           const { searchString: _s, ...activeFields } = (queryVariables?.filter || {}) as any;
           return Object.entries(activeFields)
-            .filter(([, v]) => v !== undefined && v !== null)
+            .filter(([field, v]) => v !== undefined && v !== null
+              && field !== 'statusNot' && field !== 'excludeClosed')
             .map(([field, value]) => ({ field, value, operator: 'eq' }));
         })()}
       />

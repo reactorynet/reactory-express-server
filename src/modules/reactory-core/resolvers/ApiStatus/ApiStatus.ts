@@ -345,6 +345,20 @@ const resolveOrganizationReference = async (
   return userService.findOrganizationById(id);
 };
 
+/**
+ * Components an application places around its pages, such as its own header or
+ * footer. A setting for the running mode replaces the general one.
+ */
+export const getNavigationComponents = (
+  partner: Pick<Reactory.Models.IReactoryClientDocument, 'getSetting'>,
+  mode: string = process.env.MODE,
+): Reactory.Models.INavigationComponentDefinition[] => {
+  const read = (name: string) => (
+    partner.getSetting<Reactory.Models.INavigationComponentDefinition[]>(name, null, false)?.data
+  );
+  return read(`navigation_components/${mode}`) || read('navigation_components') || [];
+};
+
 //@ts-ignore
 @resolver
 class ApiStatus {
@@ -574,14 +588,6 @@ class ApiStatus {
       isAnon = true;
     }
 
-    let navigationComponents: any[] = [];
-    const settingKey = `navigation_components/${process.env.MODE}`;
-    const navigationComponentsSetting = partner.getSetting(settingKey, [], false);
-
-    if (navigationComponentsSetting && navigationComponentsSetting.data) {
-      navigationComponents = [...navigationComponentsSetting.data];
-    }
-
     const api_status_result: Partial<Reactory.Models.IApiStatus> = {
       when: moment().toDate(),      
       status: 'API OK',
@@ -605,7 +611,7 @@ class ApiStatus {
       plugins: partner?.plugins || [],
       theme: partner.theme,
       messages: uxmessages,
-      navigationComponents,
+      navigationComponents: getNavigationComponents(partner),
     };
     return api_status_result;
   }

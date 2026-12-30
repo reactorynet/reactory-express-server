@@ -12,6 +12,7 @@ import { JWTValidator } from '@reactory/server-core/authentication/strategies/se
 import { resolveTrustProxy, ReactoryCorsHandler } from '../ReactoryCors';
 import { ReactoryClientAuthenticationMiddleware } from '../ReactoryClient';
 import { clearTenantWhitelistCache } from '../../cors';
+import { clearRouteAccessCache } from '../../routeAccess';
 import ReactoryClient from '@reactory/server-modules/reactory-core/models/ReactoryClient';
 import {
   anonymousAccountSeeds,
@@ -81,7 +82,7 @@ describe('Tenant-scoped CORS rejection', () => {
     jest.restoreAllMocks();
   });
 
-  const run = (origin: string) => new Promise<{ res: any; next: jest.Mock }>((resolve) => {
+  const run = (origin: string, overrides: Record<string, unknown> = {}) => new Promise<{ res: any; next: jest.Mock }>((resolve) => {
     const req: any = {
       method: 'POST',
       url: '/graphql',
@@ -89,6 +90,7 @@ describe('Tenant-scoped CORS rejection', () => {
       headers: { origin, 'x-client-key': 'tenant-a' },
       query: {},
       params: {},
+      ...overrides,
     };
     const res: any = {
       statusCode: 200,
@@ -115,6 +117,21 @@ describe('Tenant-scoped CORS rejection', () => {
     expect(next).toHaveBeenCalledTimes(1);
     expect(next.mock.calls[0][0]).toBeUndefined();
     expect(res.headers['access-control-allow-origin']).toBe('https://a.example.com');
+  });
+
+  it('applies a route-access cors:false exemption from originalUrl when app.use("*") left req.url as "/"', async () => {
+    // The exemption is looked up by path; ReactoryCorsHandler is mounted with
+    // app.use('*'), so req.url is '/' and only originalUrl still carries the
+    // real path. /auth/google/ is cors:false in the built-in defaults.
+    clearRouteAccessCache();
+    const { res, next } = await run('chrome-extension://dlgabkgelfkckdiedhaljgbhapgoaldp', {
+      url: '/',
+      path: '/auth/google/start',
+      originalUrl: '/auth/google/start',
+    });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(next.mock.calls[0][0]).toBeUndefined();
+    expect(res.statusCode).toBe(200);
   });
 });
 

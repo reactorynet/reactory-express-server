@@ -469,6 +469,8 @@ type YamlWorkflowStep {
   enabled: Boolean
   continueOnError: Boolean
   timeout: Int
+  """Retry policy: maxAttempts (total, incl. the first), backoffStrategy, initialDelay, maxDelay, retryOnErrors."""
+  retryPolicy: JSON
   inputs: JSON
   outputs: JSON
   condition: String
@@ -1493,6 +1495,8 @@ input WorkflowStepInput {
   enabled: Boolean
   continueOnError: Boolean
   timeout: Int
+  """Retry policy: maxAttempts (total, incl. the first), backoffStrategy, initialDelay, maxDelay, retryOnErrors."""
+  retryPolicy: JSON
   inputs: JSON
   outputs: JSON
   condition: String

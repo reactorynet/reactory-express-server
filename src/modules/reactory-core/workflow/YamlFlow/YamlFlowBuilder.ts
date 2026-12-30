@@ -17,7 +17,11 @@
  *                 `timeout` is REJECTED, never translated into a deadline)
  *   join        → no-op (parallel already synchronises)
  *
- * Per-step `retryPolicy` maps to `.onError(Retry, interval, maxRetries)` and
+ * Per-step `retryPolicy` (falling back to the workflow's `metadata.retryPolicy`)
+ * is executed by YamlStepBody (see execution/RetryPolicy.ts): it sleeps and re-runs
+ * the step with backoff, then throws the final failure. The engine's own retry
+ * budget is 0 for YAML workflows, so that final failure dead-letters the instance at
+ * once instead of being retried again by the engine default (3 retries 60 s apart).
  * `timeout` is enforced inside YamlStepBody — for EVERY step type except
  * `wait_event`, which REJECTS `timeout` outright (see
  * validators/WaitEventTimeoutContract.ts and `buildYamlWorkflowClass` below):
@@ -48,7 +52,8 @@
  */
 
 import { createHash } from 'crypto';
-import { WorkflowBase, WorkflowBuilder, WorkflowErrorHandling } from '@reactorynet/workflow-es';
+import { WorkflowBase, WorkflowBuilder } from '@reactorynet/workflow-es';
+import { RetryPolicyInput } from './execution/RetryPolicy';
 import { YamlStepBody, NoOpStepBody, FinalizeStepBody, WaitForEventStepBody, NamedMarkerStepBody, YamlWorkflowData } from './execution/YamlStepBody';
 import { getYamlStepRegistry } from './execution/YamlFlowRuntime';
 import { WorkflowTrustTier, normaliseWorkflowTier } from './types/StepTrust';
@@ -83,6 +88,8 @@ interface ScopeOpts {
   tier: WorkflowTrustTier;
   /** Owner of a user-owned definition; inherited by every nested scope. */
   owner?: IDefinitionOwner | null;
+  /** Workflow-level `metadata.retryPolicy`; steps inherit it field by field. */
+  workflowRetryPolicy?: RetryPolicyInput;
 }
 
 /** Step types the builder interprets structurally rather than executing as leaves. */
@@ -357,14 +364,6 @@ function stepConfig(step: AnyStep): Record<string, any> {
   return {};
 }
 
-function applyRetry(stepBuilder: AnyChain, step: AnyStep): AnyChain {
-  const rp = step.retryPolicy;
-  if (!rp) return stepBuilder;
-  const interval = typeof rp.initialDelay === 'number' ? rp.initialDelay : 0;
-  const maxRetries = typeof rp.maxAttempts === 'number' ? rp.maxAttempts : undefined;
-  return stepBuilder.onError(WorkflowErrorHandling.Retry, interval, maxRetries);
-}
-
 /** Attach an ordinary (registry-backed) step as a YamlStepBody leaf. */
 function attachLeaf(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
   let sb = chain.then(YamlStepBody, (b: AnyChain) => {
@@ -377,9 +376,12 @@ function attachLeaf(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
       if (opts.owner) s.definitionOwner = opts.owner;
       if (opts.itemVariable) s.itemVariable = opts.itemVariable;
       if (opts.indexVariable) s.indexVariable = opts.indexVariable;
+      if (opts.workflowRetryPolicy) s.workflowRetryPolicy = opts.workflowRetryPolicy;
     });
   });
-  sb = applyRetry(sb, step);
+  // Retries are run by YamlStepBody (see execution/RetryPolicy.ts). No per-step
+  // onError() here: setting one would stop a failing leaf inside a saga from
+  // triggering its compensation.
   return sb;
 }
 
@@ -455,6 +457,7 @@ function attach(chain: AnyChain, step: AnyStep, opts: ScopeOpts): AnyChain {
     case 'for_each': {
       const itemsExpr = config.items;
       const childOpts: ScopeOpts = {
+        ...opts,
         itemVariable: config.itemVariable || 'item',
         indexVariable: config.indexVariable,
         tier: opts.tier,
@@ -597,6 +600,7 @@ export function buildYamlWorkflowClass(
     name: string;
     version: string;
     steps: AnyStep[];
+    metadata?: { retryPolicy?: RetryPolicyInput; [key: string]: any };
   },
   tier?: WorkflowTrustTier,
   owner?: IDefinitionOwner | null,
@@ -606,6 +610,8 @@ export function buildYamlWorkflowClass(
   // M11 — the engine version IS the semantic version. No truncation to a major.
   const version = def.version;
   const steps = def.steps || [];
+  // Workflow-level default for every leaf that does not declare its own policy.
+  const workflowRetryPolicy = def.metadata?.retryPolicy;
 
   // REACTORY-302016408 — fail at definition load / registration, before any
   // instance exists, when a wait_event declares a `timeout`. A wait_event cannot
@@ -634,7 +640,15 @@ export function buildYamlWorkflowClass(
     public trustTier: WorkflowTrustTier = trustTier;
 
     public build(builder: WorkflowBuilder<YamlWorkflowData>): void {
-      const chain = walk(steps, builder, { tier: trustTier, ...(definitionOwner ? { owner: definitionOwner } : {}) });
+      // The engine must not retry on top of YamlStepBody's own retries. With the
+      // engine default (Retry, 3 retries, 60 s) every final failure ran 3 more
+      // times. Budget 0: the final failure dead-letters immediately.
+      (builder as any).maxRetries = 0;
+      const chain = walk(steps, builder, {
+        tier: trustTier,
+        ...(definitionOwner ? { owner: definitionOwner } : {}),
+        workflowRetryPolicy,
+      });
       // Happy-path finalize: close the instance log manager once the top-level
       // sequence completes. The FAILURE path is handled out-of-graph by the
       // WorkflowRunner's terminal-status sweeper (a top-level saga would have

@@ -32,6 +32,11 @@ const ListUIOptions: Reactory.Client.Components.IMaterialListWidgetOptions = {
       'search': 'filter.searchString',
       'paging.page': 'paging.page',
       'paging.pageSize': 'paging.pageSize',
+      // The list view has no toolbar/filter UI of its own. It therefore always
+      // uses the route default: every non-closed ticket. MaterialListWidget
+      // maps the form context (which carries the route's componentProps).
+      'formContext.props.defaultFilter.statusNot': 'filter.statusNot',
+      'formContext.props.defaultFilter.excludeClosed': 'filter.excludeClosed',
     },
     title: 'Support Tickets',
     titleClass: 'title',
@@ -561,6 +566,15 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     'query.page': 'paging.page',
     'query.pageSize': 'paging.pageSize',
     'query.status': 'filter.status',
+    // Defaults for the user-facing "My Open Tickets" route. The grid's
+    // uiOptions.variables takes precedence over the query-definition map, so
+    // the same defaults have to be present here. `formContext.props` carries
+    // the route's componentProps; `props` is the query definition's own
+    // declarative default. Either source makes the first request non-closed.
+    'props.defaultFilter.statusNot': 'filter.statusNot',
+    'props.defaultFilter.excludeClosed': 'filter.excludeClosed',
+    'formContext.props.defaultFilter.statusNot': 'filter.statusNot',
+    'formContext.props.defaultFilter.excludeClosed': 'filter.excludeClosed',
     'query.priority': 'filter.priority',
     'query.requestType': 'filter.requestType',
     'query.assignedTo': 'filter.assignedTo',

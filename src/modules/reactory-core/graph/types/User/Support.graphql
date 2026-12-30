@@ -205,6 +205,16 @@ input ReactorySupportTicketFilter {
   """
   status: [String]
   """
+  String array of status ids to exclude. Ignored when `status` is supplied.
+  """
+  statusNot: [String]
+  """
+  Exclude closed tickets when no explicit `status` filter is supplied.
+  This is the default semantics of the caller's own "My Open Tickets" view;
+  an explicit `status` selection always wins, including `closed`.
+  """
+  excludeClosed: Boolean
+  """
   Filter by priority levels
   """
   priority: [String]
@@ -343,7 +353,9 @@ extend type Query {
   """
   ReactorySupportTicketByReference(reference: String!): ReactorySupportTicket
   """
-  Returns paged tickets that were created by the logged in user
+  Returns paged tickets that were created by the logged in user.
+  The default (no `filter.status`) is every non-closed ticket; an explicit
+  status selection is honoured verbatim, including `closed`.
   """
   ReactoryMySupportTickets(paging: PagingRequest, filter: ReactorySupportTicketFilter): PagedReactorySupportTickets
   """

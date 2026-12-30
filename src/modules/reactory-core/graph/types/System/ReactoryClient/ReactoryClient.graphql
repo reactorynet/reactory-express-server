@@ -99,6 +99,41 @@ type ReactoryUXMessage {
 }
 
 """
+A header or footer for some viewport sizes only. The first entry whose
+conditions hold is applied on top of the slot it belongs to; fields left empty
+are taken from that slot.
+"""
+type RouteSlotViewport {
+  """
+  Theme breakpoint keys (xs, sm, md, lg, xl) or device names (mobile, tablet,
+  desktop). Any one of them has to match.
+  """
+  sizes: [String]
+  """
+  Smallest viewport width in pixels, inclusive
+  """
+  minWidth: Int
+  """
+  Largest viewport width in pixels, inclusive
+  """
+  maxWidth: Int
+  show: Boolean
+  componentFqn: String
+  props: Any
+  propsMap: Any
+}
+
+input RouteSlotViewportInput {
+  sizes: [String]
+  minWidth: Int
+  maxWidth: Int
+  show: Boolean
+  componentFqn: String
+  props: Any
+  propsMap: Any
+}
+
+"""
 Configuration for a route slot such as header or footer
 """
 type RouteSlotConfig {
@@ -107,6 +142,10 @@ type RouteSlotConfig {
   componentFqn: String
   props: Any
   propsMap: Any
+  """
+  Overrides for particular viewport sizes
+  """
+  viewports: [RouteSlotViewport]
 }
 
 input RouteSlotConfigInput {
@@ -115,6 +154,7 @@ input RouteSlotConfigInput {
   componentFqn: String
   props: Any
   propsMap: Any
+  viewports: [RouteSlotViewportInput]
 }
 
 """
@@ -373,9 +413,10 @@ type NavigationComponentDefinition {
   """
   id: String
   """
-  Component fully qualified name i.e. my.CustomHeader@1.0.0
+  Component fully qualified name i.e. my.CustomHeader@1.0.0. Empty when only the
+  listed viewports replace the default component.
   """
-  componentFqn: String!
+  componentFqn: String
   """
   Any properties that should be passed to the header.
   """
@@ -394,9 +435,15 @@ type NavigationComponentDefinition {
   """
   componentContext: Any
   """
-  A string type that defines where the component is mounted on the nav
+  A string type that defines where the component is mounted on the nav.
+  "header" and "footer" replace the default header and footer of every route
+  that does not define its own.
   """
   contextType: String
+  """
+  Overrides for particular viewport sizes, for "header" and "footer"
+  """
+  viewports: [RouteSlotViewport]
 }
 
 """
@@ -522,6 +569,16 @@ input ClientRouteInput {
 }
 
 """
+Style of a menu item at some screen sizes
+"""
+input MenuItemViewportInput {
+  sizes: [String]
+  minWidth: Int
+  maxWidth: Int
+  sx: Any
+}
+
+"""
 Input type for a menu item (recursive structure)
 """
 input MenuItemInput {
@@ -531,6 +588,9 @@ input MenuItemInput {
   link: String
   external: Boolean
   icon: String
+  image: String
+  sx: Any
+  viewports: [MenuItemViewportInput]
   roles: [String]
   enabled: Boolean
   featureFlags: [String]

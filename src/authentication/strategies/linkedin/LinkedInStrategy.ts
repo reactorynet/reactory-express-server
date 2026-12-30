@@ -14,6 +14,7 @@ import { ReactoryClient } from '@reactory/server-modules/reactory-core/models';
 import { StateManager, ErrorSanitizer, AuthAuditLogger } from '../security';
 import AuthTelemetry from '../telemetry';
 import { beginTenantOAuth, completeTenantOAuth, isCallbackFailure } from '../tenantOAuth';
+import { loginFailureUrl, providerFailureReason } from '../loginFailure';
 
 const {
   LINKEDIN_CLIENT_ID = 'LINKEDIN_CLIENT_ID',
@@ -270,7 +271,7 @@ export const useLinkedInRoutes = (app: Application) => {
         AuthTelemetry.recordCSRFValidation('linkedin', true);
 
         const { partner, strategyName } = resolved;
-        const failureRedirectUrl = `${partner.siteUrl}/auth/linkedin/failure`;
+        const failureRedirectUrl = loginFailureUrl(partner.siteUrl, 'linkedin', providerFailureReason(req));
 
         const onCompletion = (err: any, user: { token: string } | false) => {
           if (err) {

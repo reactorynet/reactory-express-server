@@ -87,6 +87,13 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
           icon: "account_balance_wallet",
           roles: ["USER"],
         },
+        {
+          ordinal: 11,
+          title: "reactory:reactory.menu.reactor-chrome-bridge",
+          link: "/reactor/chrome",
+          icon: "devices",
+          roles: ["ADMIN", "DEVELOPER", "CHROME_USER"],
+        },
       ],
     },
     {
@@ -204,6 +211,13 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       roles: ["USER", "CONTENT-EDITOR", "ADMIN", "DEVELOPER"],
     },
     {
+      ordinal: 5,
+      title: "Artifacts",
+      link: "/artifacts",
+      icon: "web",
+      roles: ["USER"],
+    },
+    {
       ordinal: 6,
       title: "reactory:reactory.menu.profile",
       link: "/profile/",
@@ -231,6 +245,14 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       roles: ["ADMIN"],
     },
     {
+      // Same role as the `environment` route.
+      ordinal: 92,
+      title: "reactory:reactory.menu.environment",
+      link: "/environment",
+      icon: "tune",
+      roles: ["ADMIN"],
+    },
+    {
       ordinal: 9,
       title: "reactory:reactory.menu.my-comments",
       link: "/my/comments",
@@ -255,6 +277,21 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
         "COMMUNICATOR_TEMPLATE_ADMIN",
         "ADMIN",
       ],
+    },
+    {
+      // P0-09 (LMS Readiness, decision A5): entry point for the Knowledge Base
+      // library (`kb.LibraryHome@1.0.0`), routed by `library-category-home`
+      // (/library/...). Mirrors the booktutor left-nav /library entry. The roles
+      // are the route's own (USER): booktutor gates its entry on LIBRARY, but
+      // that role is neither declared in ./authentication/roles.ts nor provided
+      // by reactory-kb, so an entry gated on it would be unreachable here.
+      // The label resolves from the client's FALLBACK_TITLES map until the i18n
+      // key lands in the reactory locale bundle.
+      ordinal: 11,
+      title: "reactory:reactory.menu.library",
+      link: "/library",
+      icon: "book",
+      roles: ["USER"],
     },
     {
       ordinal: 94,

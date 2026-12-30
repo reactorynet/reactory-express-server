@@ -6,6 +6,7 @@ import {
   forgotpasswordroute,
   registerRoute,  
   communicatortemplatesroute,
+  artifactroutes,
 } from '@reactory/server-core/data/clientConfigs/helpers/defaultRoutes';
 import { ENVIRONMENT } from '@reactory/server-core/types/constants';
 import safeUrl from '@reactory/server-core/utils/url/safeUrl';
@@ -142,6 +143,29 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     },
   },
   {
+    // P0-09 (LMS Readiness, decision A5): the Knowledge Base library route lived
+    // only in the booktutor client config, so a signed-in user of this client
+    // had no way to reach the library. Mirrored verbatim from
+    // clientConfigs/booktutor/routes/index.ts — same key, path convention and
+    // component FQN (`kb.LibraryHome@1.0.0`, provided by reactory-kb) so the
+    // same /library URL resolves the same screen in both clients.
+    key: "library-category-home",
+    title: "Library Home",
+    path: "/library/:category?/:subcategory?/\?search=:searchTerm?",
+    public: false,
+    exact: false,
+    roles: ["USER"],
+    componentFqn: "kb.LibraryHome@1.0.0",
+    componentProps: {
+      mode: "view",
+      formData: {
+        category: "${route.category}",
+        subcategory: "${route.subcategory || ''}",
+        quickSearch: "${query.search || ''}",
+      },
+    },
+  },
+  {
     key: "support-home",
     title: "Support Home",
     path: "/support/",
@@ -215,6 +239,16 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     exact: true,
     roles: ["SYS-ADMIN", "ADMIN"],
     componentFqn: "reactory.ServerModules@1.0.0",
+  },
+  {
+    key: "environment",
+    title: "Environment",
+    path: "/environment",
+    public: false,
+    exact: true,
+    roles: ["ADMIN"],
+    // Registered by the reactory-core client plugin.
+    componentFqn: "core.EnvironmentVariables@1.0.0",
   },
   {
     key: "application_detail",
@@ -358,6 +392,12 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     },
   },
 
+  // --------------------
+  // Artifacts: pages built from content, forms and components. One that is
+  // published with a route of its own adds that route at runtime.
+  // --------------------
+  ...artifactroutes,
+
   {
     key: "data-graphiql",
     title: "GraphQL Editor",
@@ -377,6 +417,34 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     // Purpose-built component registered by the reactory-core client plugin.
     // Replaces core.SQLQueryForm@1.0.0 (ReactoryForm-based).
     componentFqn: "core.SQLQueryEditor@1.0.0",
+  },
+
+  // --------------------
+  // Chrome Browser Bridge: the pairing overview and one session view.
+  // The overview lists paired Chrome sessions; the session page is the
+  // session-specific surface (tab from ?tab=). `CHROME_USER` is the narrow
+  // role that grants the chrome_* tools without the broader developer roles.
+  // --------------------
+  {
+    key: "reactor-chrome-bridge",
+    title: "Chrome Browser Bridge",
+    path: "/reactor/chrome",
+    exact: true,
+    public: false,
+    roles: ["ADMIN", "DEVELOPER", "CHROME_USER"],
+    componentFqn: "core.ChromeBridgePage@1.0.0",
+  },
+  {
+    key: "reactor-chrome-bridge-session",
+    title: "Chrome Session",
+    path: "/reactor/chrome/:sessionId",
+    exact: true,
+    public: false,
+    roles: ["ADMIN", "DEVELOPER", "CHROME_USER"],
+    componentFqn: "core.ChromeBridgeSessionPage@1.0.0",
+    componentProps: {
+      sessionId: "${route.sessionId}",
+    },
   },
   {
     key: "reactor",
@@ -640,6 +708,15 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     public: false,
     roles: ["USER"],
     componentFqn: "core.SupportTickets@1.0.0",
+    // The route's intent, declared rather than implied: the default view is
+    // every ticket except closed ones. `ReactoryMySupportTickets` also applies
+    // this as the server-side default, so the query is correct even before the
+    // UI/route props are available. Explicit status filters still win.
+    componentProps: {
+      defaultFilter: {
+        excludeClosed: true,
+      },
+    },
     args: [
       {
         key: "variant",

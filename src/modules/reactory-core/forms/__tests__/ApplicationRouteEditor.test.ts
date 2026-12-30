@@ -27,6 +27,7 @@ describe('core.ApplicationRouteEditor@1.0.0' 	, () => {
         componentFqn: expect.any(Object),
         props: expect.any(Object),
         propsMap: expect.any(Object),
+        viewports: expect.objectContaining({ type: 'array' }),
       }),
     );
     expect((ApplicationRouteEditor.schema as any).properties.footer.properties.componentFqn).toBeDefined();
