@@ -132,6 +132,7 @@ import { assertOwnersMayStart, assertSharedRunMayStartTarget } from './sharedRun
 import { auditAccessRefusal, type AccessRefusalOperation } from './accessRefusals';
 import { readWorkflowAuditLog } from './workflowAuditLog';
 import { catalogNamespaceRefusal } from './catalogNamespace';
+import { clearRunHistory, deleteRunHistory, deleteRunHistoryBatch } from './runHistoryDeletion';
 import { userNamespaceRefusal } from '@reactory/server-modules/reactory-core/workflow/definitions/reservedUserNamespace';
 import {
   SHARED_RUN_START_MARK_NOT_SETTABLE_CODE,
@@ -2290,15 +2291,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async deleteWorkflowHistory(instanceId: string): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      const lifecycleManager = workflowRunner?.getLifecycleManager();
-      
-      const result = await lifecycleManager.deleteWorkflowHistory(instanceId);
-      
-      return {
-        success: result.success,
-        message: result.message,
-        data: { deletedCount: result.deletedCount }
-      };
+      // Needs the same right as cancelling the run, within its client (runHistoryDeletion.ts).
+      return await deleteRunHistory(this.context, this.runAccess(), workflowRunner?.getLifecycleManager(), instanceId);
     } catch (error) {
       this.context.log('Error deleting workflow history', { error, instanceId }, 'error');
       return {
@@ -2308,6 +2302,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
+
   /**
    * Delete multiple workflow execution history items
    * @param instanceIds - Array of workflow instance IDs to delete
@@ -2316,15 +2311,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async deleteWorkflowHistoryBatch(instanceIds: string[]): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      const lifecycleManager = workflowRunner?.getLifecycleManager();
-      
-      const result = await lifecycleManager.deleteWorkflowHistoryBatch(instanceIds);
-      
-      return {
-        success: result.success,
-        message: result.message,
-        data: { deletedCount: result.deletedCount }
-      };
+      // Every id is checked like a single deletion (runHistoryDeletion.ts).
+      return await deleteRunHistoryBatch(this.context, this.runAccess(), workflowRunner?.getLifecycleManager(), instanceIds);
     } catch (error) {
       this.context.log('Error deleting workflow history batch', { error, instanceIds }, 'error');
       return {
@@ -2334,6 +2322,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     }
   }
 
+
   /**
    * Clear all workflow execution history for a specific workflow definition
    * @param workflowDefinitionId - The workflow definition ID
@@ -2342,22 +2331,8 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   async clearWorkflowHistory(workflowDefinitionId: string): Promise<IWorkflowOperationResult> {
     try {
       const workflowRunner = await this.getWorkflowRunner();
-      const lifecycleManager = workflowRunner?.getLifecycleManager();
-      
-      const result = await lifecycleManager.clearWorkflowHistory(workflowDefinitionId);
-
-      return {
-        success: result.success,
-        message: result.message,
-        // `skippedSalvage`/`blockedInstanceIds` are surfaced so an operator can
-        // see exactly which runs were held back instead of silently losing them.
-        data: {
-          deletedCount: result.deletedCount,
-          skippedSalvage: result.skippedSalvage ?? 0,
-          blockedInstanceIds: result.blockedInstanceIds ?? [],
-          hasMore: result.hasMore ?? false,
-        },
-      };
+      // Only runs in the caller's list scope, in the query (runHistoryDeletion.ts).
+      return await clearRunHistory(this.context, this.runAccess(), workflowRunner?.getLifecycleManager(), workflowDefinitionId);
     } catch (error) {
       this.context.log('Error clearing workflow history', { error, workflowDefinitionId }, 'error');
       return {

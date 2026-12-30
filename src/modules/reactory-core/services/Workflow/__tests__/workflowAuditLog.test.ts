@@ -99,6 +99,7 @@ describe('the query', () => {
     [{ resource: 'schedule' }, { resourceType: ['workflow_schedule'] }],
     [{ resource: 'ACCESS' }, { resourceType: ['workflow_access'] }],
     [{ resource: 'CONFIGURATION' }, { resourceType: ['workflow_settings'] }],
+    [{ resource: 'INSTANCE' }, { resourceType: ['workflow_run'] }],
     [{ action: 'CREATE' }, { eventType: 'create' }],
     [{ action: 'DELETE' }, { eventType: 'delete' }],
     [{ action: 'ACCESS' }, { eventType: 'access', success: true }],
@@ -114,7 +115,7 @@ describe('the query', () => {
   it('ignores one name filter alone, and matches nothing for actions no event has', () => {
     expect(workflowAuditQuery(CLIENT_A._id, { nameSpace: 'team' } as any, 1, 10)).not.toHaveProperty('resourceId');
     expect(workflowAuditQuery(CLIENT_A._id, { action: 'EXECUTE' } as any, 1, 10)).toBeNull();
-    expect(workflowAuditQuery(CLIENT_A._id, { resource: 'INSTANCE' } as any, 1, 10)).toBeNull();
+    expect(workflowAuditQuery(CLIENT_A._id, { resource: 'BOGUS' } as any, 1, 10)).toBeNull();
     expect(workflowAuditQuery(CLIENT_A._id, { action: 'DENY', success: true } as any, 1, 10)).toBeNull();
   });
 });

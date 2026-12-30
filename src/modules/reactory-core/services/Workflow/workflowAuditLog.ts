@@ -13,7 +13,8 @@
  *   refused. This is the same circle decision D7 lets see every workflow and
  *   schedule of the client;
  * - **the program's events**: resource types `workflow_definition`,
- *   `workflow_schedule`, `workflow_access` and `workflow_settings`. Keychain
+ *   `workflow_schedule`, `workflow_access`, `workflow_settings` and
+ *   `workflow_run` (run history deleted). Keychain
  *   events (`user_secret.*`) are not part of it.
  *
  * Paging: `page` from 1, `limit` from 1 to 100 (default 10), newest first.
@@ -24,7 +25,7 @@
  * | -------------------------- | ------------------------------------------------------------------------ |
  * | `nameSpace` + `workflowName` | events about that workflow (both must be given; one alone is ignored)   |
  * | `action`                   | CREATE, UPDATE, DELETE by event type; ACCESS: reads that were allowed; DENY: refusals |
- * | `resource`                 | WORKFLOW (definitions), SCHEDULE, ACCESS (refusals), CONFIGURATION (the switch) |
+ * | `resource`                 | WORKFLOW (definitions), SCHEDULE, ACCESS (refusals), CONFIGURATION (the switch), INSTANCE (run history deleted) |
  * | `userId`                   | the user an event is about: the owner, or for a refusal the caller        |
  * | `success`                  | true or false                                                            |
  * | `timestampFrom`, `timestampTo` | when the event was written                                           |
@@ -42,6 +43,7 @@ export const WORKFLOW_AUDIT_RESOURCE_TYPES: readonly string[] = Object.freeze([
   'workflow_schedule',
   ACCESS_REFUSAL_AUDIT_RESOURCE,
   'workflow_settings',
+  'workflow_run',
 ]);
 
 const RESOURCE_TYPES_BY_FILTER: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -49,6 +51,7 @@ const RESOURCE_TYPES_BY_FILTER: Readonly<Record<string, readonly string[]>> = Ob
   SCHEDULE: ['workflow_schedule'],
   ACCESS: [ACCESS_REFUSAL_AUDIT_RESOURCE],
   CONFIGURATION: ['workflow_settings'],
+  INSTANCE: ['workflow_run'],
 });
 
 const FILTER_BY_RESOURCE_TYPE: Readonly<Record<string, string>> = Object.freeze({
@@ -56,6 +59,7 @@ const FILTER_BY_RESOURCE_TYPE: Readonly<Record<string, string>> = Object.freeze(
   workflow_schedule: 'SCHEDULE',
   [ACCESS_REFUSAL_AUDIT_RESOURCE]: 'ACCESS',
   workflow_settings: 'CONFIGURATION',
+  workflow_run: 'INSTANCE',
 });
 
 export const WORKFLOW_AUDIT_DEFAULT_LIMIT = 10;

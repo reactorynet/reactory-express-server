@@ -156,7 +156,6 @@ export interface IMatrixRow {
 const rows = (door: string, resources: MatrixResource[], cellsOf: (resource: MatrixResource) => string, extra: Partial<IMatrixRow> = {}): IMatrixRow[] =>
   resources.map((resource) => ({ door, resource, cells: cellsOf(resource), ...extra }));
 
-const HISTORY_FINDING = 'run history deletion: awaiting a change tracked by the workflow program';
 
 /** The GraphQL operations of the workflow, schedule and keychain APIs. */
 export const GRAPHQL_ROWS: IMatrixRow[] = [
@@ -207,9 +206,9 @@ export const GRAPHQL_ROWS: IMatrixRow[] = [
   ...rows('publishWorkflowEvent', RUNS, (r) => and(WORKFLOW_STAFF, RUN[r])),
   ...rows('recordWorkflowInstanceSalvage', RUNS, (r) => and(WORKFLOW_STAFF, RUN[r])),
   ...rows('acknowledgeWorkflowInstanceSalvage', RUNS, (r) => and(WORKFLOW_STAFF, RUN[r])),
-  ...rows('deleteWorkflowExecutionHistory', RUNS, (r) => and(WORKFLOW_ADMINS, RUN[r]), { knownFinding: HISTORY_FINDING }),
-  ...rows('deleteWorkflowExecutionHistoryBatch', RUNS, (r) => and(WORKFLOW_ADMINS, RUN[r]), { knownFinding: HISTORY_FINDING }),
-  ...rows('clearWorkflowExecutionHistory', RUNS, (r) => and(WORKFLOW_ADMINS, RUN[r]), { knownFinding: HISTORY_FINDING }),
+  ...rows('deleteWorkflowExecutionHistory', RUNS, (r) => and(WORKFLOW_ADMINS, RUN[r])),
+  ...rows('deleteWorkflowExecutionHistoryBatch', RUNS, (r) => and(WORKFLOW_ADMINS, RUN[r])),
+  ...rows('clearWorkflowExecutionHistory', RUNS, (r) => and(WORKFLOW_ADMINS, RUN[r])),
   { door: 'workflowExecutionStats', resource: 'none', cells: SIGNED_IN },
   { door: 'sweepWorkflowInstances', resource: 'none', cells: PLATFORM_WIDE_UNDECIDED, undecided: PLATFORM_WIDE_QUESTION },
   // Schedules

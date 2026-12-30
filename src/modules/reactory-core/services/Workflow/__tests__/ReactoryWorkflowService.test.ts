@@ -1600,7 +1600,8 @@ describe('ReactoryWorkflowService', () => {
 
         expect(result.success).toBe(true);
         expect(result.data?.deletedCount).toBe(100);
-        expect(mockLifecycleManager.clearWorkflowHistory).toHaveBeenCalledWith('core.CleanCacheWorkflow@1.0.0');
+        // Only the runs in the caller's list scope are cleared.
+        expect(mockLifecycleManager.clearWorkflowHistory).toHaveBeenCalledWith('core.CleanCacheWorkflow@1.0.0', { scope: { tenantId: 'test-client' } });
       });
 
       it('should handle empty results when no history exists', async () => {
