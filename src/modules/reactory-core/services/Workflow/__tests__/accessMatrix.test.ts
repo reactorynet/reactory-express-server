@@ -12,6 +12,8 @@
  *   through the keychain resolver itself, which CI can load);
  * - every route of `routes/workflow/Workflow.ts`, over HTTP through the real
  *   router and its sign-in and role checks;
+ * - the live activity stream, `GET /activity/stream`, over HTTP through the
+ *   real router: which run events reach each principal;
  * - starting a workflow with the `invoke_workflow` step.
  *
  * The workflow resolver cannot load in CI (it imports the telemetry module);
@@ -20,12 +22,24 @@
  * present.
  *
  * Each row runs twice: with user-owned workflows on in both clients, and off.
+ * How rows are run, timed and kept apart is in `support/accessMatrixRows.ts`.
  */
 jest.mock('node-cron', () => require('../../../workflow/Scheduler/__tests__/support/fakes').fakeCron);
-jest.mock('../../../../../amq', () => ({ onWorkflowEvent: jest.fn(), raiseWorkFlowEvent: jest.fn() }));
+// The message bus, in process: the activity stream listens on it.
+jest.mock('../../../../../amq', () => {
+  const listeners = new Map<string, Array<(data: unknown) => void>>();
+  const on = (id: string, listener: (data: unknown) => void) => {
+    listeners.set(id, [...(listeners.get(id) ?? []), listener]);
+    return { unsubscribe: () => listeners.set(id, (listeners.get(id) ?? []).filter((l) => l !== listener)) };
+  };
+  const raise = (id: string, data: unknown) => (listeners.get(id) ?? []).slice().forEach((listener) => listener(data));
+  return { onWorkflowEvent: jest.fn(on), raiseWorkFlowEvent: jest.fn(raise), onDataEvent: jest.fn(on), raiseDataEvent: jest.fn(raise) };
+});
 jest.mock('../../../../../logging', () => ({ debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
 
 import fs from 'fs';
+import http from 'http';
+import type { AddressInfo } from 'net';
 import path from 'path';
 import express from 'express';
 import request from 'supertest';
@@ -33,20 +47,22 @@ import passport from 'passport';
 import jwt from 'jsonwebtoken';
 import { Strategy as JwtStrategy, ExtractJwt } from 'passport-jwt';
 import WorkflowRouter from '../../../routes/workflow/Workflow';
+import ActivityRouter from '../../../routes/activity/Activity';
+import { announceRunFinished, announceRunStarted, announceTicketChanged } from '../../../activity';
+import { runFactsOf } from '../../../activity/runFacts';
 import { WorkflowRunner } from '../../../workflow/WorkflowRunner/WorkflowRunner';
 import UserKeychainResolver from '../../../resolvers/User/UserKeychainResolver';
-import { createAccessMatrixWorld, PRINCIPALS, type IAccessMatrixWorld, type PrincipalName } from './support/accessMatrixWorld';
+import { PRINCIPALS, type IAccessMatrixWorld, type PrincipalName } from './support/accessMatrixWorld';
 import {
-  cellDifferences,
-  expectedCells,
   GRAPHQL_ROWS,
   INVOKE_ROWS,
   PENDING_DOORS,
   REST_ROWS,
-  undecidedCount,
+  STREAM_ROWS,
   type IMatrixRow,
 } from './support/accessMatrixTable';
 import { openGraphQLDoor, openInvokeDoor, resourceRef, type IDoorOutcome, type OperationCall } from './support/accessMatrixDoors';
+import { currentWorld, describeRows } from './support/accessMatrixRows';
 
 // ── the resolvers' gates, read from their source ────────────────────────────
 
@@ -178,20 +194,27 @@ function serviceCall(world: IAccessMatrixWorld, principal: PrincipalName): Opera
 // ── the REST driver ─────────────────────────────────────────────────────────
 
 const SECRET = 'access-matrix-test-secret';
-let currentWorld: IAccessMatrixWorld | null = null;
 
-const restApp = () => {
+/** An app with the server's request context for the principal named in a header, and `router` at `mount`. */
+const appWith = (mount: string, router: express.IRouter) => {
   const app = express();
   app.use(express.json());
   app.use((req: any, _res, next) => {
     const principal = (req.headers['x-matrix-principal'] as PrincipalName) || 'anon';
-    req.context = (currentWorld as IAccessMatrixWorld).contextFor(principal);
+    req.context = (currentWorld() as IAccessMatrixWorld).contextFor(principal);
     req.context.user = null; // set by the jwt strategy, as on the server
     req.partner = req.context.partner;
     next();
   });
-  app.use('/workflow', WorkflowRouter);
+  app.use(mount, router);
   return app;
+};
+
+const restApp = () => appWith('/workflow', WorkflowRouter);
+
+const bearer = (world: IAccessMatrixWorld, principal: PrincipalName): string | null => {
+  const user = world.userOf(principal);
+  return user ? `Bearer ${jwt.sign({ userId: user._id }, SECRET, { expiresIn: '1h' })}` : null;
 };
 
 async function openRestDoor(world: IAccessMatrixWorld, principal: PrincipalName, row: IMatrixRow): Promise<IDoorOutcome> {
@@ -204,8 +227,8 @@ async function openRestDoor(world: IAccessMatrixWorld, principal: PrincipalName,
     .replace(':instanceId', ref.runId)
     .replace(':scheduleId', encodeURIComponent(ref.scheduleId));
   let req = (request(restApp()) as any)[method.toLowerCase()](`/workflow${url}`).set('x-matrix-principal', principal);
-  const user = world.userOf(principal);
-  if (user) req = req.set('Authorization', `Bearer ${jwt.sign({ userId: user._id }, SECRET, { expiresIn: '1h' })}`);
+  const authorization = bearer(world, principal);
+  if (authorization) req = req.set('Authorization', authorization);
   world.runner.startWorkflow.mockClear();
   ['pauseWorkflowInstance', 'resumeWorkflowInstance', 'cancelWorkflowInstance'].forEach((m) => (world.runner as any)[m].mockClear());
   const scheduleBefore = await world.scheduleStore.get(ref.scheduleId).catch((): null => null);
@@ -243,52 +266,88 @@ async function openRestDoor(world: IAccessMatrixWorld, principal: PrincipalName,
   }
 }
 
-// ── running the rows ───────────────────────────────────────────────────────
+// ── the live activity stream ───────────────────────────────────────────────
 
-type Opener = (world: IAccessMatrixWorld, principal: PrincipalName, row: IMatrixRow) => Promise<IDoorOutcome>;
+/** How long a stream may take to deliver its marker. */
+const STREAM_WAIT_MS = 5_000;
+let streamMarkers = 0;
 
-/** Every cell of a row, rebuilding the world after a cell that changed it. */
-async function runRow(row: IMatrixRow, userWorkflowsOn: boolean, open: Opener): Promise<string> {
-  let world = await createAccessMatrixWorld();
-  world.setUserWorkflows(userWorkflowsOn);
-  currentWorld = world;
-  const actual: string[] = [];
+/** The frames of an event stream, as `{ event, data }`. */
+const framesOf = (text: string): Array<{ event: string; data: any }> => text.split('\n\n').flatMap((block) => {
+  const event = block.match(/^event: (.+)$/m)?.[1];
+  const data = block.match(/^data: (.+)$/m)?.[1];
+  return event && data ? [{ event, data: JSON.parse(data) }] : [];
+});
+
+/**
+ * Opens `GET /activity/stream` as the principal over HTTP, through the real
+ * router and its sign-in check. Once the stream greets, announces the run
+ * starting and finishing, as the runner does, then a ticket change the
+ * principal logged, which reaches them whatever the run rule says. Frames are
+ * written in order, so when the marker arrives, every run frame the principal
+ * will be sent has arrived. Allowed when both run frames arrived; a stream
+ * that sends one and not the other is an error.
+ */
+async function openStreamDoor(world: IAccessMatrixWorld, principal: PrincipalName, row: IMatrixRow): Promise<IDoorOutcome> {
+  const ref = resourceRef(world, row.resource);
+  const run = world.runs.find((doc) => doc._id === ref.runId);
+  if (!run) throw new Error(`The world has no run ${ref.runId}`);
+  const user = world.userOf(principal);
+  const marker = `matrix-marker-${++streamMarkers}`;
+  const headers: Record<string, string> = { 'x-matrix-principal': principal };
+  const authorization = bearer(world, principal);
+  if (authorization) headers.Authorization = authorization;
+
+  const server = http.createServer(appWith('/activity', ActivityRouter));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
   try {
-    for (const principal of PRINCIPALS) {
-      const outcome = await open(world, principal, row);
-      actual.push(outcome.allowed ? 'A' : 'D');
-      if (outcome.changed) {
-        await world.stop();
-        world = await createAccessMatrixWorld();
-        world.setUserWorkflows(userWorkflowsOn);
-        currentWorld = world;
-      }
-    }
-  } finally {
-    await world.stop();
-    currentWorld = null;
-  }
-  return actual.join(' ');
-}
-
-
-export function describeRows(title: string, matrixRows: IMatrixRow[], open: Opener): void {
-  describe(title, () => {
-    describe.each([['on', true], ['off', false]])('user-owned workflows %s', (_label, on) => {
-      for (const row of matrixRows) {
-        // MATRIX_SHOW_FINDINGS=1 runs known-finding rows as ordinary tests, to see their cells.
-        const test = row.knownFinding && !process.env.MATRIX_SHOW_FINDINGS ? it.failing : it;
-        test(`${row.door} on ${row.resource}${row.knownFinding ? ' (known finding)' : ''}`, async () => {
-          const expected = expectedCells(row, on as boolean);
-          const actual = await runRow(row, on as boolean, open);
-          expect(cellDifferences(expected, actual)).toEqual([]);
-        });
-        if (row.undecided) {
-          it.skip(`${row.door} on ${row.resource}: ${undecidedCount(row.cells)} cells not checked, rule under decision (${row.undecided})`, (): void => undefined);
+    const text = await new Promise<string>((resolve, reject) => {
+      let received = '';
+      let announced = false;
+      const request = http.get({ host: '127.0.0.1', port, path: '/activity/stream', headers }, (response) => {
+        response.setEncoding('utf8');
+        if (response.statusCode !== 200) {
+          clearTimeout(timer);
+          response.resume();
+          resolve('');
+          return;
         }
-      }
+        response.on('data', (chunk: string) => {
+          received += chunk;
+          if (!announced && received.includes('event: hello')) {
+            announced = true;
+            const facts = runFactsOf(run);
+            announceRunStarted(ref.runId, ref.runDefinitionId, facts);
+            announceRunFinished(ref.runId, ref.runDefinitionId, 'complete', facts);
+            announceTicketChanged('created', { _id: marker, createdBy: user?._id });
+          }
+          if (received.includes(marker)) {
+            clearTimeout(timer);
+            request.destroy();
+            resolve(received);
+          }
+        });
+      });
+      const timer = setTimeout(() => {
+        request.destroy();
+        reject(new Error(`The activity stream did not deliver its marker to ${principal}`));
+      }, STREAM_WAIT_MS);
+      request.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
     });
-  });
+    const frames = framesOf(text);
+    const sent = (event: string) => frames.some((frame) => frame.event === event && frame.data?.instanceId === ref.runId);
+    const started = sent('run.started');
+    const finished = sent('run.finished');
+    if (started !== finished) throw new Error(`The activity stream sent ${principal} one of the two events of ${ref.runId}`);
+    return { allowed: started, changed: false };
+  } finally {
+    (server as any).closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 beforeAll(() => {
@@ -298,12 +357,13 @@ beforeAll(() => {
     secretOrKey: SECRET,
     passReqToCallback: true,
   }, (req: any, payload: any, done: any) => {
-    const user = currentWorld ? PRINCIPALS.map((p) => currentWorld!.userOf(p)).find((u) => u?._id === payload.userId) : null;
+    const world = currentWorld();
+    const user = world ? PRINCIPALS.map((p) => world.userOf(p)).find((u) => u?._id === payload.userId) : null;
     if (!user) return done(null, false);
     req.context.user = user;
     return done(null, user);
   }));
-  jest.spyOn(WorkflowRunner, 'getInstance').mockImplementation(() => currentWorld?.runner as any);
+  jest.spyOn(WorkflowRunner, 'getInstance').mockImplementation(() => currentWorld()?.runner as any);
 });
 
 afterAll(() => jest.restoreAllMocks());
@@ -325,9 +385,15 @@ describe('the gates the matrix reads from the resolvers', () => {
     expect([...new Set(REST_ROWS.map((row) => row.door))].sort()).toEqual(declared);
   });
 
-  it.each(PENDING_DOORS.map((pending) => [pending.door, pending.package]))('has a place for %s (%s)', () => {
-    // Rows are added to accessMatrixTable.ts when that package is merged.
-    expect(PENDING_DOORS.length).toBeGreaterThan(0);
+  it('covers every route of the activity router', () => {
+    const declared = (ActivityRouter as any).stack.filter((layer: any) => layer.route)
+      .flatMap((layer: any) => Object.keys(layer.route.methods).map((m) => `${m.toUpperCase()} /activity${layer.route.path}`));
+    expect([...new Set(STREAM_ROWS.map((row) => row.door))]).toEqual(declared);
+  });
+
+  it('lists as pending only doors that have no rows yet', () => {
+    const doors = new Set([...GRAPHQL_ROWS, ...REST_ROWS, ...STREAM_ROWS, ...INVOKE_ROWS].map((row) => row.door.replace(/\(.*\)$/, '')));
+    expect(PENDING_DOORS.filter((pending) => doors.has(pending.door))).toEqual([]);
   });
 });
 
@@ -335,5 +401,7 @@ describeRows('GraphQL doors, through the service and the resolvers\' gates', GRA
   (world, principal, row) => openGraphQLDoor(world, principal, row.door, row.resource, serviceCall(world, principal)));
 
 describeRows('REST doors', REST_ROWS, openRestDoor);
+
+describeRows('the live activity stream', STREAM_ROWS, openStreamDoor);
 
 describeRows('invoke_workflow', INVOKE_ROWS, (world, principal, row) => openInvokeDoor(world, principal, row.resource));

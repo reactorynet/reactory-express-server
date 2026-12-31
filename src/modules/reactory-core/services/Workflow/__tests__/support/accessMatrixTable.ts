@@ -273,19 +273,22 @@ export const REST_ROWS: IMatrixRow[] = [
   { door: 'REST GET /configs', resource: 'none', cells: WORKFLOW_ADMINS },
 ];
 
+/**
+ * The live activity stream (`routes/activity/Activity.ts`): a run event
+ * reaches a signed-in viewer only when the viewer could read the run, under
+ * the run rule (`RUN` above, decision D11).
+ */
+export const STREAM_ROWS: IMatrixRow[] = rows('GET /activity/stream', RUNS, (r) => and(SIGNED_IN, RUN[r]));
+
 /** Starting a workflow from a run of the principal's own, through the `invoke_workflow` step. */
 export const INVOKE_ROWS: IMatrixRow[] = rows('invoke_workflow', WORKFLOWS, (r) => VIEW[r]);
 
 /**
- * Doors other packages are changing. Add their rows here when their pull
- * requests are merged into the feature branch:
- *
- * - WP-36, the live activity stream (`GET /activity/stream`): a run event
- *   reaches a viewer only under the run rule (`RUN` above, decision D11).
+ * Doors other packages are changing, by door and package, while their pull
+ * requests are open. Add their rows to the tables above when they are merged
+ * into the feature branch, and take them out of this list. None at present.
  */
-export const PENDING_DOORS: Array<{ door: string; package: string }> = [
-  { door: 'GET /activity/stream', package: 'WP-36' },
-];
+export const PENDING_DOORS: Array<{ door: string; package: string }> = [];
 
 /** The cells of a row with the switch on or off. */
 export function expectedCells(row: IMatrixRow, userWorkflowsOn: boolean): string {
