@@ -1,5 +1,6 @@
 """
-Workspace management (WP-01) — `.code-workspace` files.
+Workspace management (WP-01) — `.code-workspace` files — and the git read model
+for their folders (WP-04).
 
 A workspace here is a standard VS Code workspace file: `folders` and nothing
 Reactory owns (D1). The file is read as JSONC, and a write replaces only the
@@ -11,6 +12,11 @@ Removing a folder from a workspace is metadata only — nothing on disk is delet
 
 Discovery and "recent workspaces" are deliberately absent (Q2): the client asks
 for a workspace by path, and for the one folder a new workspace is suggested in.
+
+Git state is resolved per repository root (Q1). `git` on a folder, or on a path
+inside a folder, is null when it is not git controlled — that null is the signal
+the explorer draws its badge from. Remotes leave the server as web addresses
+only (D2): a remote URL can carry a token.
 """
 type ReactoryWorkspace {
   """Absolute path of the `.code-workspace` file."""
@@ -19,12 +25,15 @@ type ReactoryWorkspace {
   name: String!
   """Absolute path of the `.code-workspace` file."""
   path: String!
-  """
-  The folders the file lists, in the order it lists them.
-  WP-04 adds `git: ReactoryWorkspaceGitInfo` beside this field; the service
-  already carries the `git` key, null, for it to fill in.
-  """
+  """The folders the file lists, in the order it lists them."""
   folders: [ReactoryWorkspaceFolder!]!
+  """
+  The folders' repositories rolled up: whether any folder is git controlled,
+  whether any is dirty, the sum of the changed / ahead / behind counts, and the
+  remotes of every repository. Null when no folder is a repository. A workspace
+  with a single repository reports that repository's own state.
+  """
+  git: ReactoryWorkspaceGitInfo
 }
 
 """One entry of a workspace's `folders` array, resolved."""
@@ -41,6 +50,69 @@ type ReactoryWorkspaceFolder {
   root, so an entry pointing anywhere else reports false.
   """
   exists: Boolean!
+  """
+  The repository holding this folder, or null when it is not git controlled.
+  Resolved from the folder itself (Q1): a plain directory containing repositories
+  reports null here, and each repository reports its own state when expanded.
+  """
+  git: ReactoryWorkspaceGitInfo
+}
+
+"""
+One remote of a repository. Git state leaves the server as its web address (D2):
+`webUrl` is the browsable https page with credentials stripped, and `url` is
+present only when the configured address carries no userinfo at all.
+"""
+type ReactoryGitRemote {
+  name: String!
+  """The remote's web page, credentials stripped. Null for a local path or an unknown host."""
+  webUrl: String
+  """The configured address, only when it holds nothing that could be a credential."""
+  url: String
+}
+
+"""
+The git state of the repository holding a folder — or of the workspace, rolled
+up. `null` on a folder is the "not git controlled" signal.
+"""
+type ReactoryWorkspaceGitInfo {
+  """The repository root git reported, or null for a multi-repository roll-up."""
+  repositoryRoot: String
+  isGitRepo: Boolean!
+  """The branch HEAD is on, or null when HEAD is detached."""
+  branch: String
+  detached: Boolean!
+  ahead: Int!
+  behind: Int!
+  """The short sha HEAD points at, when there is a commit."""
+  head: String
+  dirty: Boolean!
+  """Tracked changes plus untracked entries, as `git status` counts them."""
+  changedCount: Int!
+  remotes: [ReactoryGitRemote!]!
+}
+
+"""One branch of a repository: a local branch, or a remote-tracking branch."""
+type ReactoryGitBranch {
+  """The branch name without its ref prefix; for a remote branch, without `<remote>/`."""
+  name: String!
+  isCurrent: Boolean!
+  isRemote: Boolean!
+  """The remote the branch belongs to, when it has one."""
+  remote: String
+  """The short sha of the branch tip."""
+  head: String
+  ahead: Int!
+  behind: Int!
+  """ISO-8601 commit date of the tip."""
+  lastCommitAt: String
+}
+
+type ReactoryGitBranchList {
+  """The branch HEAD is on, or null when HEAD is detached."""
+  current: String
+  local: [ReactoryGitBranch!]!
+  remote: [ReactoryGitBranch!]!
 }
 
 """
@@ -53,11 +125,15 @@ A refused workspace operation. The codes the client may rely on:
 - `INVALID_PATH` — a blank path, a `..` segment, a name containing a separator,
   or no signed-in user
 - `PATH_OUTSIDE_WORKSPACE` — the path is outside the user's home folder and the
-  per-user workspace root
+  per-user workspace root, or outside the folders the workspace lists
 - `FOLDER_MISSING` — on add, the folder is not a folder on disk; on remove, the
-  folder is not part of this workspace
+  folder is not part of this workspace; on a git read, the path is not a folder
 - `FOLDER_EXISTS` — the folder is already part of this workspace
 - `FOLDER_DUPLICATE` — the same folder is listed more than once in the request
+- `NOT_A_GIT_REPO` — the folder (or path) is not inside a git repository
+- `GIT_UNAVAILABLE` — git is not installed on this host, or git could not read the
+  repository (a damaged index, a checkout too large to status); `details` carries
+  git's own message
 """
 type ReactoryWorkspaceError {
   code: String!
@@ -94,13 +170,16 @@ input WorkspaceFolderInput {
 union ReactoryWorkspaceResult = ReactoryWorkspace | ReactoryWorkspaceError
 union ReactoryWorkspaceDefaultRootResult = ReactoryWorkspaceDefaultRoot | ReactoryWorkspaceError
 union ReactoryWorkspaceDeleteResult = ReactoryWorkspaceDeleteSuccess | ReactoryWorkspaceError
+union ReactoryWorkspaceGitInfoResult = ReactoryWorkspaceGitInfo | ReactoryWorkspaceError
+union ReactoryGitBranchResult = ReactoryGitBranchList | ReactoryWorkspaceError
 
 type Query {
   """
-  Read one workspace file and its resolved folders.
+  Read one workspace file and its resolved folders, each folder carrying its
+  git state where the folder is a repository.
 
-  `refresh` is accepted for forward compatibility; this build reads the file
-  from disk on every call.
+  `refresh` is accepted for forward compatibility; the workspace file is read
+  from disk on every call (git readings are cached for a few seconds).
   """
   ReactoryWorkspace(workspace: String!, refresh: Boolean): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
 
@@ -109,6 +188,20 @@ type Query {
   `APP_DATA_ROOT`, which the CDN publishes anonymously.
   """
   ReactoryWorkspaceDefaultRoot: ReactoryWorkspaceDefaultRootResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  The git state of the repository holding `path` — any directory inside one of
+  the workspace's folders. This is the nested-repo badge (Q1): a workspace folder
+  that is a plain directory containing repositories reports `NOT_A_GIT_REPO`,
+  and each child that is a repository root reports its own state.
+  """
+  ReactoryWorkspaceGitInfo(workspace: String!, path: String!): ReactoryWorkspaceGitInfoResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  The local and remote-tracking branches of the repository holding `folder`.
+  `folder` is a folder the workspace lists, or a directory inside one.
+  """
+  ReactoryWorkspaceGitBranches(workspace: String!, folder: String!): ReactoryGitBranchResult @auth(roles: ["USER", "ADMIN"])
 }
 
 type Mutation {

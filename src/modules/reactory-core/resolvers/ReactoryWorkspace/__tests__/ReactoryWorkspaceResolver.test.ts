@@ -31,6 +31,9 @@ describe('ReactoryWorkspaceResolver', () => {
   beforeEach(() => {
     workspaceService = {
       read: jest.fn(),
+      readWithGit: jest.fn(),
+      gitInfo: jest.fn(),
+      gitBranches: jest.fn(),
       defaultRoot: jest.fn(),
       create: jest.fn(),
       addFolder: jest.fn(),
@@ -53,7 +56,12 @@ describe('ReactoryWorkspaceResolver', () => {
     );
     const map = harvest();
 
-    expect(Object.keys(map.Query).sort()).toEqual(['ReactoryWorkspace', 'ReactoryWorkspaceDefaultRoot']);
+    expect(Object.keys(map.Query).sort()).toEqual([
+      'ReactoryWorkspace',
+      'ReactoryWorkspaceDefaultRoot',
+      'ReactoryWorkspaceGitBranches',
+      'ReactoryWorkspaceGitInfo',
+    ]);
     expect(Object.keys(map.Mutation).sort()).toEqual([
       'ReactoryAddWorkspaceFolder',
       'ReactoryCreateWorkspace',
@@ -73,15 +81,112 @@ describe('ReactoryWorkspaceResolver', () => {
     });
   });
 
-  it('reads a workspace through core.ReactoryWorkspaceService@1.0.0', () => {
-    const view = { __typename: 'ReactoryWorkspace', id: '/w/a.code-workspace', folders: [] as unknown[] };
-    workspaceService.read.mockReturnValue(view);
+  it('declares both git queries USER/ADMIN, and the git fields on the workspace and its folders', () => {
+    const sdl = fs.readFileSync(
+      path.join(__dirname, '../../../graph/types/System/Workspace.graphql'),
+      'utf8',
+    );
 
-    const result = harvest().Query.ReactoryWorkspace({}, { workspace: '/w/a.code-workspace', refresh: true }, context);
+    ['ReactoryWorkspaceGitInfo', 'ReactoryWorkspaceGitBranches'].forEach((name) => {
+      const line = sdl.split('\n').find((candidate) => candidate.trim().startsWith(`${name}(`));
+      expect(line).toBeDefined();
+      expect(line).toContain('@auth(roles: ["USER", "ADMIN"])');
+    });
+    expect(sdl).toMatch(/type ReactoryWorkspaceGitInfo \{[\s\S]*?branch: String/);
+    expect(sdl).toMatch(/type ReactoryGitBranch \{[\s\S]*?lastCommitAt: String/);
+    expect(sdl).toMatch(/type ReactoryGitBranchList \{[\s\S]*?remote: \[ReactoryGitBranch!\]!/);
+    expect(sdl).toMatch(/union ReactoryGitBranchResult = ReactoryGitBranchList \| ReactoryWorkspaceError/);
+  });
+
+  it('reads a workspace through core.ReactoryWorkspaceService@1.0.0', async () => {
+    const view = { __typename: 'ReactoryWorkspace', id: '/w/a.code-workspace', folders: [] as unknown[] };
+    workspaceService.readWithGit.mockResolvedValue(view);
+
+    const result = await harvest().Query.ReactoryWorkspace(
+      {},
+      { workspace: '/w/a.code-workspace', refresh: true },
+      context,
+    );
 
     expect(context.getService).toHaveBeenCalledWith(WORKSPACE_SERVICE_ID);
-    expect(workspaceService.read).toHaveBeenCalledWith('/w/a.code-workspace');
+    expect(workspaceService.readWithGit).toHaveBeenCalledWith('/w/a.code-workspace');
     expect(result).toBe(view);
+  });
+
+  it('returns the repository holding a path from the service', async () => {
+    const info = { __typename: 'ReactoryWorkspaceGitInfo', isGitRepo: true, branch: 'main' };
+    workspaceService.gitInfo.mockResolvedValue(info);
+
+    const result = await harvest().Query.ReactoryWorkspaceGitInfo(
+      {},
+      { workspace: '/w/all.code-workspace', path: 'server' },
+      context,
+    );
+
+    expect(workspaceService.gitInfo).toHaveBeenCalledWith('/w/all.code-workspace', 'server');
+    expect(result).toBe(info);
+  });
+
+  it('returns a branch list from the service', async () => {
+    const list = { __typename: 'ReactoryGitBranchList', current: 'main', local: [] as unknown[], remote: [] as unknown[] };
+    workspaceService.gitBranches.mockResolvedValue(list);
+
+    const result = await harvest().Query.ReactoryWorkspaceGitBranches(
+      {},
+      { workspace: '/w/all.code-workspace', folder: '/w/server' },
+      context,
+    );
+
+    expect(workspaceService.gitBranches).toHaveBeenCalledWith('/w/all.code-workspace', '/w/server');
+    expect(result).toBe(list);
+  });
+
+  it('turns a git refusal into the union error arm', async () => {
+    workspaceService.gitInfo.mockRejectedValue(new WorkspaceError('NOT_A_GIT_REPO', 'not a repo', '/w/plain'));
+
+    const result = await harvest().Query.ReactoryWorkspaceGitInfo(
+      {},
+      { workspace: '/w/all.code-workspace', path: 'plain' },
+      context,
+    );
+
+    expect(result).toEqual({
+      __typename: 'ReactoryWorkspaceError',
+      code: 'NOT_A_GIT_REPO',
+      message: 'not a repo',
+      details: '/w/plain',
+    });
+  });
+
+  it('turns an unreadable repository into a coded refusal rather than a GraphQL error', async () => {
+    workspaceService.gitInfo.mockRejectedValue(
+      new WorkspaceError('GIT_UNAVAILABLE', 'git could not read the repository holding /w/app', 'status: fatal: index file corrupt'),
+    );
+
+    const result = await harvest().Query.ReactoryWorkspaceGitInfo(
+      {},
+      { workspace: '/w/all.code-workspace', path: 'app' },
+      context,
+    );
+
+    expect(result).toEqual({
+      __typename: 'ReactoryWorkspaceError',
+      code: 'GIT_UNAVAILABLE',
+      message: 'git could not read the repository holding /w/app',
+      details: 'status: fatal: index file corrupt',
+    });
+  });
+
+  it('lets an unexpected async error reject instead of becoming a refusal', async () => {
+    workspaceService.gitBranches.mockRejectedValue(new TypeError('boom'));
+
+    await expect(
+      harvest().Query.ReactoryWorkspaceGitBranches(
+        {},
+        { workspace: '/w/all.code-workspace', folder: '/w/a' },
+        context,
+      ),
+    ).rejects.toThrow(TypeError);
   });
 
   it('returns the suggested root from the service', () => {
@@ -119,12 +224,10 @@ describe('ReactoryWorkspaceResolver', () => {
     });
   });
 
-  it('reports no details when the refusal has none', () => {
-    workspaceService.read.mockImplementation(() => {
-      throw new WorkspaceError('WORKSPACE_NOT_FOUND', 'No workspace file there');
-    });
+  it('reports no details when the refusal has none', async () => {
+    workspaceService.readWithGit.mockRejectedValue(new WorkspaceError('WORKSPACE_NOT_FOUND', 'No workspace file there'));
 
-    const result = harvest().Query.ReactoryWorkspace({}, { workspace: '/nope.code-workspace' }, context);
+    const result = await harvest().Query.ReactoryWorkspace({}, { workspace: '/nope.code-workspace' }, context);
 
     expect(result).toEqual({
       __typename: 'ReactoryWorkspaceError',
@@ -160,6 +263,6 @@ describe('ReactoryWorkspaceResolver', () => {
     context.hasRole = jest.fn(() => false);
 
     expect(() => harvest().Query.ReactoryWorkspace({}, { workspace: '/w/a.code-workspace' }, context)).toThrow();
-    expect(workspaceService.read).not.toHaveBeenCalled();
+    expect(workspaceService.readWithGit).not.toHaveBeenCalled();
   });
 });
