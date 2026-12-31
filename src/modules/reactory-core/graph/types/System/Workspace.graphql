@@ -134,6 +134,15 @@ A refused workspace operation. The codes the client may rely on:
 - `GIT_UNAVAILABLE` — git is not installed on this host, or git could not read the
   repository (a damaged index, a checkout too large to status); `details` carries
   git's own message
+- `INVALID_NAME` — item CRUD (WP-03, D5): a leaf name that is empty, names `.`
+  or `..`, holds a path separator or a null byte, or begins or ends with
+  whitespace
+- `ITEM_EXISTS` — on create, something is already there; on rename, the new
+  name is taken (a rename that only changes case is allowed)
+- `ITEM_NOT_FOUND` — on rename or delete, there is nothing at that path; on
+  create, the folder to create in is not there
+- `DIRECTORY_NOT_EMPTY` — a folder that still holds something, deleted without
+  `recursive: true`. Nothing is removed
 """
 type ReactoryWorkspaceError {
   code: String!
@@ -232,4 +241,46 @@ type Mutation {
   Refuses a path that is not a `.code-workspace` file.
   """
   ReactoryDeleteWorkspace(workspace: String!): ReactoryWorkspaceDeleteResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Create a folder inside one of the workspace's folders (WP-03, decision D5).
+
+  `folder` is the workspace folder, named as the file stores it, by its label,
+  or by the absolute path the read model returns. `path` is the folder to create
+  the new one in — absolute, or relative to `folder`; `.` and a blank path both
+  mean the workspace folder itself. `name` is the new leaf name.
+
+  The workspace file is not touched: this writes to disk only, and it never
+  deletes. That is the point of D5 — removing a folder from a workspace stays
+  metadata only, and this is the separate, explicit action.
+  """
+  ReactoryWorkspaceCreateFolder(workspace: String!, folder: String!, path: String!, name: String!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Create a file inside one of the workspace's folders (WP-03, decision D5).
+  `content` is written as it stands; left out, the file is created empty. An
+  existing file is never overwritten (`ITEM_EXISTS`).
+  """
+  ReactoryWorkspaceCreateFile(workspace: String!, folder: String!, path: String!, name: String!, content: String): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Rename a file or folder inside one of the workspace's folders (WP-03, D5), in
+  the folder it already sits in. `path` is the item, `name` its new leaf name.
+  A symbolic link is never renamed (`PATH_OUTSIDE_WORKSPACE`), and a workspace
+  folder itself cannot be renamed here (`INVALID_PATH`).
+  """
+  ReactoryWorkspaceRenameItem(workspace: String!, folder: String!, path: String!, name: String!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Delete a file or folder inside one of the workspace's folders (WP-03, D5).
+
+  A folder that still holds something is refused with `DIRECTORY_NOT_EMPTY`
+  unless `recursive` is true; when it is refused, nothing is removed. A symbolic
+  link is never followed: one named as the item is refused
+  (`PATH_OUTSIDE_WORKSPACE`), and one inside a folder deleted recursively is
+  unlinked while its target is left alone. A workspace folder itself cannot be
+  deleted here (`INVALID_PATH`) — removing it from the workspace is metadata
+  only, and deleting it is a deliberate action outside the workspace.
+  """
+  ReactoryWorkspaceDeleteItem(workspace: String!, folder: String!, path: String!, recursive: Boolean): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
 }
