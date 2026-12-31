@@ -59,18 +59,20 @@ const uiSchema: any = {
     },
     'ui:grid-layout': [
       {
-        lifecycle: { xs: 12, sm: 6, md: 4, lg: 4, xl: 4 },
-        scheduler: { xs: 12, sm: 6, md: 4, lg: 4, xl: 4 },
-        performance: { xs: 12, sm: 12, md: 4, lg: 4, xl: 4 }
+        // No performance card: workflowMetrics has no throughput or queue data.
+        lifecycle: { xs: 12, sm: 6, md: 6, lg: 6, xl: 6 },
+        scheduler: { xs: 12, sm: 6, md: 6, lg: 6, xl: 6 }
       }
     ],
     lifecycle: {
       'ui:widget': 'CardWidget',
       'ui:options': {
         title: 'Active Workflows',
-        description: '${formData?.metrics?.lifecycle?.activeInstances || 0} instances running',
+        description: '${formData?.activeInstances || 0} instances running',
         displayValue: true,
-        value: '${formData?.metrics?.lifecycle?.activeInstances || 0}',
+        // The card receives its own field (metrics.lifecycle) as formData and
+        // shows what `mapping` puts in `value`.
+        mapping: { 'formData.activeInstances': { key: 'value', default: 0 } },
         headerOptions: {
           sx: {
             display: 'flex',
@@ -86,15 +88,15 @@ const uiSchema: any = {
             onClick: 'event:lifecycle:viewActive'
           },
           {
-            label: 'View Completed (${formData?.metrics?.lifecycle?.completedInstances || 0})',
+            label: 'View Completed (${formData?.completedInstances || 0})',
             icon: 'check_circle',
             onClick: 'event:lifecycle:viewCompleted'
           },
           {
-            label: 'View Failed (${formData?.metrics?.lifecycle?.failedInstances || 0})',
+            label: 'View Failed (${formData?.failedInstances || 0})',
             icon: 'error',
             onClick: 'event:lifecycle:viewFailed',
-            visible: '${formData?.metrics?.lifecycle?.failedInstances > 0}'
+            visible: '${formData?.failedInstances > 0}'
           }
         ]
       }
@@ -103,9 +105,9 @@ const uiSchema: any = {
       'ui:widget': 'CardWidget',
       'ui:options': {
         title: 'Active Schedules',
-        description: '${formData?.metrics?.scheduler?.executionsToday || 0} runs today',
+        description: '${formData?.executionsToday || 0} runs today',
         displayValue: true,
-        value: '${formData?.metrics?.scheduler?.activeSchedules || 0}',
+        mapping: { 'formData.activeSchedules': { key: 'value', default: 0 } },
         headerOptions: {
           sx: {
             display: 'flex',
@@ -121,13 +123,13 @@ const uiSchema: any = {
             onClick: 'event:scheduler:viewActive'
           },
           {
-            label: 'View Missed (${formData?.metrics?.scheduler?.missedExecutions || 0})',
+            label: 'View Missed (${formData?.missedExecutions || 0})',
             icon: 'warning',
             onClick: 'event:scheduler:viewMissed',
-            visible: '${formData?.metrics?.scheduler?.missedExecutions > 0}'
+            visible: '${formData?.missedExecutions > 0}'
           },
           {
-            label: 'Next: ${formData?.metrics?.scheduler?.nextExecution ? reactory.utils.moment(formData.metrics.scheduler.nextExecution).fromNow() : "N/A"}',
+            label: 'Next: ${formData?.nextExecution ? reactory.utils.moment(formData.nextExecution).fromNow() : "N/A"}',
             icon: 'schedule_send',
             onClick: 'event:scheduler:viewNext'
           }
