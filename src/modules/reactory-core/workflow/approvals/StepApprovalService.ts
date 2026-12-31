@@ -17,9 +17,10 @@
 import { BadRequestError, InsufficientPermissions } from '@reactory/server-core/exceptions';
 import type { IWorkflowPrincipal } from '../access/types';
 import { mayAnswerStepApproval } from './mayAnswerStepApproval';
-import { stepApprovalExpiryMs } from './approvalExpirySetting';
+import { stepApprovalExpiryMs, stepApprovalOpenRequestLimit } from './approvalSettings';
 import {
   STEP_APPROVAL_EVENT,
+  STEP_APPROVAL_QUEUE_EVENT,
   type IStepApprovalAnswer,
   type IStepApprovalRequest,
   type IStepApprovalStore,
@@ -93,6 +94,8 @@ export interface IStepApprovalServiceDependencies {
   now?: () => Date;
   /** The waiting period for a new request in a client, in ms. */
   expiryMs?: (clientKey: string) => Promise<number>;
+  /** How many requests one run of a client may have open. */
+  openRequestLimit?: (clientKey: string) => Promise<number>;
   /** Publishes the wake event. */
   publish: (eventName: string, eventKey: string, eventData: unknown, tenantId: string | null) => Promise<void>;
   /** The engine instance of a run, or null. */
@@ -172,9 +175,20 @@ export class StepApprovalService {
 
   // ── requests ──────────────────────────────────────────────────────────────
 
-  /** Make a pending request for one execution, give the owner a task, notify who may answer, audit it. */
+  /** How many requests one run of this client may have open (`workflow.approvals.limits`). */
+  async openRequestLimit(clientKey: string): Promise<number> {
+    return (this.deps.openRequestLimit || stepApprovalOpenRequestLimit)(clientKey);
+  }
+
+  /**
+   * Make a pending request for one execution, give the owner a task, audit
+   * it, and notify who may answer when the run had no other open request:
+   * they hear about a run once while it has open requests. The caller keeps
+   * the run within its open-request limit.
+   */
   async request(execution: IStepApprovalExecution): Promise<IStepApprovalRequest> {
     const now = this.now();
+    const alreadyOpen = (await this.deps.store.listPendingForInstance(execution.instanceId, 1)).length > 0;
     const expiry = await (this.deps.expiryMs || stepApprovalExpiryMs)(execution.clientKey);
     const starter = await this.describe(execution.starterId);
     const clientId = await this.clientIdOf(execution.clientKey);
@@ -221,8 +235,8 @@ export class StepApprovalService {
       }
     }
 
-    const recipients = new Set<string>([request.ownerId]);
-    if (this.deps.listClientAdministrators) {
+    const recipients = new Set<string>(alreadyOpen ? [] : [request.ownerId]);
+    if (!alreadyOpen && this.deps.listClientAdministrators) {
       try {
         (await this.deps.listClientAdministrators(request.clientKey, request.clientId))
           .slice(0, STEP_APPROVAL_NOTIFY_LIMIT)
@@ -516,11 +530,15 @@ export class StepApprovalService {
     return { expired, woken };
   }
 
-  /** Publish the wake event for a request's current state. Never throws. */
+  /**
+   * Publish the wake event for a request's current state, and wake the run's
+   * executions that wait for room under its open-request limit. Never throws.
+   */
   async wake(request: IStepApprovalRequest): Promise<boolean> {
     const at = this.now();
     try {
       await this.deps.publish(STEP_APPROVAL_EVENT, request.id, { requestId: request.id }, request.tenantId);
+      await this.deps.publish(STEP_APPROVAL_QUEUE_EVENT, request.instanceId, { instanceId: request.instanceId }, request.tenantId);
       await this.deps.store.markWoken(request.id, at);
       return true;
     } catch (error) {

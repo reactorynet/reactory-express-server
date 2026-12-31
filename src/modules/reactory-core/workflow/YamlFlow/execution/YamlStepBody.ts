@@ -34,7 +34,7 @@ import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
 import { failStepForIdentity } from './WorkflowIdentity';
 import { decideStepTrust, recordStepTrustRefusal } from './StepTrustGuard';
-import { gateStepApproval, STEP_APPROVAL_EVENT } from './StepApprovalGate';
+import { gateStepApproval, STEP_APPROVAL_EVENT, STEP_APPROVAL_QUEUE_EVENT } from './StepApprovalGate';
 import { keepTerminatedByStep } from './TerminatedByStep';
 import { resolveStepSecrets } from './StepSecretResolution';
 import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
@@ -634,6 +634,19 @@ export class YamlStepBody extends StepBody {
         stampLastActivity(context.workflow);
         throw ended;
       }
+      if (gate.kind === 'queue') {
+        // Over the run's open-request limit: no request yet. Wait for one of the
+        // run's requests to change state, then look again.
+        (data as any).__approval = { status: 'queued', stepId: def.id, stepType: trust.stepType };
+        logger.info(`Step "${def.id}" (${def.type}) waits for room to ask for approval (at most ${gate.limit} open requests per run)`);
+        if (pointer) {
+          pointer.eventPublished = false;
+          pointer.eventData = undefined;
+        }
+        stampLastActivity(context.workflow);
+        const instanceId = String((context as any).workflow?.id || data.__workflow?.instanceId || '');
+        return ExecutionResult.waitForEvent(STEP_APPROVAL_QUEUE_EVENT, instanceId, new Date());
+      }
       if (gate.kind === 'wait') {
         // What readers of the run see: which step waits, since when, until when.
         (data as any).__approval = {
@@ -663,7 +676,7 @@ export class YamlStepBody extends StepBody {
       );
       // The wake that brought the step here was the approval's, not the step's own:
       // the step starts fresh, as if it had never waited.
-      if (pointer && pointer.eventName === STEP_APPROVAL_EVENT) {
+      if (pointer && (pointer.eventName === STEP_APPROVAL_EVENT || pointer.eventName === STEP_APPROVAL_QUEUE_EVENT)) {
         pointer.eventPublished = false;
         pointer.eventData = undefined;
         pointer.eventName = undefined;

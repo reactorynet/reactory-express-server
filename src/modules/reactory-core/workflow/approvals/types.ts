@@ -15,6 +15,14 @@
 export const STEP_APPROVAL_EVENT = 'workflow.step_approval.answered';
 
 /**
+ * The event an execution waits on, keyed by the run's instance id, when its
+ * run already has as many open requests as its client allows. Published
+ * whenever one of the run's requests changes state; it only wakes, and the
+ * execution then looks again.
+ */
+export const STEP_APPROVAL_QUEUE_EVENT = 'workflow.step_approval.queue';
+
+/**
  * - `pending`: waiting for an answer;
  * - `approved`: approved, once or for the rest of the run (`answer.scope`);
  * - `rejected`: rejected with a reason; the run ends;

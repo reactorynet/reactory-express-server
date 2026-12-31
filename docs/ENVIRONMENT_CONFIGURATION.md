@@ -447,9 +447,19 @@ How long a step approval request in a shared run of a promoted workflow waits fo
 | `days` | The period in days (fractions allowed). |
 | `hours` | The period in hours, instead of `days`. |
 
-A plain number in `data` is read as days. The period must be between 1 hour and 30 days. A client without the setting, a value out of range, both fields at once, anything malformed, a client that is not found and a lookup that fails all mean the default, **7 days**; an out-of-range value is not clamped. The period is read when a request is made and its expiry time is stored on the request, so changing the setting does not move requests already open. Each server keeps a client's value for 60 seconds. Every server looks for expired requests at start and every 60 seconds, and an answer and an expiry that race are decided by one write to the request, so exactly one wins. There is no environment variable. Read by `src/modules/reactory-core/workflow/approvals/approvalExpirySetting.ts`.
+A plain number in `data` is read as days. The period must be between 1 hour and 30 days. A client without the setting, a value out of range, both fields at once, anything malformed, a client that is not found and a lookup that fails all mean the default, **7 days**; an out-of-range value is not clamped. The period is read when a request is made and its expiry time is stored on the request, so changing the setting does not move requests already open. Each server keeps a client's value for 60 seconds. Every server looks for expired requests at start and every 60 seconds, and an answer and an expiry that race are decided by one write to the request, so exactly one wins. There is no environment variable. Read by `src/modules/reactory-core/workflow/approvals/approvalSettings.ts`.
 
 While `workflow.definitions.enabled` is off, nobody can answer a request; waiting runs keep waiting and end when their requests expire.
+
+### Client setting `workflow.approvals.limits`
+
+How many step approval requests one run may have open at once:
+
+```json
+{ "name": "workflow.approvals.limits", "data": { "openRequestsPerRun": 10 } }
+```
+
+A whole number from 1 to 100; anything else, or no setting, means the default, **10**. An execution of a privileged step that would go over it makes no request, no task for the owner and no notification; it waits, and is looked at again whenever one of the run's requests is answered, expires or is closed. An approval for the rest of the run covers such an execution like any other. Whatever the limit, the owner and the client's workflow administrators are notified once per run while it has open requests, not once per request. Each server keeps a client's value for 60 seconds. Read by `src/modules/reactory-core/workflow/approvals/approvalSettings.ts`, with `workflow.approvals.expiry`.
 
 ### Keeping servers in step (`REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS`)
 

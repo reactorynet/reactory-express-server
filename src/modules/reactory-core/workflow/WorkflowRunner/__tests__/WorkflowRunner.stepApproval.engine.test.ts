@@ -67,7 +67,7 @@ import { USER_KEYCHAIN_SERVICE_ID } from '../../../services/Keychain/errors';
 import { InMemoryStepApprovalStore } from '../../approvals/__tests__/support/InMemoryStepApprovalStore';
 import { getStepApprovals } from '../../approvals/runtime';
 import { StepApprovalNotFoundError, StepApprovalService } from '../../approvals/StepApprovalService';
-import { STEP_APPROVAL_EVENT, type IStepApprovalRequest } from '../../approvals/types';
+import { STEP_APPROVAL_EVENT, STEP_APPROVAL_QUEUE_EVENT, type IStepApprovalRequest } from '../../approvals/types';
 
 let switchOn = true;
 beforeAll(() => setUserWorkflowsSwitchLookup(async () => switchOn));
@@ -287,12 +287,14 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
   const keychainReads: Array<{ userId: string; name: string }> = [];
   const published: Array<{ key: string }> = [];
   let holdWakes = false;
+  let openLimit = 10;
 
   const approvalOptions = () => ({
     store,
     now: clock,
     sweepIntervalMs: 0,
     expiryMs: async () => HOUR,
+    openRequestLimit: async () => openLimit,
     publish: async (eventName: string, eventKey: string, eventData: unknown, tenantId: string | null) => {
       if (holdWakes) throw new Error('wakes are held by the test');
       published.push({ key: eventKey });
@@ -801,6 +803,50 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
       expect((await instance(runId)).status).toBe(RUNNABLE);
       await owner().answerStepApproval(second.id, 'REJECT', 'Only one of them');
       expect(await finished(runId)).toMatchObject({ status: TERMINATED });
+    });
+
+    it('holds a run to its open-request limit: the others wait with no request, task or notice, and go on as requests are answered', async () => {
+      openLimit = 2;
+      let mostOpen = 0;
+      let runId = '';
+      const sampler = setInterval(() => {
+        if (runId) mostOpen = Math.max(mostOpen, requestsOf(runId).filter((request) => request.status === 'pending').length);
+      }, 10);
+      try {
+        const tasksBefore = tasks.length;
+        const noticesBefore = notices.length;
+        runId = await start(member(), 'Loop', { items: [1, 2, 3, 4] });
+        const queued = async (count: number) => waitFor(async () =>
+          ((await instance(runId)).executionPointers || []).filter((pointer: any) =>
+            pointer.eventName === STEP_APPROVAL_QUEUE_EVENT && !pointer.eventPublished).length === count, 30000, `${count} executions to queue`);
+        await queued(2);
+        const open = requestsOf(runId).filter((request) => request.status === 'pending');
+        expect(open).toHaveLength(2);
+        expect(requestsOf(runId)).toHaveLength(2);
+        expect(tasks.length - tasksBefore).toBe(2);
+        expect((await instance(runId)).data as any).toMatchObject({ __approval: expect.objectContaining({ stepId: 'each' }) });
+        const requested = () => notices.slice(noticesBefore).filter((notice) => notice.kind === 'workflow_step_approval.requested').map((notice) => notice.userId);
+        expect(requested().sort()).toEqual([OWNER._id, ADMIN._id, ADMIN2._id].sort());
+
+        // One answered: one queued execution takes its place, and nobody is told again.
+        await owner().answerStepApproval(open[0].id, 'APPROVE_ONCE');
+        await waitFor(async () => requestsOf(runId).length === 3, 30000, 'a queued execution to ask');
+        await queued(1);
+        expect(requestsOf(runId).filter((request) => request.status === 'pending')).toHaveLength(2);
+        expect(requested()).toHaveLength(3);
+
+        // The rest of the run: the open one and the last queued one run too.
+        const next = requestsOf(runId).find((request) => request.status === 'pending')!;
+        await admin().answerStepApproval(next.id, 'APPROVE_FOR_RUN');
+        expect(await finished(runId)).toMatchObject({ status: COMPLETE });
+        expect(runsOf(runId, 'each')).toHaveLength(4);
+        expect(requestsOf(runId)).toHaveLength(3);
+        expect(tasks.length - tasksBefore).toBe(3);
+        expect(mostOpen).toBeLessThanOrEqual(2);
+      } finally {
+        clearInterval(sampler);
+        openLimit = 10;
+      }
     });
 
     it('for the rest of the run: a later privileged step runs without a new request, each execution audited', async () => {

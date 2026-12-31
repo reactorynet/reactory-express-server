@@ -94,6 +94,33 @@ describe('making a request', () => {
     expect(JSON.stringify(h.audits)).not.toContain('a resolved input');
   });
 
+  it('notifies once per run while it has open requests, and again once none is open', async () => {
+    const h = harness();
+    const first = await h.service.request(execution({ executionId: 'p1' }));
+    await h.service.request(execution({ executionId: 'p2' }));
+    await h.service.request(execution({ executionId: 'p3', instanceId: 'run-2' }));
+    const requested = () => h.notices.filter((notice) => notice.kind === 'workflow_step_approval.requested');
+    // run-1 once (owner and administrator), run-2 once.
+    expect(requested()).toHaveLength(4);
+    const second = (await h.store.listPendingForInstance('run-1', 10)).find((request) => request.id !== first.id)!;
+    await h.store.transition(first.id, ['pending'], { status: 'closed', closed: { reason: 'x', at: new Date() }, at: new Date() });
+    await h.store.transition(second.id, ['pending'], { status: 'closed', closed: { reason: 'x', at: new Date() }, at: new Date() });
+    await h.service.request(execution({ executionId: 'p4' }));
+    expect(requested()).toHaveLength(6);
+    // Every request still gets its task and its audit event.
+    expect(h.audits.filter((event) => event.action === 'workflow_step_approval.request')).toHaveLength(4);
+  });
+
+  it('wakes the run\'s queued executions with every wake of one of its requests', async () => {
+    const h = harness();
+    const request = await h.service.request(execution());
+    await h.service.wake(request);
+    expect(h.published).toEqual([
+      { name: STEP_APPROVAL_EVENT, key: request.id },
+      { name: 'workflow.step_approval.queue', key: 'run-1' },
+    ]);
+  });
+
   it('makes the request even when the task, the notices or the audit fail', async () => {
     const h = harness({
       createTask: async () => { throw new Error('no tasks'); },
@@ -129,7 +156,7 @@ describe('answering', () => {
     })]);
     expect(h.closedTasks).toEqual([{ taskId: 'task-1', outcome: 'approved' }]);
     expect(h.notices).toContainEqual({ userId: STARTER, kind: 'workflow_step_approval.approved' });
-    expect(h.published).toEqual([{ name: STEP_APPROVAL_EVENT, key: request.id }]);
+    expect(h.published.filter((event) => event.name === STEP_APPROVAL_EVENT)).toEqual([{ name: STEP_APPROVAL_EVENT, key: request.id }]);
     await expect(h.service.answer({ requestId: request.id, principal: principal(ADMIN, ['WORKFLOW_ADMIN']), decision: 'reject', reason: 'x' }))
       .rejects.toBeInstanceOf(BadRequestError);
   });
@@ -159,7 +186,7 @@ describe('answering', () => {
     h.state.promotionHolds = false;
     await expect(h.service.answer({ requestId: request.id, principal: principal(OWNER, ['USER']), decision: 'approve_once' })).rejects.toThrow(/withdrawn/);
     expect(await h.store.getById(request.id)).toMatchObject({ status: 'closed', answer: null });
-    expect(h.published).toEqual([{ name: STEP_APPROVAL_EVENT, key: request.id }]);
+    expect(h.published.filter((event) => event.name === STEP_APPROVAL_EVENT)).toEqual([{ name: STEP_APPROVAL_EVENT, key: request.id }]);
   });
 
   it('expires a request answered after its time, instead of answering it', async () => {
@@ -180,7 +207,7 @@ describe('expiry and waking', () => {
     const results = await Promise.all([h.service.expire(request), h.service.expire(request), h.service.sweep()]);
     expect(results.filter((result: any) => result && result.status === 'expired')).toHaveLength(1);
     expect(h.audits.filter((event) => event.action === 'workflow_step_approval.expire')).toHaveLength(1);
-    expect(h.published).toHaveLength(1);
+    expect(h.published.filter((event) => event.name === STEP_APPROVAL_EVENT)).toHaveLength(1);
     expect(h.notices).toContainEqual({ userId: STARTER, kind: 'workflow_step_approval.expired' });
   });
 
@@ -196,7 +223,7 @@ describe('expiry and waking', () => {
     h.advance(31_000);
     expect(await h.service.sweep()).toEqual({ expired: 0, woken: 1 });
     expect((await h.store.getById(request.id))?.wake.pending).toBe(false);
-    expect(h.published).toEqual([{ name: STEP_APPROVAL_EVENT, key: request.id }]);
+    expect(h.published.filter((event) => event.name === STEP_APPROVAL_EVENT)).toEqual([{ name: STEP_APPROVAL_EVENT, key: request.id }]);
   });
 });
 

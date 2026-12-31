@@ -1,20 +1,30 @@
 /**
- * WP-37: how long a step approval request waits, from the client setting
- * `workflow.approvals.expiry`.
+ * WP-37: the client settings of step approval: how long a request waits
+ * (`workflow.approvals.expiry`) and how many one run may have open
+ * (`workflow.approvals.limits`).
  */
 import {
+  DEFAULT_OPEN_REQUESTS_PER_RUN,
+  openRequestLimitFromData,
+  openRequestLimitOfClient,
+  setStepApprovalLimitLookup,
+  STEP_APPROVAL_LIMITS_SETTING_NAME,
+  stepApprovalOpenRequestLimit,
   DEFAULT_STEP_APPROVAL_EXPIRY_MS,
   expiryMsFromData,
   expiryMsOfClient,
   setStepApprovalExpiryLookup,
   STEP_APPROVAL_EXPIRY_SETTING_NAME,
   stepApprovalExpiryMs,
-} from '../approvalExpirySetting';
+} from '../approvalSettings';
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
-afterEach(() => setStepApprovalExpiryLookup(null));
+afterEach(() => {
+  setStepApprovalExpiryLookup(null);
+  setStepApprovalLimitLookup(null);
+});
 
 describe('the expiry setting', () => {
   it('defaults to 7 days', () => {
@@ -49,5 +59,34 @@ describe('the expiry setting', () => {
     expect(await stepApprovalExpiryMs('client-a')).toBe(2 * HOUR);
     setStepApprovalExpiryLookup(async () => 60 * DAY);
     expect(await stepApprovalExpiryMs('client-a')).toBe(7 * DAY);
+  });
+});
+
+describe('the open-request limit', () => {
+  const client = (data: unknown) => ({ settings: [{ name: STEP_APPROVAL_LIMITS_SETTING_NAME, data }] });
+
+  it('defaults to 10 open requests per run', () => {
+    expect(DEFAULT_OPEN_REQUESTS_PER_RUN).toBe(10);
+    expect(openRequestLimitOfClient({ settings: [] })).toBe(10);
+    expect(openRequestLimitOfClient(null)).toBe(10);
+  });
+
+  it('accepts a whole number from 1 to 100; anything else means the default', () => {
+    expect(openRequestLimitOfClient(client({ openRequestsPerRun: 1 }))).toBe(1);
+    expect(openRequestLimitOfClient(client({ openRequestsPerRun: 100 }))).toBe(100);
+    for (const data of [{ openRequestsPerRun: 0 }, { openRequestsPerRun: 101 }, { openRequestsPerRun: 2.5 }, { openRequestsPerRun: '5' }, 5, null, {}]) {
+      expect(openRequestLimitFromData(data)).toBeNull();
+      expect(openRequestLimitOfClient(client(data))).toBe(10);
+    }
+  });
+
+  it('answers the default for a client that names nothing or whose lookup fails', async () => {
+    expect(await stepApprovalOpenRequestLimit(null)).toBe(10);
+    setStepApprovalLimitLookup(async () => { throw new Error('down'); });
+    expect(await stepApprovalOpenRequestLimit('client-a')).toBe(10);
+    setStepApprovalLimitLookup(async () => 3);
+    expect(await stepApprovalOpenRequestLimit('client-a')).toBe(3);
+    setStepApprovalLimitLookup(async () => 1000);
+    expect(await stepApprovalOpenRequestLimit('client-a')).toBe(10);
   });
 });

@@ -23,12 +23,17 @@
  *   also covers an execution whose own request is still open: that request
  *   is superseded, naming the run's approval.
  *
+ * A run may have only as many open requests as its client allows
+ * (`workflow.approvals.limits`). An execution over the limit makes no
+ * request, task or notification: it waits (`queue`) until one of the run's
+ * requests changes state, and is looked at again then.
+ *
  * One execution is one engine execution pointer: a loop iteration is its own
  * pointer, and so its own request; a retry or a resume of the same pointer is
  * the same execution.
  */
 import type { IStepApprovalRequest, IStepRef } from '../../approvals/types';
-import { STEP_APPROVAL_EVENT } from '../../approvals/types';
+import { STEP_APPROVAL_EVENT, STEP_APPROVAL_QUEUE_EVENT } from '../../approvals/types';
 import { getStepApprovals } from '../../approvals/runtime';
 import { previewStepForApproval, type IStepApprovalPreview } from '../../approvals/StepApprovalPreview';
 import { findStepTrustViolations } from '../validators/StepTrustValidator';
@@ -40,6 +45,8 @@ const ENGINE_DEFAULT_TENANT = 'default';
 
 export type StepApprovalGateResult =
   | { kind: 'wait'; request: IStepApprovalRequest }
+  /** The run has as many open requests as its client allows: wait for room, with no request made. */
+  | { kind: 'queue'; limit: number }
   | { kind: 'end'; reason: string }
   | { kind: 'run'; request: IStepApprovalRequest; approverContext: any };
 
@@ -206,6 +213,9 @@ export async function gateStepApproval(args: {
     if (used) return used;
   }
 
+  const limit = await service.openRequestLimit(clientKey);
+  if ((await service.store.listPendingForInstance(instanceId, limit)).length >= limit) return { kind: 'queue', limit };
+
   const view = previewNow();
   const request = await service.request({
     instanceId,
@@ -230,5 +240,5 @@ export async function gateStepApproval(args: {
   return { kind: 'wait', request };
 }
 
-/** The event name a waiting step subscribes to. */
-export { STEP_APPROVAL_EVENT };
+/** The event names a waiting step subscribes to. */
+export { STEP_APPROVAL_EVENT, STEP_APPROVAL_QUEUE_EVENT };

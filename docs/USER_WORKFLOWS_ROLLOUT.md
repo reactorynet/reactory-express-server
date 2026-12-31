@@ -118,6 +118,7 @@ Client settings, read with `partner.getSetting`. None is created when absent.
 | `workflow.definitions.limits` | 20 workflows per user, 10 versions per workflow, 256 KiB source, 50 steps | Limits for authors who are not workflow administrators. `docs/ENVIRONMENT_CONFIGURATION.md` section 11. |
 | `workflow.schedules.limits` | 10 schedules per user, 15 minutes between firings, 1 run at once | Limits for personal schedules of non-administrators. Section 10. |
 | `workflow.restricted.outbound` | no hosts | Hosts a restricted `api_call` may reach although they resolve to private or loopback addresses. Section 8. |
+| `workflow.approvals.limits` | 10 open requests per run | `{ "openRequestsPerRun": n }`, 1 to 100. A run's executions over it wait without making a request, a task or a notification until one of its requests is answered, expires or is closed. Section 11. |
 | `workflow.approvals.expiry` | 7 days | How long a step approval request waits for an answer before the run ends: `{ "days": n }` or `{ "hours": n }`, 1 hour to 30 days; anything else means the default. Section 11. |
 
 Environment variables (declared in `src/modules/reactory-core/env.ts`, so they show on the `/environment` page):
