@@ -1,44 +1,8 @@
 import Reactory from '@reactorynet/reactory-core';
 
 const graphql: Reactory.Forms.IFormGraphDefinition = {
-  mutation: {
-    activateWorkflow: {
-      name: 'ActivateWorkflow',
-      text: `mutation ActivateWorkflow($nameSpace: String!, $name: String!) {
-        activateWorkflow(nameSpace: $nameSpace, name: $name) {
-          success
-          message
-        }
-      }`,
-      variables: {
-        'formData.nameSpace': 'nameSpace',
-        'formData.name': 'name'
-      },
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    },
-
-    deactivateWorkflow: {
-      name: 'DeactivateWorkflow',
-      text: `mutation DeactivateWorkflow($nameSpace: String!, $name: String!) {
-        deactivateWorkflow(nameSpace: $nameSpace, name: $name) {
-          success
-          message
-        }
-      }`,
-      variables: {
-        'formData.nameSpace': 'nameSpace',
-        'formData.name': 'name'
-      },
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    }
-  },
-  
+  // The server has no operation to activate or deactivate a registered
+  // workflow, so the registry offers none.
   queries: {
     registeredWorkflows: {
       name: 'workflows',
@@ -67,6 +31,8 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
             hasSchedule
             workflowType
             location
+            origin
+            myPermissions
             dependencies {
               id
               name

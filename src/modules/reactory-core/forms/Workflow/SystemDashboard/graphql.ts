@@ -92,54 +92,9 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
         'errors': 'recentErrors'
       }
     }
-  },
-  
-  mutation: {
-    pauseWorkflowSystem: {
-      name: 'PauseWorkflowSystem',
-      text: `mutation PauseWorkflowSystem {
-        pauseWorkflowSystem {
-          success
-          message
-        }
-      }`,
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    },
-    
-    resumeWorkflowSystem: {
-      name: 'ResumeWorkflowSystem',
-      text: `mutation ResumeWorkflowSystem {
-        resumeWorkflowSystem {
-          success
-          message
-        }
-      }`,
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    },
-    
-    reloadWorkflowConfigurations: {
-      name: 'ReloadWorkflowConfigurations',
-      text: `mutation ReloadWorkflowConfigurations {
-        reloadWorkflowConfigurations {
-          success
-          message
-        }
-      }`,
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    }
   }
+  // The server has no operation to pause or resume the workflow system or to
+  // reload its configuration, so this dashboard offers none.
 };
 
 export default graphql;

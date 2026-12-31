@@ -57,7 +57,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
         workflows(pagination: { page: 1, limit: 5 }) {
           workflows {
             name
-            namespace
+            nameSpace
             version
             description
             isActive
@@ -102,45 +102,9 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
         'securityEvents': 'data.securityEvents'
       }
     }
-  },
-  
-  mutation: {
-    acknowledgeAlert: {
-      name: 'AcknowledgeAlert',
-      text: `mutation AcknowledgeAlert($alertId: String!) {
-        acknowledgeAlert(alertId: $alertId) {
-          success
-          message
-        }
-      }`,
-      variables: {
-        'alertId': 'alertId'
-      },
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    },
-    
-    dismissAlert: {
-      name: 'DismissAlert',
-      text: `mutation DismissAlert($alertId: String!) {
-        dismissAlert(alertId: $alertId) {
-          success
-          message
-        }
-      }`,
-      variables: {
-        'alertId': 'alertId'
-      },
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    }
   }
+  // The server has no operation to acknowledge or dismiss an alert, so the
+  // alert list is read-only.
 };
 
 export default graphql;

@@ -38,11 +38,7 @@ const modules: Reactory.Forms.IReactoryFormModule[] = [
   widgetModule('core.WorkflowYamlView@1.0.0', '../../Widgets/core.WorkflowYamlView.tsx'),
   widgetModule('core.WorkflowManager@1.0.0', '../../Widgets/core.WorkflowManager.ts', 'ts'),
   widgetModule('core.WorkflowRegistryToolbar@1.0.0', '../components/WorkflowRegistryToolbar.tsx'),
-  widgetModule('core.BulkActivateAction@1.0.0', '../../Widgets/core.BulkActivateAction.tsx'),
-  widgetModule('core.BulkDeactivateAction@1.0.0', '../../Widgets/core.BulkDeactivateAction.tsx'),
   widgetModule('core.BulkExecuteAction@1.0.0', '../../Widgets/core.BulkExecuteAction.tsx'),
-  widgetModule('core.BulkTagAction@1.0.0', '../../Widgets/core.BulkTagAction.tsx'),
-  widgetModule('core.BulkDeleteAction@1.0.0', '../../Widgets/core.BulkDeleteAction.tsx'),
 ];
 
 export default modules;

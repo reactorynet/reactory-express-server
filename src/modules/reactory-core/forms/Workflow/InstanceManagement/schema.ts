@@ -18,11 +18,11 @@ const schema: Reactory.Schema.ISchema = {
             type: 'string',
             title: 'Instance ID'
           },
-          workflowName: {
+          name: {
             type: 'string',
             title: 'Workflow Name'
           },
-          namespace: {
+          nameSpace: {
             type: 'string',
             title: 'Namespace'
           },
@@ -54,8 +54,13 @@ const schema: Reactory.Schema.ISchema = {
             title: 'Duration (ms)'
           },
           createdBy: {
-            type: 'string',
-            title: 'Created By'
+            type: 'object',
+            title: 'Created By',
+            properties: {
+              id: { type: 'string', title: 'User ID' },
+              fullName: { type: 'string', title: 'Name' },
+              email: { type: 'string', title: 'Email' }
+            }
           },
           tags: {
             type: 'array',

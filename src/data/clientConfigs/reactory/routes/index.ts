@@ -800,7 +800,9 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
     path: "/workflows/editor",
     exact: true,
     public: false,
-    roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"],
+    // Saving a definition needs ADMIN or WORKFLOW_ADMIN on the server
+    // (saveWorkflowDefinition), so the editor is offered to those roles only.
+    roles: ["ADMIN", "WORKFLOW_ADMIN"],
     componentFqn: "core.WorkflowDesigner@1.0.0",
     componentProps: {
       workflowId: "${route.workflowId}",

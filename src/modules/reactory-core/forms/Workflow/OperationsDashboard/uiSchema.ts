@@ -233,27 +233,8 @@ const uiSchema: any = {
       groupBy: 'severity',
       sortBy: 'timestamp',
       sortOrder: 'desc',
-      actions: [
-        {
-          label: 'Acknowledge All',
-          icon: 'check_circle',
-          onClick: 'mutation:acknowledgeAllAlerts',
-          visible: '${formData?.alerts?.filter(a => !a.acknowledged).length > 0}'
-        },
-        {
-          label: 'Clear Acknowledged',
-          icon: 'clear_all',
-          onClick: 'mutation:clearAcknowledgedAlerts',
-          visible: '${formData?.alerts?.filter(a => a.acknowledged).length > 0}'
-        }
-      ],
+      // Alerts cannot be acknowledged or cleared: the server has no operation for it.
       itemActions: [
-        {
-          label: 'Acknowledge',
-          icon: 'check',
-          onClick: 'mutation:acknowledgeAlert',
-          visible: '${!item.acknowledged}'
-        },
         {
           label: 'View Source',
           icon: 'open_in_new',

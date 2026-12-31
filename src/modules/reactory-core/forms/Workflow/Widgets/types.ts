@@ -91,7 +91,5 @@ export interface WorkflowManagerProps {
 }
 
 export interface WorkflowManagerModule {
-  toggleWorkflow(args: { workflow: any }): Promise<boolean>;
   executeWorkflow(args: { workflow: any; input?: any }): Promise<any>;
-  viewInstances(args: { workflow: any }): void;
 }

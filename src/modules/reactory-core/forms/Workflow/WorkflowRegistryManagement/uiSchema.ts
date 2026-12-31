@@ -313,7 +313,7 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
         event: {
           name: "executeWorkflow",
           via: "component",
-          component: "core.WorkflowLauncher@1.0.0",
+          component: "core.WorkflowManager@1.0.0",
           paramsMap: {
             rowData: "workflow",
           },
@@ -333,44 +333,9 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
           },
         },
       },
-      {
-        key: "instances",
-        icon: "history",
-        title: "View Instances",
-        tooltip: "View execution history",
-        event: {
-          name: "viewWorkflowInstances",
-          via: "component",
-          component: "core.WorkflowInstanceManagement@1.0.0",
-          paramsMap: {
-            "rowData.nameSpace": "filter.nameSpace",
-            "rowData.name": "filter.workflowName",
-          },
-        },
-      },
-      {
-        key: "toggle",
-        icon: '${rowData.isActive ? "toggle_on" : "toggle_off"}',
-        title: '${rowData.isActive ? "Deactivate" : "Activate"}',
-        tooltip:
-          '${rowData.isActive ? "Deactivate this workflow" : "Activate this workflow"}',
-        confirmation: {
-          key: "confirm",
-          acceptTitle: '${rowData.isActive ? "DEACTIVATE" : "ACTIVATE"}',
-          cancelTitle: "CANCEL",
-          content:
-            '${rowData.isActive ? "Are you sure you want to deactivate" : "Are you sure you want to activate"} ${rowData.nameSpace}.${rowData.name}?',
-          title: '${rowData.isActive ? "Deactivate" : "Activate"} Workflow?',
-        },
-        event: {
-          name: "toggleWorkflow",
-          via: "component",
-          component: "core.WorkflowManager@1.0.0",
-          paramsMap: {
-            rowData: "workflow",
-          },
-        },
-      },
+      // No "View Instances" action: it called a method the instance form does
+      // not have. Runs are listed in the details panel.
+      // No activate / deactivate action: the server has no operation for it.
     ],
 
     componentMap: {

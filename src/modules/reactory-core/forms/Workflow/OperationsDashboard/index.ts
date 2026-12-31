@@ -20,7 +20,7 @@ const OperationsDashboard: Reactory.Forms.IReactoryForm = {
   backButton: false,
   uiSupport: ['material'],
   graphql,
-  roles: ['ADMIN', 'WORKFLOW_ADMIN', 'WORKFLOW_OPERATOR', 'USER'],
+  roles: ['ADMIN', 'WORKFLOW_ADMIN', 'WORKFLOW_OPERATOR'],
   description: 'Real-time operational dashboard for workflow monitoring and metrics',
   helpTopics: [
     'workflow-operations-dashboard-help'

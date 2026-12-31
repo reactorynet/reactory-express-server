@@ -1,5 +1,12 @@
 # Workflow Registry Bulk Actions - Implementation Summary
 
+> **Current state.** The registry offers one bulk action, **Run**. Activate,
+> Deactivate, Tags and Delete were removed: the server has no operation to
+> activate, deactivate, tag or delete a registered workflow, and the Tags and
+> Delete dialogs only pretended to succeed. The sections below on those actions
+> describe the earlier design.
+
+
 ## Overview
 
 Successfully added comprehensive bulk actions to the Workflow Registry Management toolbar, following the exact pattern from SupportTicketsToolbar.

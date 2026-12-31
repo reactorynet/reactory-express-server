@@ -3,65 +3,39 @@ import { WorkflowManagerProps, WorkflowManagerModule } from './types';
 
 /**
  * WorkflowManager Module
- * 
- * Handles workflow operations like toggle, execute, view instances
+ *
+ * Starts a workflow from a registry row. The server has no operation to
+ * activate or deactivate a registered workflow, so this module offers none.
  */
 const WorkflowManager = (props: WorkflowManagerProps): WorkflowManagerModule => {
   const { reactory } = props;
 
-  const toggleWorkflow = async (args: { workflow: any }): Promise<boolean> => {
-    const { workflow } = args;
-
-    try {
-      const mutation = workflow.isActive ? 'deactivateWorkflow' : 'activateWorkflow';
-      
-      const result = await reactory.graphqlMutation(`
-        mutation ${mutation}($nameSpace: String!, $name: String!) {
-          ${mutation}(nameSpace: $nameSpace, name: $name) {
-            success
-            message
-          }
-        }
-      `, {
-        nameSpace: workflow.nameSpace,
-        name: workflow.name
-      });
-
-      if (result.data?.[mutation]?.success) {
-        reactory.createNotification(
-          `Workflow ${workflow.isActive ? 'deactivated' : 'activated'} successfully`,
-          { type: 'success' }
-        );
-        
-        // Emit refresh event
-        reactory.emit('core.WorkflowUpdatedEvent', { workflow });
-        
-        return true;
-      } else {
-        throw new Error(result.data?.[mutation]?.message || 'Operation failed');
-      }
-    } catch (error: any) {
-      reactory.createNotification(
-        `Failed to ${workflow.isActive ? 'deactivate' : 'activate'} workflow: ${error.message}`,
-        { type: 'error' }
-      );
-      reactory.log('Error toggling workflow', error, 'error');
-      return false;
-    }
+  /** The server's message when it refused, or null. */
+  const refusalOf = (result: any): string | null => {
+    const errors = result?.errors;
+    if (!Array.isArray(errors) || errors.length === 0) return null;
+    return errors.map((error: any) => error?.message).filter(Boolean).join('; ') || 'The server refused the request.';
   };
 
   const executeWorkflow = async (args: { workflow: any; input?: any }): Promise<any> => {
     const { workflow, input = {} } = args;
+    // The full id: the server starts exactly this version.
+    const workflowId = `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
+
+    // The registry row says what the caller may do with the workflow.
+    if (Array.isArray(workflow.myPermissions) && !workflow.myPermissions.includes('EXECUTE')) {
+      reactory.createNotification(`You may not start ${workflowId}.`, { type: 'warning' });
+      return null;
+    }
 
     try {
-      const workflowId = `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
-
       const result = await reactory.graphqlMutation(`
         mutation StartWorkflow($workflowId: String!, $input: WorkflowExecutionInput) {
           startWorkflow(workflowId: $workflowId, input: $input) {
             id
-            workflowName
+            name
             nameSpace
+            version
             status
             startTime
           }
@@ -75,43 +49,28 @@ const WorkflowManager = (props: WorkflowManagerProps): WorkflowManagerModule => 
         }
       });
 
-      if (result.data?.startWorkflow) {
-        reactory.createNotification(
-          'Workflow started successfully',
-          { type: 'success' }
-        );
-        
-        return result.data.startWorkflow;
-      } else {
-        throw new Error('Failed to start workflow');
+      const refused = refusalOf(result);
+      const started = (result as any)?.data?.startWorkflow;
+      if (refused || !started) {
+        throw new Error(refused || 'The server did not start the workflow');
       }
+      reactory.createNotification(
+        `Started ${workflow.nameSpace}.${workflow.name}, version ${started.version || workflow.version}`,
+        { type: 'success' }
+      );
+      return started;
     } catch (error: any) {
       reactory.createNotification(
         `Failed to execute workflow: ${error.message}`,
         { type: 'error' }
       );
-      reactory.log('Error executing workflow', error, 'error');
-      throw error;
+      reactory.log('Error executing workflow', { message: error?.message, workflowId }, 'error');
+      return null;
     }
   };
 
-  const viewInstances = (args: { workflow: any }): void => {
-    const { workflow } = args;
-    
-    reactory.navigation('/workflows/instances', {
-      state: {
-        filter: {
-          workflowName: workflow.name,
-          nameSpace: workflow.nameSpace
-        }
-      }
-    });
-  };
-
   return {
-    toggleWorkflow,
-    executeWorkflow,
-    viewInstances
+    executeWorkflow
   };
 };
 

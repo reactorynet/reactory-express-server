@@ -101,14 +101,14 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     // Workflow Name - Full ID
     {
       title: 'Workflow',
-      field: 'workflowName',
+      field: 'name',
       width: 280,
       component: 'core.LabelComponent@1.0.0',
       props: {
         uiSchema: {
           'ui:options': {
             variant: 'subtitle2',
-            format: '${rowData.namespace}.${rowData.workflowName}@${rowData.version}',
+            format: '${rowData.nameSpace}.${rowData.name}@${rowData.version}',
             style: {
               fontWeight: 600
             }
@@ -221,7 +221,7 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
         uiSchema: {
           'ui:options': {
             variant: 'body2',
-            format: '${rowData.createdBy || "System"}',
+            format: '${(rowData.createdBy && (rowData.createdBy.fullName || rowData.createdBy.email)) || "System"}',
             icon: 'person'
           }
         }
@@ -327,115 +327,11 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     { name: "core.WorkflowInstanceFailedEvent" }
   ],
   
-  actions: [
-    {
-      key: 'view',
-      icon: 'visibility',
-      title: 'View Details',
-      tooltip: 'View instance details and execution logs',
-      event: {
-        name: 'viewInstanceDetails',
-        via: 'component',
-        component: 'core.WorkflowInstanceDetailsPanel@1.0.0',
-        paramsMap: {
-          'rowData': 'instance'
-        }
-      }
-    },
-    {
-      key: 'pause',
-      icon: 'pause',
-      title: 'Pause',
-      tooltip: 'Pause workflow execution',
-      disabled: '${rowData.status !== "RUNNING"}',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: 'PAUSE',
-        cancelTitle: 'CANCEL',
-        content: 'Are you sure you want to pause this workflow instance?',
-        title: 'Pause Workflow Instance?',
-      },
-      event: {
-        name: 'pauseInstance',
-        via: 'component',
-        component: 'core.WorkflowInstanceManager@1.0.0',
-        paramsMap: {
-          'rowData.id': 'instanceId'
-        }
-      }
-    },
-    {
-      key: 'resume',
-      icon: 'play_arrow',
-      title: 'Resume',
-      tooltip: 'Resume workflow execution',
-      disabled: '${rowData.status !== "PAUSED"}',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: 'RESUME',
-        cancelTitle: 'CANCEL',
-        content: 'Are you sure you want to resume this workflow instance?',
-        title: 'Resume Workflow Instance?',
-      },
-      event: {
-        name: 'resumeInstance',
-        via: 'component',
-        component: 'core.WorkflowInstanceManager@1.0.0',
-        paramsMap: {
-          'rowData.id': 'instanceId'
-        }
-      }
-    },
-    {
-      key: 'cancel',
-      icon: 'cancel',
-      title: 'Cancel',
-      tooltip: 'Cancel workflow execution',
-      disabled: '${!["RUNNING", "PAUSED", "PENDING"].includes(rowData.status)}',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: 'CANCEL WORKFLOW',
-        cancelTitle: 'KEEP RUNNING',
-        content: 'Are you sure you want to cancel this workflow instance? This action cannot be undone.',
-        title: 'Cancel Workflow Instance?',
-      },
-      event: {
-        name: 'cancelInstance',
-        via: 'component',
-        component: 'core.WorkflowInstanceManager@1.0.0',
-        paramsMap: {
-          'rowData.id': 'instanceId'
-        }
-      }
-    },
-    {
-      key: 'delete',
-      icon: 'delete',
-      title: 'Delete',
-      tooltip: 'Delete instance record',
-      disabled: '${!["COMPLETED", "FAILED", "CANCELLED"].includes(rowData.status)}',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: 'DELETE',
-        cancelTitle: 'CANCEL',
-        content: 'Are you sure you want to delete this workflow instance record? This action cannot be undone.',
-        title: 'Delete Instance Record?',
-      },
-      event: {
-        name: 'deleteInstance',
-        via: 'component',
-        component: 'core.WorkflowInstanceManager@1.0.0',
-        paramsMap: {
-          'rowData.id': 'instanceId'
-        }
-      }
-    }
-  ],
-  
-  componentMap: {
-    DetailsPanel: "core.WorkflowInstanceDetailsPanel@1.0.0"
-  },
-  
+  // No row actions: the components they called (an instance manager and an
+  // instance details panel) are not registered, so none of them could run.
+  // Runs are paused, resumed and cancelled from the Commander and from the
+  // workflow details panel.
+
   detailPanelProps: {
     useCase: 'grid'
   },
@@ -451,12 +347,13 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     'instances': 'data'
   },
   
+  // The names of WorkflowInstances' variables: filter (InstanceFilterInput,
+  // which has no text search) and pagination.
   variables: {
-    'query.search': 'filter.searchString',
-    'query.page': 'paging.page',
-    'query.pageSize': 'paging.pageSize',
+    'query.page': 'pagination.page',
+    'query.pageSize': 'pagination.limit',
     'filter.workflowName': 'filter.workflowName',
-    'filter.namespace': 'filter.namespace',
+    'filter.nameSpace': 'filter.nameSpace',
     'filter.status': 'filter.status'
   }
 }
@@ -472,7 +369,7 @@ export const GridUISchema: Reactory.Schema.IFormUISchema = {
 
 // List View Alternative
 const ListUIOptions: Reactory.Client.Components.IMaterialListWidgetOptions = {      
-  primaryText: '${item.workflowName} (${item.status})',
+  primaryText: '${item.name} (${item.status})',
   secondaryText: 'Started: ${reactory.utils.moment(item.startTime).fromNow()}',
   showAvatar: false,
   showTitle: true,

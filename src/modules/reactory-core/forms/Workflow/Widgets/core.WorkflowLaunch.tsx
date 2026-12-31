@@ -50,6 +50,7 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
             id
             status
             startTime
+            version
           }
         }
       `, {
@@ -61,24 +62,22 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
         }
       });
 
-      if (response.data?.startWorkflow) {
-        setResult(response.data.startWorkflow);
-        reactory.createNotification('Workflow started successfully', { type: 'success' });
-      } else {
-        throw new Error('Failed to start workflow');
+      // A refusal resolves with errors and no run: show what the server said.
+      const errors = (response as any)?.errors;
+      const refused = Array.isArray(errors) && errors.length > 0
+        ? errors.map((e: any) => e?.message).filter(Boolean).join('; ')
+        : null;
+      if (refused || !response.data?.startWorkflow) {
+        throw new Error(refused || 'The server did not start the workflow');
       }
+      setResult(response.data.startWorkflow);
+      reactory.createNotification('Workflow started successfully', { type: 'success' });
     } catch (err: any) {
       setError(err.message || 'Failed to execute workflow');
       reactory.createNotification('Failed to start workflow', { type: 'error' });
-      reactory.log('Error executing workflow', err, 'error');
+      reactory.log('Error executing workflow', { message: err?.message, workflowId: `${workflow.nameSpace}.${workflow.name}@${workflow.version}` }, 'error');
     } finally {
       setExecuting(false);
-    }
-  };
-
-  const viewInstance = () => {
-    if (result?.id) {
-      reactory.navigation(`/workflows/instances/${result.id}`);
     }
   };
 
@@ -118,6 +117,9 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
           >
             {workflow.nameSpace}.{workflow.name}@{workflow.version}
           </Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: 'block' }}>
+            Runs version {workflow.version}. The server starts exactly the version named by this id.
+          </Typography>
         </Box>
 
         <Box sx={{ mb: 3 }}>
@@ -149,15 +151,7 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
         )}
 
         {result && (
-          <Alert 
-            severity="success" 
-            sx={{ mb: 2 }}
-            action={
-              <Button color="inherit" size="small" onClick={viewInstance}>
-                View
-              </Button>
-            }
-          >
+          <Alert severity="success" sx={{ mb: 2 }}>
             <Typography variant="subtitle2">Workflow Started</Typography>
             <Typography variant="caption" sx={{
               display: "block"
@@ -168,6 +162,11 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
               display: "block"
             }}>
               Status: {result.status}
+            </Typography>
+            <Typography variant="caption" sx={{
+              display: "block"
+            }}>
+              Version: {result.version || workflow.version}
             </Typography>
           </Alert>
         )}
@@ -181,16 +180,7 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
           >
             {executing ? 'Starting...' : 'Start Workflow'}
           </Button>
-  
-          {result && (
-            <Button
-              variant="outlined"
-              startIcon={<Icon>visibility</Icon>}
-              onClick={viewInstance}
-            >
-              View Instance
-            </Button>
-          )}
+
         </Box>
       </Box>
     );

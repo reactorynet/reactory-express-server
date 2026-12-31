@@ -192,14 +192,16 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
       title: "reactory:reactory.menu.workflows",
       link: "/workflows/registry",
       icon: "workflows",
-      roles: ["USER"],
+      // The same roles as the /workflows/registry route.
+      roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"],
       items: [
         {
           ordinal: 1,
           title: "reactory:reactory.menu.workflows-editor",
           link: "/workflows/editor",
           icon: "edit_document",
-          roles: ["USER"],
+          // The same roles as the /workflows/editor route.
+          roles: ["ADMIN", "WORKFLOW_ADMIN"],
         },
       ],
     },

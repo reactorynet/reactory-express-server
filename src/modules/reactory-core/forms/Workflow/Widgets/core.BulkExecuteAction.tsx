@@ -18,13 +18,19 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
   const [error, setError] = React.useState<string | null>(null);
   const [useDefaultInput, setUseDefaultInput] = React.useState(true);
 
+  // The registry row says what the caller may do; a workflow they may not
+  // start is skipped rather than sent.
+  const mayExecute = (workflow: any) => !Array.isArray(workflow.myPermissions) || workflow.myPermissions.includes('EXECUTE');
+  const startable = selectedWorkflows.filter(mayExecute);
+  const skipped = selectedWorkflows.filter((workflow) => !mayExecute(workflow));
+
   const handleConfirm = async () => {
     setProcessing(true);
     setError(null);
 
     try {
       const results = await Promise.allSettled(
-        selectedWorkflows.map(async (workflow) => {
+        startable.map(async (workflow) => {
           const workflowId = `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
           const result = await reactory.graphqlMutation(`
             mutation StartWorkflow($workflowId: String!, $input: WorkflowExecutionInput) {
@@ -42,21 +48,31 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
             }
           });
 
-          if (!result.data?.startWorkflow) {
-            throw new Error('Failed to start workflow');
+          const refused = Array.isArray((result as any)?.errors) && (result as any).errors.length > 0
+            ? (result as any).errors.map((e: any) => e?.message).filter(Boolean).join('; ')
+            : null;
+          if (refused || !result.data?.startWorkflow) {
+            throw new Error(`${workflowId}: ${refused || 'the server did not start it'}`);
           }
           return { workflow, instance: result.data.startWorkflow };
         })
       );
 
       const succeeded = results.filter(r => r.status === 'fulfilled').length;
-      const failed = results.filter(r => r.status === 'rejected').length;
+      const failures = results
+        .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+        .map((r) => r.reason?.message || 'Failed to start');
 
       if (succeeded > 0) {
         reactory.createNotification(
-          `Started ${succeeded} workflow${succeeded > 1 ? 's' : ''}${failed > 0 ? `, ${failed} failed` : ''}`,
+          `Started ${succeeded} workflow${succeeded > 1 ? 's' : ''}${failures.length > 0 ? `, ${failures.length} failed` : ''}`,
           { type: succeeded === selectedWorkflows.length ? 'success' : 'warning' }
         );
+      }
+      if (failures.length > 0) {
+        // Keep the dialog open with what the server said for each one.
+        setError(failures.join('\n'));
+        return;
       }
       onComplete();
     } catch (err: any) {
@@ -76,12 +92,17 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
         </Box>
       </DialogTitle>
       <DialogContent>
-        {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+        {error && <Alert severity="error" sx={{ mb: 2, whiteSpace: 'pre-line' }}>{error}</Alert>}
         <Typography variant="body1" sx={{ mb: 2 }}>
-          Execute the following {selectedWorkflows.length} workflow{selectedWorkflows.length > 1 ? 's' : ''}:
+          Execute the following {startable.length} workflow{startable.length !== 1 ? 's' : ''}:
         </Typography>
+        {skipped.length > 0 && (
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            You may not start {skipped.map((w) => `${w.nameSpace}.${w.name}@${w.version}`).join(', ')}; {skipped.length > 1 ? 'they are' : 'it is'} skipped.
+          </Alert>
+        )}
         <List dense sx={{ maxHeight: 300, overflow: 'auto', bgcolor: '#f5f5f5', borderRadius: 1 }}>
-          {selectedWorkflows.map((workflow, index) => (
+          {startable.map((workflow, index) => (
             <ListItem key={index}>
               <ListItemText
                 primary={`${workflow.nameSpace}.${workflow.name}@${workflow.version}`}
@@ -108,7 +129,7 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
           onClick={handleConfirm}
           variant="contained"
           color="primary"
-          disabled={processing}
+          disabled={processing || startable.length === 0}
           startIcon={processing ? <CircularProgress size={20} /> : <Icon>play_arrow</Icon>}
         >
           {processing ? 'Starting...' : 'Execute'}
