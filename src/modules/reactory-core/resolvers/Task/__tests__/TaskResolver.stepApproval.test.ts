@@ -101,7 +101,6 @@ describe('the task of a step approval request', () => {
       category: STEP_APPROVAL_TASK_CATEGORY,
       workflowStatus: 'awaiting_approval',
       status: 'pending',
-      instanceId: 'run-1',
       componentProps: { stepApprovalRequestId: request.id },
       user: OWNER_ID,
     });

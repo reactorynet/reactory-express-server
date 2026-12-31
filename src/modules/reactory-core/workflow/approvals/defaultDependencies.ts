@@ -85,8 +85,8 @@ export const defaultStepApprovalDependencies = (): Omit<IStepApprovalServiceDepe
       workflowStatus: 'awaiting_approval',
       status: 'pending',
       workflowId: task.workflowId,
-      instanceId: task.instanceId,
-      // No step id: the task names the request, and no step re-finds it.
+      // No run id and no step id: the task names the request only, as the
+      // request shows the approver nothing of the run, and no step re-finds it.
       componentProps: { stepApprovalRequestId: task.requestId },
       dueDate: task.dueDate,
       user: task.userId,

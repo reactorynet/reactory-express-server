@@ -84,7 +84,6 @@ export interface IStepApprovalTask {
   description: string;
   userId: string;
   workflowId: string;
-  instanceId: string;
   requestId: string;
   dueDate: Date;
 }
@@ -222,7 +221,6 @@ export class StepApprovalService {
             + `${request.expiresAt.toISOString()}.`,
           userId: request.ownerId,
           workflowId: label,
-          instanceId: request.instanceId,
           requestId: request.id,
           dueDate: request.expiresAt,
         });
