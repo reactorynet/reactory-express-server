@@ -224,7 +224,7 @@ const uiSchema: any = {
     'ui:widget': 'CardWidget',
     'ui:options': {
       title: 'System Controls',
-      description: 'Manage workflow system operations',
+      description: 'Pausing or resuming the workflow system and reloading its configuration are not supported by the server.',
       displayValue: false,
       headerOptions: {
         sx: {
@@ -235,26 +235,7 @@ const uiSchema: any = {
           textAlign: 'center'
         }
       },
-      actions: [
-        {
-          label: 'Pause System',
-          icon: 'pause',
-          onClick: 'mutation:pauseWorkflowSystem',
-          disabled: false
-        },
-        {
-          label: 'Resume System',
-          icon: 'play_arrow',
-          onClick: 'mutation:resumeWorkflowSystem',
-          disabled: false
-        },
-        {
-          label: 'Reload Config',
-          icon: 'refresh',
-          onClick: 'mutation:reloadWorkflowConfigurations',
-          disabled: false
-        }
-      ]
+      actions: []
     }
   }
 };

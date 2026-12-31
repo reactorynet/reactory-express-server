@@ -36,6 +36,9 @@ export default [
   // May create, save and publish their own workflow definitions in this
   // client (decision D1 of the user-owned workflows work). Grant it per user.
   'WORKFLOW_AUTHOR',
+  // Sees every run and schedule of the client and controls runs (pause,
+  // resume, cancel); the workflow registry and its menu entry are offered to it.
+  'WORKFLOW_OPERATOR',
   'SUPPORT_ADMIN',
   // Provided by reactory-payment.
   'FINANCE_MANAGER',

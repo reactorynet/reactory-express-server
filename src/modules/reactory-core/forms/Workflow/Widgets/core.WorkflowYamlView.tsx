@@ -148,7 +148,10 @@ const LARGE_CONTENT_THRESHOLD = 200 * 1024; // 200 KB
  * used stand-alone in any tab context.
  */
 const WorkflowYamlView = (props: WorkflowYamlViewProps) => {
-  const { reactory, workflow, readonly = false, editorHeight = '60vh' } = props;
+  const { reactory, workflow, readonly: readonlyProp = false, editorHeight = '60vh' } = props;
+  // Saving needs ADMIN or WORKFLOW_ADMIN on the server (saveWorkflowYaml); for
+  // anyone else the source is shown read-only.
+  const readonly = readonlyProp || reactory.hasRole(['ADMIN', 'WORKFLOW_ADMIN']) !== true;
 
   if (!workflow) {
     return null;
@@ -264,8 +267,11 @@ const WorkflowYamlView = (props: WorkflowYamlViewProps) => {
       }
     ).then((response: any) => {
       const def = response?.data?.saveWorkflowYaml;
-      if (!def) {
-        setSaveError('No response received from server');
+      const refused = Array.isArray(response?.errors) && response.errors.length > 0
+        ? response.errors.map((e: any) => e?.message).filter(Boolean).join('; ')
+        : null;
+      if (refused || !def) {
+        setSaveError(refused || 'No response received from server');
         return;
       }
       if (def.loadStatus === 'PARSE_ERROR' || def.loadStatus === 'NOT_FOUND') {

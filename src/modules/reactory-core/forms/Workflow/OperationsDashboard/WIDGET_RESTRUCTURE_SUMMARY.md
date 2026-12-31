@@ -1,5 +1,7 @@
 # OperationsDashboard Widget Restructure Summary
 
+> **Current state.** Alerts cannot be acknowledged or cleared (the server has no such operation), the recent-activity list is gone (its source, the audit log, is for ADMIN and WORKFLOW_ADMIN only), and the dashboard reads `workflowMetrics` as its form query. The snippets below show the earlier design.
+
 ## Overview
 Restructured the OperationsDashboard to use appropriate widgets based on the schema data structure and UX best practices. Changed from a "everything as CardWidget" approach to using the right widget for each data type.
 

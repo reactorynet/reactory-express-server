@@ -72,7 +72,8 @@ All verified against the current tree; details and evidence in §9 of the module
 
 - `services/ETL/Processors/UserImportFileValidation.ts` calls `path.join()` with no arguments and
   cannot succeed. Do not add it to an import package.
-- `forms/Workflow/SystemDashboard/graphql.ts` declares `pauseWorkflowSystem`,
-  `resumeWorkflowSystem` and `reloadWorkflowConfigurations`; none exist in the schema.
+- The workflow forms and widgets under `forms/Workflow` send only operations in the schema;
+  `forms/Workflow/__tests__/WorkflowFormsGraphql.test.ts` checks every document there. The
+  system dashboard has no pause, resume or reload controls: the server has no such operations.
 - `cli/module/module-init.ts`, `cli/module/module-install.ts` and `cli/proto-srv/ProtoServerCli.ts` are
   not exported from `cli/index.ts`, so they are unreachable from the `reactory` binary.

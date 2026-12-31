@@ -63,7 +63,17 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
 
   const theme = reactory.muiTheme;  
   const isDarkmode = theme.palette.mode === 'dark';
-  reactory.log('Rendering WorkflowInstanceHistory', { workflow, refreshKey, theme }, 'debug');
+  // Roles the server requires: deleting history needs ADMIN or WORKFLOW_ADMIN,
+  // stopping a run WORKFLOW_ADMIN or WORKFLOW_OPERATOR. Controls the caller
+  // cannot use are not shown.
+  const canDeleteHistory = reactory.hasRole(['ADMIN', 'WORKFLOW_ADMIN']) === true;
+  const canStopRuns = reactory.hasRole(['WORKFLOW_ADMIN', 'WORKFLOW_OPERATOR']) === true;
+  /** The server's message when it refused, or null. */
+  const refusalOf = (result: any): string | null => {
+    const errors = result?.errors;
+    if (!Array.isArray(errors) || errors.length === 0) return null;
+    return errors.map((error: any) => error?.message).filter(Boolean).join('; ') || 'The server refused the request.';
+  };
   // State for in-memory instances
   const [activeInstances, setActiveInstances] = React.useState([]);
   const [activeLoading, setActiveLoading] = React.useState(true);
@@ -150,7 +160,7 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
           }
         `, {
           filter: {
-            name: workflow.name,
+            workflowName: workflow.name,
             nameSpace: workflow.nameSpace
           },
           pagination: {
@@ -159,13 +169,13 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
           }
         });
 
+        const refused = refusalOf(result);
+        if (refused) setActiveError(refused);
         const data = result.data as any;
-        if (data?.workflowInstances?.instances) {
-          setActiveInstances(data.workflowInstances.instances);
-        }
+        setActiveInstances(data?.workflowInstances?.instances || []);
       } catch (err: any) {
         setActiveError(err.message || 'Failed to load active instances');
-        reactory.log('Error fetching active workflow instances', err, 'error');
+        reactory.log('Error fetching active workflow instances', { message: err?.message }, 'error');
       } finally {
         setActiveLoading(false);
       }
@@ -231,6 +241,8 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
           }
         });
 
+        const refused = refusalOf(result);
+        if (refused) setHistoryError(refused);
         const data = result.data as any;
         if (data?.workflowExecutionHistoryByDefinitionId) {
           const { instances, pagination } = data.workflowExecutionHistoryByDefinitionId;
@@ -243,7 +255,7 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
         }
       } catch (err: any) {
         setHistoryError(err.message || 'Failed to load execution history');
-        reactory.log('Error fetching workflow execution history', err, 'error');
+        reactory.log('Error fetching workflow execution history', { message: err?.message }, 'error');
       } finally {
         setHistoryLoading(false);
       }
@@ -451,10 +463,10 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
         setSelectedIds(new Set());
         setLocalRefreshKey((prev: number) => prev + 1);
       } else {
-        reactory.createNotification(operationResult?.message || 'Failed to delete', { type: 'error' });
+        reactory.createNotification(refusalOf(result) || operationResult?.message || 'Failed to delete', { type: 'error' });
       }
     } catch (error: any) {
-      reactory.log('Error deleting workflow history', error, 'error');
+      reactory.log('Error deleting workflow history', { message: error?.message }, 'error');
       reactory.createNotification(`Error: ${error.message}`, { type: 'error' });
     } finally {
       setDeleting(false);
@@ -482,10 +494,10 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
         reactory.createNotification(operationResult?.message || 'Workflow instance stopped', { type: 'success' });
         setLocalRefreshKey((prev: number) => prev + 1);
       } else {
-        reactory.createNotification(operationResult?.message || 'Failed to stop workflow instance', { type: 'error' });
+        reactory.createNotification(refusalOf(result) || operationResult?.message || 'Failed to stop workflow instance', { type: 'error' });
       }
     } catch (error: any) {
-      reactory.log('Error stopping workflow instance', error, 'error');
+      reactory.log('Error stopping workflow instance', { message: error?.message }, 'error');
       reactory.createNotification(`Error: ${error.message}`, { type: 'error' });
     } finally {
       setStopping(false);
@@ -535,16 +547,18 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
         >
           {numSelected} selected
         </Typography>
-        <Tooltip title="Delete selected">
-          <Button
-            color="error"
-            startIcon={<Icon>delete</Icon>}
-            onClick={() => openDeleteDialog('batch')}
-            size="small"
-          >
-            Delete Selected
-          </Button>
-        </Tooltip>
+        {canDeleteHistory && (
+          <Tooltip title="Delete selected">
+            <Button
+              color="error"
+              startIcon={<Icon>delete</Icon>}
+              onClick={() => openDeleteDialog('batch')}
+              size="small"
+            >
+              Delete Selected
+            </Button>
+          </Tooltip>
+        )}
       </Toolbar>
     );
   };
@@ -689,7 +703,7 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
                         </IconButton>
                       </Tooltip>
                     )}
-                    {isStoppableStatus(instance.status) && (
+                    {canStopRuns && isStoppableStatus(instance.status) && (
                       <Tooltip title="Stop / abort this running instance">
                         <IconButton
                           size="small"
@@ -885,7 +899,7 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
                             </IconButton>
                           </Tooltip>
                         )}
-                        {isStoppableStatus(execution.status) && (
+                        {canStopRuns && isStoppableStatus(execution.status) && (
                           <Tooltip title="Stop / abort this running instance">
                             <IconButton
                               size="small"
@@ -899,18 +913,20 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
                             </IconButton>
                           </Tooltip>
                         )}
-                        <Tooltip title="Delete">
-                          <IconButton
-                            size="small"
-                            color="error"
-                            onClick={(e: any) => {
-                              e.stopPropagation();
-                              openDeleteDialog('single', execution.id);
-                            }}
-                          >
-                            <Icon sx={{ fontSize: 18 }}>delete</Icon>
-                          </IconButton>
-                        </Tooltip>
+                        {canDeleteHistory && (
+                          <Tooltip title="Delete">
+                            <IconButton
+                              size="small"
+                              color="error"
+                              onClick={(e: any) => {
+                                e.stopPropagation();
+                                openDeleteDialog('single', execution.id);
+                              }}
+                            >
+                              <Icon sx={{ fontSize: 18 }}>delete</Icon>
+                            </IconButton>
+                          </Tooltip>
+                        )}
                       </Box>
                     </TableCell>
                   </TableRow>
@@ -926,17 +942,19 @@ const WorkflowInstanceHistory = (props: WorkflowInstanceHistoryProps) => {
           borderTop: `1px solid ${theme.palette.divider}`,
         }}>
           <Box sx={{ pl: 2 }}>
-            <Tooltip title="Clear all execution history for this workflow">
-              <Button
-                size="small"
-                color="error"
-                startIcon={<Icon>delete_sweep</Icon>}
-                onClick={() => openDeleteDialog('clear')}
-                disabled={historyPagination.total === 0}
-              >
-                Clear All History
-              </Button>
-            </Tooltip>
+            {canDeleteHistory && (
+              <Tooltip title="Clear all execution history for this workflow">
+                <Button
+                  size="small"
+                  color="error"
+                  startIcon={<Icon>delete_sweep</Icon>}
+                  onClick={() => openDeleteDialog('clear')}
+                  disabled={historyPagination.total === 0}
+                >
+                  Clear All History
+                </Button>
+              </Tooltip>
+            )}
           </Box>
           <TablePagination
             component="div"

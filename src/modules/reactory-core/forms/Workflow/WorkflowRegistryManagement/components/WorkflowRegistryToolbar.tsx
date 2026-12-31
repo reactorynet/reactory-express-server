@@ -32,11 +32,7 @@ interface WorkflowRegistryToolbarDependencies {
   Material: Reactory.Client.Web.IMaterialModule;
   QuickFilters: any;
   AdvancedFilterPanel: any;
-  BulkActivateAction: any;
-  BulkDeactivateAction: any;
   BulkExecuteAction: any;
-  BulkTagAction: any;
-  BulkDeleteAction: any;
   ExportAction: any;
 }
 
@@ -105,22 +101,14 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
     Material,
     QuickFilters,
     AdvancedFilterPanel,
-    BulkActivateAction,
-    BulkDeactivateAction,
     BulkExecuteAction,
-    BulkTagAction,
-    BulkDeleteAction,    
   } = reactory.getComponents<WorkflowRegistryToolbarDependencies>([
     'react.React',
     'react-router.ReactRouterDom',
     'material-ui.Material',
     'core.QuickFilters',
     'core.AdvancedFilterPanel',
-    'core.BulkActivateAction',
-    'core.BulkDeactivateAction',
     'core.BulkExecuteAction',
-    'core.BulkTagAction',
-    'core.BulkDeleteAction',
     'core.ExportAction',
   ]);
 
@@ -129,7 +117,9 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
   const navigate = ReactRouterDom.useNavigate();
 
   const [advancedPanelOpen, setAdvancedPanelOpen] = React.useState(false);
-  const [activeBulkAction, setActiveBulkAction] = React.useState<'activate' | 'deactivate' | 'execute' | 'tag' | 'delete' | 'export' | null>(null);
+  // Only bulk run is offered: the server has no operation to activate,
+  // deactivate, tag or delete registered workflows.
+  const [activeBulkAction, setActiveBulkAction] = React.useState<'execute' | 'export' | null>(null);
 
   // searchInput for typing; committed value drives query + URL
   const [searchInput, setSearchInput] = React.useState(() => {
@@ -246,7 +236,8 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
       id: 'namespace',
       label: 'Namespace',
       field: 'nameSpace',
-      type: 'multi-select',
+      // One namespace: WorkflowFilterInput.nameSpace is a String.
+      type: 'select',
       options: [
         { label: 'Core', value: 'core' },
         { label: 'Reactory', value: 'reactory' },
@@ -319,7 +310,7 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
         const v = params.get(k);
         if (v === 'true') filterObj[k] = true;
         else if (v === 'false') filterObj[k] = false;
-        else if (v && v.includes(',')) filterObj[k] = v.split(',').map((s: string) => s.trim());
+        else if (v && v.includes(',') && k !== 'nameSpace') filterObj[k] = v.split(',').map((s: string) => s.trim());
         else if (v) filterObj[k] = v;
       }
     });
@@ -529,7 +520,8 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
           filterUpdates.isActive = filter.value;
           break;
         case 'nameSpace':
-          filterUpdates.nameSpace = Array.isArray(filter.value) ? filter.value : [filter.value];
+          // WorkflowFilterInput.nameSpace is a single String.
+          filterUpdates.nameSpace = Array.isArray(filter.value) ? filter.value[0] : filter.value;
           break;
         case 'tags':
           filterUpdates.tags = typeof filter.value === 'string'
@@ -681,23 +673,6 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
               </Box>
               <Divider orientation="vertical" flexItem sx={{ mx: 1 }} />
               <ButtonGroup variant="outlined" size="small">
-                <Tooltip title="Activate Selected">
-                  <Button
-                    startIcon={<Icon>check_circle</Icon>}
-                    onClick={() => setActiveBulkAction('activate')}
-                    color="success"
-                  >
-                    Activate
-                  </Button>
-                </Tooltip>
-                <Tooltip title="Deactivate Selected">
-                  <Button
-                    startIcon={<Icon>cancel</Icon>}
-                    onClick={() => setActiveBulkAction('deactivate')}
-                  >
-                    Deactivate
-                  </Button>
-                </Tooltip>
                 <Tooltip title="Execute Selected">
                   <Button
                     startIcon={<Icon>play_arrow</Icon>}
@@ -705,23 +680,6 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
                     color="primary"
                   >
                     Run
-                  </Button>
-                </Tooltip>
-                <Tooltip title="Manage Tags">
-                  <Button
-                    startIcon={<Icon>label</Icon>}
-                    onClick={() => setActiveBulkAction('tag')}
-                  >
-                    Tags
-                  </Button>
-                </Tooltip>
-                <Tooltip title="Delete Selected">
-                  <Button
-                    startIcon={<Icon>delete</Icon>}
-                    onClick={() => setActiveBulkAction('delete')}
-                    color="error"
-                  >
-                    Delete
                   </Button>
                 </Tooltip>
               </ButtonGroup>
@@ -748,24 +706,6 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
       />
 
       {/* Bulk Action Modals */}
-      {activeBulkAction === 'activate' && BulkActivateAction && (
-        <BulkActivateAction
-          reactory={reactory}
-          selectedWorkflows={selectedWorkflows}
-          onComplete={() => handleBulkActionComplete('activate')}
-          onCancel={handleBulkActionCancel}
-        />
-      )}
-
-      {activeBulkAction === 'deactivate' && BulkDeactivateAction && (
-        <BulkDeactivateAction
-          reactory={reactory}
-          selectedWorkflows={selectedWorkflows}
-          onComplete={() => handleBulkActionComplete('deactivate')}
-          onCancel={handleBulkActionCancel}
-        />
-      )}
-
       {activeBulkAction === 'execute' && BulkExecuteAction && (
         <BulkExecuteAction
           reactory={reactory}
@@ -775,23 +715,6 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
         />
       )}
 
-      {activeBulkAction === 'tag' && BulkTagAction && (
-        <BulkTagAction
-          reactory={reactory}
-          selectedWorkflows={selectedWorkflows}
-          onComplete={() => handleBulkActionComplete('tag')}
-          onCancel={handleBulkActionCancel}
-        />
-      )}
-
-      {activeBulkAction === 'delete' && BulkDeleteAction && (
-        <BulkDeleteAction
-          reactory={reactory}
-          selectedWorkflows={selectedWorkflows}
-          onComplete={() => handleBulkActionComplete('delete')}
-          onCancel={handleBulkActionCancel}
-        />
-      )}
     </>
   );
 };

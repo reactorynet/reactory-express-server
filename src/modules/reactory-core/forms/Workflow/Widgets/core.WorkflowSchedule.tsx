@@ -208,6 +208,16 @@ const DELETE_SCHEDULE_MUTATION = `
 `;
 
 /**
+ * The server's message when it refused a request, or null. The client resolves
+ * a refused query or mutation with `errors` set instead of throwing.
+ */
+const refusalOf = (result: any): string | null => {
+  const errors = result?.errors;
+  if (!Array.isArray(errors) || errors.length === 0) return null;
+  return errors.map((error: any) => error?.message).filter(Boolean).join('; ') || 'The server refused the request.';
+};
+
+/**
  * Converts a ScheduleData object to the flat form data shape used by the editor
  */
 const scheduleToFormData = (schedule: ScheduleData) => ({
@@ -392,10 +402,12 @@ const WorkflowSchedule = (props: WorkflowScheduleProps) => {
         }
       `, { id: workflowId });
 
+      const refused = refusalOf(result);
+      if (refused) setSnackbar({ open: true, message: `Failed to load schedules: ${refused}`, severity: 'error' });
       const workflowSchedules = result.data?.workflowWithId?.schedules || [];
       setSchedules(workflowSchedules);
-    } catch (err) {
-      reactory.log('Error fetching workflow schedules', err, 'error');
+    } catch (err: any) {
+      reactory.log('Error fetching workflow schedules', { message: err?.message }, 'error');
       setSnackbar({ open: true, message: 'Failed to load schedules', severity: 'error' });
     } finally {
       setLoading(false);
@@ -471,21 +483,25 @@ const WorkflowSchedule = (props: WorkflowScheduleProps) => {
       if (editingSchedule) {
         // Update existing schedule
         const updates = formDataToUpdateInput(formData, workflow, resolvedProperties);
-        await reactory.graphqlMutation(UPDATE_SCHEDULE_MUTATION, {
+        const result = await reactory.graphqlMutation(UPDATE_SCHEDULE_MUTATION, {
           scheduleId: editingSchedule.id,
           updates,
         });
+        const refused = refusalOf(result);
+        if (refused || !(result as any)?.data?.updateWorkflowSchedule) throw new Error(refused || 'The server did not update the schedule');
         setSnackbar({ open: true, message: `Schedule "${formData.name}" updated successfully`, severity: 'success' });
       } else {
         // Create new schedule
         const config = formDataToCreateInput(formData, workflow, resolvedProperties);
-        await reactory.graphqlMutation(CREATE_SCHEDULE_MUTATION, { config });
+        const result = await reactory.graphqlMutation(CREATE_SCHEDULE_MUTATION, { config });
+        const refused = refusalOf(result);
+        if (refused || !(result as any)?.data?.createWorkflowSchedule) throw new Error(refused || 'The server did not create the schedule');
         setSnackbar({ open: true, message: `Schedule "${formData.name}" created successfully`, severity: 'success' });
       }
       closeModal();
       await fetchSchedules();
     } catch (err: any) {
-      reactory.log('Error saving schedule', err, 'error');
+      reactory.log('Error saving schedule', { message: err?.message }, 'error');
       const errMsg = err?.message || err?.toString() || 'Unknown error';
       setSnackbar({ open: true, message: `Failed to save schedule: ${errMsg}`, severity: 'error' });
     } finally {
@@ -511,13 +527,13 @@ const WorkflowSchedule = (props: WorkflowScheduleProps) => {
       if (opResult?.success) {
         setSnackbar({ open: true, message: opResult.message || 'Schedule deleted', severity: 'success' });
       } else {
-        setSnackbar({ open: true, message: opResult?.message || 'Failed to delete schedule', severity: 'error' });
+        setSnackbar({ open: true, message: refusalOf(result) || opResult?.message || 'Failed to delete schedule', severity: 'error' });
       }
       setDeleteConfirmOpen(false);
       setDeletingScheduleId(null);
       await fetchSchedules();
     } catch (err: any) {
-      reactory.log('Error deleting schedule', err, 'error');
+      reactory.log('Error deleting schedule', { message: err?.message }, 'error');
       setSnackbar({ open: true, message: `Error deleting schedule: ${err?.message || err}`, severity: 'error' });
     } finally {
       setDeleting(false);
@@ -527,7 +543,7 @@ const WorkflowSchedule = (props: WorkflowScheduleProps) => {
   const handleToggleEnabled = async (schedule: ScheduleData) => {
     try {
       const newEnabled = !schedule.schedule?.enabled;
-      await reactory.graphqlMutation(UPDATE_SCHEDULE_MUTATION, {
+      const result = await reactory.graphqlMutation(UPDATE_SCHEDULE_MUTATION, {
         scheduleId: schedule.id,
         updates: {
           schedule: {
@@ -537,6 +553,8 @@ const WorkflowSchedule = (props: WorkflowScheduleProps) => {
           },
         },
       });
+      const refused = refusalOf(result);
+      if (refused || !(result as any)?.data?.updateWorkflowSchedule) throw new Error(refused || 'The server did not update the schedule');
       setSnackbar({
         open: true,
         message: `Schedule "${schedule.name}" ${newEnabled ? 'enabled' : 'disabled'}`,
@@ -544,7 +562,7 @@ const WorkflowSchedule = (props: WorkflowScheduleProps) => {
       });
       await fetchSchedules();
     } catch (err: any) {
-      reactory.log('Error toggling schedule', err, 'error');
+      reactory.log('Error toggling schedule', { message: err?.message }, 'error');
       setSnackbar({ open: true, message: `Error toggling schedule: ${err?.message || err}`, severity: 'error' });
     }
     handleMenuClose();

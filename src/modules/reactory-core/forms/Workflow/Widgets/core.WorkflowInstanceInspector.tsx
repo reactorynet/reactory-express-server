@@ -140,6 +140,15 @@ function resolveStepResultData(instanceData: any, pointer: any): unknown {
  */
 const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
   const { reactory, instanceId, onClose } = props;
+  // Stopping a run and continuing a waiting step need WORKFLOW_ADMIN or
+  // WORKFLOW_OPERATOR on the server; without one the controls are not shown.
+  const canControlRun = reactory.hasRole(['WORKFLOW_ADMIN', 'WORKFLOW_OPERATOR']) === true;
+  /** The server's message when it refused, or null. */
+  const refusalOf = (result: any): string | null => {
+    const errors = result?.errors;
+    if (!Array.isArray(errors) || errors.length === 0) return null;
+    return errors.map((error: any) => error?.message).filter(Boolean).join('; ') || 'The server refused the request.';
+  };
 
   const { React, Material, WorkflowDataViewer } = reactory.getComponents<any>([
     'react.React',
@@ -229,7 +238,8 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
         if (data?.workflowExecutionHistoryById) {
           setInstance(data.workflowExecutionHistoryById);
         } else {
-          setErrorMsg('Workflow instance not found');
+          // A run the caller may not read answers like one that does not exist.
+          setErrorMsg(refusalOf(result) || 'Workflow instance not found');
         }
       } catch (err: any) {
         if (!cancelled) {
@@ -258,6 +268,8 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
       try {
         // Step 1: resolve the CDN URL from GraphQL
         const result = await reactory.graphqlQuery(LOG_URL_QUERY, { instanceId });
+        const refused = refusalOf(result);
+        if (refused) throw new Error(refused);
         const url: string | null = result?.data?.workflowInstanceLogFileUrl ?? null;
 
         if (!url) {
@@ -440,7 +452,7 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
         reactory.createNotification(operationResult?.message || 'Workflow instance stopped', { type: 'success' });
         setRefreshKey((prev: number) => prev + 1);
       } else {
-        reactory.createNotification(operationResult?.message || 'Failed to stop workflow instance', { type: 'error' });
+        reactory.createNotification(refusalOf(result) || operationResult?.message || 'Failed to stop workflow instance', { type: 'error' });
       }
     } catch (err: any) {
       reactory.log(`Error stopping workflow instance: ${err?.message}`, { err }, 'error');
@@ -509,7 +521,7 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
           setTimeout(() => { void silentRefresh(); }, delay);
         });
       } else {
-        reactory.createNotification(op?.message || 'Failed to publish event', { type: 'error' });
+        reactory.createNotification(refusalOf(result) || op?.message || 'Failed to publish event', { type: 'error' });
       }
     } catch (err: any) {
       reactory.log(`Error signalling workflow step: ${err?.message}`, { err }, 'error');
@@ -550,7 +562,7 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
           )}
         </Box>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-          {isStoppable && (
+          {isStoppable && canControlRun && (
             <Tooltip title="Stop / abort this running instance">
               <Button
                 onClick={() => setStopConfirmOpen(true)}
@@ -746,7 +758,7 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
                           variant="outlined"
                           icon={<Icon>hourglass_top</Icon>}
                           sx={{ mt: 1, '& .MuiAlert-message': { width: '100%' } }}
-                          action={
+                          action={canControlRun ? (
                             <Button
                               size="small"
                               variant="contained"
@@ -756,7 +768,7 @@ const WorkflowInstanceInspector = (props: WorkflowInstanceInspectorProps) => {
                             >
                               Continue
                             </Button>
-                          }
+                          ) : undefined}
                         >
                           <Typography variant="body2" sx={{ fontWeight: 600 }}>
                             Waiting for event: {pointer.eventName}

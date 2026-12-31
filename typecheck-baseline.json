@@ -1,5 +1,5 @@
 {
-  "total": 3809,
+  "total": 3786,
   "files": {
     "src/application/decorators/audit/audit.ts": 3,
     "src/application/decorators/inject.ts": 1,
@@ -223,15 +223,10 @@
     "src/modules/reactory-core/forms/User/CreateUserForApplication/schema.ts": 1,
     "src/modules/reactory-core/forms/User/Login/graphql.ts": 1,
     "src/modules/reactory-core/forms/User/Login/uiSchema.ts": 1,
-    "src/modules/reactory-core/forms/Workflow/Widgets/core.BulkActivateAction.tsx": 3,
-    "src/modules/reactory-core/forms/Workflow/Widgets/core.BulkDeactivateAction.tsx": 3,
-    "src/modules/reactory-core/forms/Workflow/Widgets/core.BulkDeleteAction.tsx": 3,
     "src/modules/reactory-core/forms/Workflow/Widgets/core.BulkExecuteAction.tsx": 4,
-    "src/modules/reactory-core/forms/Workflow/Widgets/core.BulkTagAction.tsx": 10,
     "src/modules/reactory-core/forms/Workflow/Widgets/core.WorkflowDataViewer.tsx": 1,
     "src/modules/reactory-core/forms/Workflow/Widgets/core.WorkflowInstanceInspector.tsx": 5,
     "src/modules/reactory-core/forms/Workflow/Widgets/core.WorkflowLaunch.tsx": 3,
-    "src/modules/reactory-core/forms/Workflow/Widgets/core.WorkflowManager.ts": 4,
     "src/modules/reactory-core/forms/Workflow/Widgets/core.WorkflowSchedule.tsx": 4,
     "src/modules/reactory-core/forms/Workflow/WorkflowDetails/schema.ts": 1,
     "src/modules/reactory-core/forms/Workflow/WorkflowRegistryManagement/components/WorkflowRegistryToolbar.tsx": 1,

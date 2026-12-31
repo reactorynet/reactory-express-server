@@ -1,80 +1,74 @@
 import Reactory from '@reactorynet/reactory-core';
 
 const graphql: Reactory.Forms.IFormGraphDefinition = {
+  // The form's data: metrics an operator may read (workflowMetrics is open to
+  // ADMIN, WORKFLOW_ADMIN and WORKFLOW_OPERATOR). The audit log is left out:
+  // the server answers it for ADMIN and WORKFLOW_ADMIN only, and this page is
+  // offered to operators too.
+  query: {
+    name: 'workflowMetrics',
+    text: `query WorkflowOperationsDashboard {
+      workflowMetrics {
+        lifecycle {
+          activeInstances
+          completedInstances
+          failedInstances
+          totalInstances
+          averageExecutionTime
+        }
+        scheduler {
+          activeSchedules
+          executionsToday
+          missedExecutions
+          nextExecution
+          lastExecution
+          averageExecutionDelay
+        }
+        errors {
+          errorType
+          count
+          lastOccurrence
+          workflowName
+          message
+        }
+      }
+    }`,
+    resultType: 'object',
+    resultMap: {
+      'lifecycle': 'metrics.lifecycle',
+      'scheduler': 'metrics.scheduler',
+      'errors[].message': 'alerts[].message',
+      'errors[].workflowName': 'alerts[].source',
+      'errors[].lastOccurrence': 'alerts[].timestamp',
+      'errors[].errorType': 'alerts[].severity'
+    }
+  },
+
   queries: {
-    workflowMetrics: {
-      name: 'WorkflowOperationsDashboard',
-      text: `query WorkflowOperationsDashboard {
-        workflowMetrics {
-          lifecycle {
-            activeInstances
-            completedInstances
-            failedInstances
-            totalInstances
-            averageExecutionTime
-          }
-          scheduler {
-            activeSchedules
-            executionsToday
-            missedExecutions
-            nextExecution
-            lastExecution
-            averageExecutionDelay
-          }
-          errors {
-            errorType
-            count
-            lastOccurrence
-            workflowName
-            message
-          }
-          configuration {
-            totalConfigurations
-            activeConfigurations
-            validationErrors
-          }
-          security {
-            authenticatedRequests
-            unauthorizedAttempts
-            permissionDenials
-          }
-        }
-        
-        workflowAuditLog(pagination: { page: 1, limit: 10 }) {
-          entries {
-            id
-            timestamp
-            event
-            workflowName
-            workflowNamespace
-            instanceId
-            userId
-            action
-            success
-          }
-        }
-        
-        workflows(pagination: { page: 1, limit: 5 }) {
+    // The five workflows the top table shows, with their run statistics.
+    topWorkflows: {
+      name: 'workflows',
+      text: `query WorkflowOperationsTopWorkflows {
+        workflows(pagination: { page: 1, limit: 5 }, includeStatistics: true) {
           workflows {
             name
-            namespace
+            nameSpace
             version
-            description
-            isActive
+            statistics {
+              totalExecutions
+              successfulExecutions
+              failedExecutions
+              averageExecutionTime
+            }
           }
         }
       }`,
       resultType: 'object',
       resultMap: {
-        'lifecycle': 'data.metrics.lifecycle',
-        'scheduler': 'data.metrics.scheduler',
-        'performance': 'data.metrics.performance',
-        'recentActivity': 'data.recentActivity',
-        'alerts': 'data.alerts',
-        'topWorkflows': 'data.topWorkflows'
+        'workflows': 'data'
       }
     },
-    
+
     workflowAlerts: {
       name: 'WorkflowAlerts',
       text: `query WorkflowAlerts {
@@ -102,45 +96,9 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
         'securityEvents': 'data.securityEvents'
       }
     }
-  },
-  
-  mutation: {
-    acknowledgeAlert: {
-      name: 'AcknowledgeAlert',
-      text: `mutation AcknowledgeAlert($alertId: String!) {
-        acknowledgeAlert(alertId: $alertId) {
-          success
-          message
-        }
-      }`,
-      variables: {
-        'alertId': 'alertId'
-      },
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    },
-    
-    dismissAlert: {
-      name: 'DismissAlert',
-      text: `mutation DismissAlert($alertId: String!) {
-        dismissAlert(alertId: $alertId) {
-          success
-          message
-        }
-      }`,
-      variables: {
-        'alertId': 'alertId'
-      },
-      resultType: 'object',
-      resultMap: {
-        'success': 'success',
-        'message': 'message'
-      }
-    }
   }
+  // The server has no operation to acknowledge or dismiss an alert, so the
+  // alert list is read-only.
 };
 
 export default graphql;

@@ -26,19 +26,13 @@ const BaseUISchema: Reactory.Schema.IFormUISchema = {
 
 const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOptions = {
   showLabel: false,
-  allowAdd: true,
-  allowDelete: true,
+  // No add or delete buttons and no row actions: the components they called
+  // (a schedule form, a schedule manager, a launcher, a details panel) are not
+  // registered. Schedules are created, edited and deleted in the Schedule tab
+  // of a workflow's details in the registry, and in the Workflow Commander.
+  allowAdd: false,
+  allowDelete: false,
   search: true,
-  addButtonProps: {
-    icon: 'add',
-    tooltip: 'Create new workflow schedule',
-    onClick: 'core.WorkflowScheduleForm@1.0.0/create'
-  },
-  deleteButtonProps: {
-    icon: 'delete',
-    tooltip: 'Delete selected schedules',
-    onClick: 'core.WorkflowScheduleManager@1.0.0/deleteSchedules'
-  },
   columns: [
     // Schedule ID - Copyable
     {
@@ -98,17 +92,33 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
       defaultSort: 'desc'
     },
     
-    // Workflow Full ID
+    // Schedule name
+    {
+      title: 'Name',
+      field: 'name',
+      width: 200,
+      component: 'core.LabelComponent@1.0.0',
+      props: {
+        uiSchema: {
+          'ui:options': {
+            variant: 'body2',
+            format: '${rowData.name}'
+          }
+        }
+      }
+    },
+
+    // Workflow id as the schedule names it
     {
       title: 'Workflow',
-      field: 'workflowName',
+      field: 'workflow.id',
       width: 280,
       component: 'core.LabelComponent@1.0.0',
       props: {
         uiSchema: {
           'ui:options': {
             variant: 'subtitle2',
-            format: '${rowData.namespace}.${rowData.workflowName}',
+            format: '${rowData.workflow ? rowData.workflow.id : ""}',
             style: {
               fontWeight: 600
             }
@@ -120,12 +130,12 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     // Cron Expression with visual indicator
     {
       title: 'Schedule',
-      field: 'cronExpression',
+      field: 'schedule.cron',
       width: 200,
       component: 'CronExpressionWidget',
       propsMap: {
-        'rowData.cronExpression': 'expression',
-        'rowData.timezone': 'timezone'
+        'rowData.schedule.cron': 'expression',
+        'rowData.schedule.timezone': 'timezone'
       },
       props: {
         uiSchema: {
@@ -146,53 +156,45 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     // Timezone
     {
       title: 'Timezone',
-      field: 'timezone',
+      field: 'schedule.timezone',
       width: 120,
       component: 'core.LabelComponent@1.0.0',
       props: {
         uiSchema: {
           'ui:options': {
             variant: 'body2',
-            format: '${rowData.timezone || "UTC"}',
+            format: '${(rowData.schedule && rowData.schedule.timezone) || "UTC"}',
             icon: 'schedule'
           }
         }
       }
     },
     
-    // Execution Progress
+    // Runs and errors
     {
-      title: 'Executions',
-      field: 'executionCount',
+      title: 'Runs',
+      field: 'runCount',
       width: 150,
-      component: 'ExecutionProgressWidget',
-      propsMap: {
-        'rowData.executionCount': 'current',
-        'rowData.maxExecutions': 'max'
-      },
+      component: 'core.LabelComponent@1.0.0',
       props: {
         uiSchema: {
           'ui:options': {
-            showProgressBar: true,
-            format: '${current}/${max || "∞"}',
-            colorThresholds: {
-              warning: 75,
-              danger: 90
-            }
+            variant: 'body2',
+            format: '${rowData.runCount || 0} runs, ${rowData.errorCount || 0} errors'
           }
         }
       },
       type: 'numeric'
     },
-    
+
     // Last Execution - Relative Time
     {
       title: 'Last Run',
-      field: 'lastExecution',
+      field: 'lastRun',
       width: 150,
       component: 'RelativeTimeWidget',
       propsMap: {
-        'rowData.lastExecution': 'date'
+        'rowData.lastRun': 'date'
       },
       props: {
         uiSchema: {
@@ -210,11 +212,11 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     // Next Execution - Countdown/Relative Time
     {
       title: 'Next Run',
-      field: 'nextExecution',
+      field: 'nextRun',
       width: 150,
       component: 'RelativeTimeWidget',
       propsMap: {
-        'rowData.nextExecution': 'date'
+        'rowData.nextRun': 'date'
       },
       props: {
         uiSchema: {
@@ -233,86 +235,20 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
       defaultSort: 'asc'
     },
     
-    // Start Date
+    // Kind: a platform schedule or someone's personal one
     {
-      title: 'Start Date',
-      field: 'startDate',
-      width: 150,
-      component: 'RelativeTimeWidget',
-      propsMap: {
-        'rowData.startDate': 'date'
-      },
-      props: {
-        uiSchema: {
-          'ui:options': {
-            format: 'date',
-            tooltip: true,
-            tooltipFormat: 'YYYY-MM-DD HH:mm:ss',
-            emptyText: 'Immediate'
-          }
-        }
-      },
-      type: 'datetime'
-    },
-    
-    // End Date
-    {
-      title: 'End Date',
-      field: 'endDate',
-      width: 150,
-      component: 'RelativeTimeWidget',
-      propsMap: {
-        'rowData.endDate': 'date'
-      },
-      props: {
-        uiSchema: {
-          'ui:options': {
-            format: 'date',
-            tooltip: true,
-            tooltipFormat: 'YYYY-MM-DD HH:mm:ss',
-            emptyText: 'No limit'
-          }
-        }
-      },
-      type: 'datetime'
-    },
-    
-    // Created By
-    {
-      title: 'Created By',
-      field: 'createdBy',
-      width: 150,
+      title: 'Kind',
+      field: 'kind',
+      width: 110,
       component: 'core.LabelComponent@1.0.0',
       props: {
         uiSchema: {
           'ui:options': {
             variant: 'body2',
-            format: '${rowData.createdBy || "System"}',
-            icon: 'person'
+            format: '${rowData.kind || ""}'
           }
         }
       }
-    },
-    
-    // Created At - Relative Time
-    {
-      title: 'Created',
-      field: 'createdAt',
-      width: 150,
-      component: 'RelativeTimeWidget',
-      propsMap: {
-        'rowData.createdAt': 'date'
-      },
-      props: {
-        uiSchema: {
-          'ui:options': {
-            format: 'relative',
-            tooltip: true,
-            tooltipFormat: 'YYYY-MM-DD HH:mm:ss'
-          }
-        }
-      },
-      type: 'datetime'
     },
   ],
   remoteData: true,
@@ -340,7 +276,7 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
       }
     },
     {
-      field: 'nextExecution',
+      field: 'nextRun',
       condition: (value: any) => {
         if (!value) return false;
         const nextRun = new Date(value);
@@ -351,17 +287,6 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
       style: {
         backgroundColor: '#fff8e1',
         borderLeft: '4px solid #ff9800'
-      }
-    },
-    {
-      field: 'maxExecutions',
-      condition: (value: any, rowData: any) => {
-        if (!value) return false;
-        const progress = (rowData.executionCount / value) * 100;
-        return progress >= 90;
-      },
-      style: {
-        borderLeft: '4px solid #f57c00'
       }
     }
   ],
@@ -402,109 +327,6 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     { name: "core.WorkflowScheduleDeletedEvent" }
   ],
   
-  actions: [
-    {
-      key: 'edit',
-      icon: 'edit',
-      title: 'Edit Schedule',
-      tooltip: 'Edit schedule configuration',
-      event: {
-        name: 'editSchedule',
-        via: 'component',
-        component: 'core.WorkflowScheduleForm@1.0.0',
-        paramsMap: {
-          'rowData': 'schedule'
-        }
-      }
-    },
-    {
-      key: 'toggle',
-      icon: '${rowData.enabled ? "pause" : "play_arrow"}',
-      title: '${rowData.enabled ? "Disable" : "Enable"}',
-      tooltip: '${rowData.enabled ? "Disable this schedule" : "Enable this schedule"}',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: '${rowData.enabled ? "DISABLE" : "ENABLE"}',
-        cancelTitle: 'CANCEL',
-        content: '${rowData.enabled ? "Are you sure you want to disable" : "Are you sure you want to enable"} this schedule?',
-        title: '${rowData.enabled ? "Disable" : "Enable"} Schedule?',
-      },
-      event: {
-        name: 'toggleSchedule',
-        via: 'component',
-        component: 'core.WorkflowScheduleManager@1.0.0',
-        paramsMap: {
-          'rowData.id': 'scheduleId',
-          'rowData.enabled': 'currentState'
-        }
-      }
-    },
-    {
-      key: 'executeNow',
-      icon: 'play_circle',
-      title: 'Execute Now',
-      tooltip: 'Execute workflow immediately',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: 'EXECUTE',
-        cancelTitle: 'CANCEL',
-        content: 'Execute ${rowData.namespace}.${rowData.workflowName} now?',
-        title: 'Execute Workflow?',
-      },
-      event: {
-        name: 'executeSchedule',
-        via: 'component',
-        component: 'core.WorkflowLauncher@1.0.0',
-        paramsMap: {
-          'rowData.workflowName': 'workflowName',
-          'rowData.namespace': 'namespace',
-          'rowData.input': 'input'
-        }
-      }
-    },
-    {
-      key: 'viewInstances',
-      icon: 'history',
-      title: 'View Executions',
-      tooltip: 'View execution history',
-      event: {
-        name: 'viewScheduleInstances',
-        via: 'component',
-        component: 'core.WorkflowInstanceManagement@1.0.0',
-        paramsMap: {
-          'rowData.namespace': 'filter.namespace',
-          'rowData.workflowName': 'filter.workflowName',
-          'rowData.id': 'filter.scheduleId'
-        }
-      }
-    },
-    {
-      key: 'delete',
-      icon: 'delete',
-      title: 'Delete',
-      tooltip: 'Delete this schedule',
-      confirmation: {
-        key: 'confirm',
-        acceptTitle: 'DELETE',
-        cancelTitle: 'CANCEL',
-        content: 'Are you sure you want to delete this schedule? This action cannot be undone.',
-        title: 'Delete Schedule?',
-      },
-      event: {
-        name: 'deleteSchedule',
-        via: 'component',
-        component: 'core.WorkflowScheduleManager@1.0.0',
-        paramsMap: {
-          'rowData.id': 'scheduleId'
-        }
-      }
-    }
-  ],
-  
-  componentMap: {
-    DetailsPanel: "core.WorkflowScheduleDetailsPanel@1.0.0"
-  },
-  
   detailPanelProps: {
     useCase: 'grid'
   },
@@ -514,16 +336,17 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
   },
   
   resultMap: {
-    'paging.page': 'pagination.page',
-    'paging.total': 'pagination.total',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.total': 'paging.total',
+    'pagination.limit': 'paging.pageSize',
     'schedules': 'data'
   },
   
+  // The names of WorkflowSchedules' variables: filter and pagination.
   variables: {
     'query.search': 'filter.searchString',
-    'query.page': 'paging.page',
-    'query.pageSize': 'paging.pageSize',
+    'query.page': 'pagination.page',
+    'query.pageSize': 'pagination.limit',
   }
 }
 
@@ -538,12 +361,12 @@ export const GridUISchema: Reactory.Schema.IFormUISchema = {
 
 // List View Alternative
 const ListUIOptions: Reactory.Client.Components.IMaterialListWidgetOptions = {      
-  primaryText: '${item.namespace}.${item.workflowName}',
-  secondaryText: 'Next run: ${reactory.utils.moment(item.nextExecution).fromNow()}',
+  primaryText: '${item.name} (${item.workflow ? item.workflow.id : ""})',
+  secondaryText: 'Next run: ${item.nextRun ? reactory.utils.moment(item.nextRun).fromNow() : "not scheduled"}',
   showAvatar: false,
   showTitle: true,
   showLabel: false,    
-  allowAdd: true,
+  allowAdd: false,
   secondaryAction: {      
     action: 'mount',
     componentFqn: 'core.WorkflowScheduleStatusComponent@1.0.0',
@@ -559,15 +382,15 @@ const ListUIOptions: Reactory.Client.Components.IMaterialListWidgetOptions = {
   query: 'workflowSchedules',
   options: {},
   resultMap: {
-    'paging.page': 'pagination.page',
-    'paging.total': 'pagination.total',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.total': 'paging.total',
+    'pagination.limit': 'paging.pageSize',
     'schedules': 'data'
   },
   variables: {
     'search': 'filter.searchString',
-    'paging.page': 'paging.page',
-    'paging.pageSize': 'paging.pageSize',
+    'pagination.page': 'paging.page',
+    'pagination.limit': 'paging.pageSize',
   },
   title: 'Workflow Schedules',
   titleClass: 'title',

@@ -20,7 +20,6 @@ src/modules/reactory-core/forms/Workflow/
 │   ├── core.WorkflowSchedule.tsx              # Tab 4: Schedule
 │   ├── core.WorkflowLaunch.tsx                # Tab 5: Launch
 │   ├── core.WorkflowConfiguration.tsx         # Tab 6: Configuration
-│   ├── core.WorkflowManager.ts                # Operations module
 │   ├── README.md                              # Full documentation
 │   └── IMPLEMENTATION_SUMMARY.md              # Implementation details
 │

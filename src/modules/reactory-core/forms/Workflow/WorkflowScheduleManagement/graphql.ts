@@ -2,67 +2,11 @@ import Reactory from '@reactorynet/reactory-core';
 
 const graphql: Reactory.Forms.IFormGraphDefinition = {
   mutation: {
-    createSchedule: {
-      name: 'CreateWorkflowSchedule',
-      text: `mutation CreateWorkflowSchedule($config: ScheduleConfigInput!) {
-        createWorkflowSchedule(config: $config) {
-          id
-          workflowName
-          namespace
-          cronExpression
-          timezone
-          enabled
-          startDate
-          endDate
-          maxExecutions
-          executionCount
-          lastExecution
-          nextExecution
-          createdAt
-          updatedAt
-          createdBy
-        }
-      }`,
-      variables: {
-        'formData': 'config'
-      },
-      resultMap: {
-        'id': 'id',
-        'workflowName': 'workflowName'
-      }
-    },
-
-    updateSchedule: {
-      name: 'UpdateWorkflowSchedule',
-      text: `mutation UpdateWorkflowSchedule($scheduleId: String!, $updates: UpdateScheduleInput!) {
-        updateWorkflowSchedule(scheduleId: $scheduleId, updates: $updates) {
-          id
-          workflowName
-          namespace
-          cronExpression
-          timezone
-          enabled
-          startDate
-          endDate
-          maxExecutions
-          executionCount
-          lastExecution
-          nextExecution
-          updatedAt
-        }
-      }`,
-      variables: {
-        'scheduleId': 'scheduleId',
-        'formData': 'updates'
-      },
-      resultMap: {
-        'id': 'id',
-        'workflowName': 'workflowName'
-      }
-    },
-
+    // No create or update here: this list has no editor. Schedules are created
+    // and edited in the Schedule tab of a workflow's details, which sends
+    // createWorkflowSchedule and updateWorkflowSchedule.
     deleteSchedule: {
-      name: 'DeleteWorkflowSchedule',
+      name: 'deleteWorkflowSchedule',
       text: `mutation DeleteWorkflowSchedule($scheduleId: String!) {
         deleteWorkflowSchedule(scheduleId: $scheduleId) {
           success
@@ -79,7 +23,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
 
     startSchedule: {
-      name: 'StartSchedule',
+      name: 'startSchedule',
       text: `mutation StartSchedule($scheduleId: String!) {
         startSchedule(scheduleId: $scheduleId) {
           success
@@ -96,7 +40,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
 
     stopSchedule: {
-      name: 'StopSchedule',
+      name: 'stopSchedule',
       text: `mutation StopSchedule($scheduleId: String!) {
         stopSchedule(scheduleId: $scheduleId) {
           success
@@ -115,26 +59,33 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
   
   queries: {
     workflowSchedules: {
-      name: 'WorkflowSchedules',
-      text: `query WorkflowSchedules($pagination: PaginationInput) {
-        workflowSchedules(pagination: $pagination) {
+      // The grid reads the result under this name: the root field.
+      name: 'workflowSchedules',
+      text: `query WorkflowSchedules($filter: WorkflowFilterInput, $pagination: PaginationInput) {
+        workflowSchedules(filter: $filter, pagination: $pagination) {
           schedules {
             id
-            workflowName
-            namespace
-            cronExpression
-            timezone
+            name
+            description
             enabled
-            startDate
-            endDate
-            maxExecutions
-            executionCount
-            lastExecution
-            nextExecution
-            input
-            createdAt
-            updatedAt
-            createdBy
+            kind
+            source
+            workflow {
+              id
+              nameSpace
+              name
+              version
+            }
+            schedule {
+              cron
+              timezone
+              enabled
+            }
+            lastRun
+            nextRun
+            runCount
+            errorCount
+            isRunning
           }
           pagination {
             page
@@ -146,36 +97,43 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
       }`,
       resultType: 'object',
       resultMap: {
-        'paging.page': 'pagination.page',
-        'paging.total': 'pagination.total',
-        'paging.pageSize': 'pagination.limit',
-        'schedules': 'schedules'
+        'pagination.page': 'paging.page',
+        'pagination.total': 'paging.total',
+        'pagination.limit': 'paging.pageSize',
+        'schedules': 'data'
       }
     },
 
     workflowSchedule: {
-      name: 'WorkflowSchedule',
+      name: 'workflowSchedule',
       text: `query WorkflowSchedule($id: String!) {
         workflowSchedule(id: $id) {
           id
-          workflowName
-          namespace
-          cronExpression
-          timezone
+          name
+          description
           enabled
-          startDate
-          endDate
-          maxExecutions
-          executionCount
-          lastExecution
-          nextExecution
-          input
-          createdAt
-          updatedAt
-          createdBy
+          kind
+          source
+          workflow {
+            id
+            nameSpace
+            name
+            version
+          }
+          schedule {
+            cron
+            timezone
+            enabled
+          }
+          lastRun
+          nextRun
+          runCount
+          errorCount
+          isRunning
         }
       }`,
-      resultType: 'object',
+      // workflowSchedule(id) answers a list.
+      resultType: 'array',
       variables: {
         'scheduleId': 'id'
       }
