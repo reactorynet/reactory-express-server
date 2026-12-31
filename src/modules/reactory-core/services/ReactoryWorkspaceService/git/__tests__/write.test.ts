@@ -862,6 +862,36 @@ describe('WorkspaceGitWriter — git mutations (WP-07)', () => {
         runWrite: jest.fn(async () => '') as unknown as GitWriteRunner,
       });
       await expect(oddWriter.createBranch(odd, { name: 'feature/x' })).resolves.toMatchObject({ ok: true });
+
+      // A .git it cannot read and that is not a directory (mode 000): the read
+      // fails, the stat succeeds, and the guard stands aside — it never opens
+      // the path again after the check.
+      const unreadable = path.join(tmp, 'unreadable-dot-git');
+      fs.mkdirSync(unreadable, { recursive: true });
+      const unreadableFile = path.join(unreadable, '.git');
+      fs.writeFileSync(unreadableFile, 'gitdir: somewhere\n', 'utf8');
+      fs.chmodSync(unreadableFile, 0o000);
+      const unreadableWriter = new WorkspaceGitWriter({
+        run: jest.fn(async () => `${unreadable}\n`) as unknown as (repoPath: string, args: string[]) => Promise<string>,
+        runWrite: jest.fn(async () => '') as unknown as GitWriteRunner,
+      });
+      await expect(unreadableWriter.createBranch(unreadable, { name: 'feature/x' })).resolves.toMatchObject({
+        ok: true,
+      });
+      fs.chmodSync(unreadableFile, 0o644);
+
+      // A gitdir that points at a directory that is not there: nothing to read
+      // the markers from, so the guard stands aside rather than guessing.
+      const dangling = path.join(tmp, 'dangling-dot-git');
+      fs.mkdirSync(dangling, { recursive: true });
+      fs.writeFileSync(path.join(dangling, '.git'), 'gitdir: /no/such/gitdir\n', 'utf8');
+      const danglingWriter = new WorkspaceGitWriter({
+        run: jest.fn(async () => `${dangling}\n`) as unknown as (repoPath: string, args: string[]) => Promise<string>,
+        runWrite: jest.fn(async () => '') as unknown as GitWriteRunner,
+      });
+      await expect(danglingWriter.createBranch(dangling, { name: 'feature/x' })).resolves.toMatchObject({
+        ok: true,
+      });
     });
 
     it('works in a linked worktree, where .git is a file pointing at the shared repository', async () => {

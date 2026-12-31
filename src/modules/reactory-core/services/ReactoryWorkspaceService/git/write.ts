@@ -582,22 +582,39 @@ export class WorkspaceGitWriter {
     }
   }
 
-  /** `.git`, or the directory a `.git` file points at (a worktree or a submodule). */
+  /**
+   * `.git`, or the directory a `.git` file points at (a worktree or a submodule).
+   *
+   * The read is attempted FIRST and a stat only decides what a failed read
+   * meant: `.git` is a directory (an ordinary clone), or there is nothing to
+   * read. No operation on a path follows a check on that same path — the
+   * check-then-use shape (CWE-367) that a name-based API invites.
+   *
+   * Not written as `openSync(dir, 'r')` + `fstatSync(fd)`: opening a directory
+   * for reading is platform-dependent and fails on Windows, so on a Windows
+   * desktop install this would return null for every ordinary clone and
+   * `assertIdle` would silently stop refusing a locked or conflicted
+   * repository. Reading first is behaviour-identical on every platform.
+   */
   private gitDir(root: string): string | null {
     const dotGit = path.join(root, '.git');
+    let content: string;
     try {
-      const stat = fs.statSync(dotGit);
-      if (stat.isDirectory()) return dotGit;
-      if (stat.isFile()) {
-        const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
-        if (!match) return null;
-        const resolved = path.resolve(root, match[1].trim());
-        return fs.existsSync(resolved) ? resolved : null;
-      }
+      content = fs.readFileSync(dotGit, 'utf8');
     } catch {
-      // not a repository root — `repositoryRoot` has already said so
+      // `.git` is a directory (an ordinary clone) or is not readable: there is
+      // no gitfile to parse. A stat decides which, after the read has already
+      // been attempted — never before it.
+      try {
+        return fs.statSync(dotGit).isDirectory() ? dotGit : null;
+      } catch {
+        return null;
+      }
     }
-    return null;
+    const match = /^gitdir:\s*(.+)$/m.exec(content);
+    if (!match) return null;
+    const resolved = path.resolve(root, match[1].trim());
+    return fs.existsSync(resolved) ? resolved : null;
   }
 
   private async exec(
