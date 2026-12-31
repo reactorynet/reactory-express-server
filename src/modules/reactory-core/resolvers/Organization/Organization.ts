@@ -6,6 +6,7 @@ import { roles } from '@reactory/server-core/authentication/decorators';
 import ApiError from '@reactory/server-core/exceptions';
 import { resolver, property, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver';
 import { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
+import { appendCdnAssetToken } from '@reactory/server-core/utils/url/assetTokenUrl';
 import {
   Organization,
   BusinessUnit,
@@ -157,8 +158,21 @@ const organizationImageCacheToken = (): string => moment().format('YYYYMMDDHH');
  * Resolves the CDN URL for an organization image alias. Shared by `avatarURL`
  * and `logoURL` so both use the same path shape and cache-busting token.
  */
-const organizationImageUrl = (organization: any, alias: string): string =>
-  safeCDNUrl(`organization/${organization._id}/${alias}?t=${organizationImageCacheToken()}`);
+const organizationImageUrl = (
+  organization: any,
+  alias: string,
+  context?: Reactory.Server.IReactoryContext,
+): string => {
+  const relativePath = `organization/${organization._id}/${alias}`;
+  const url = safeCDNUrl(`${relativePath}?t=${organizationImageCacheToken()}`);
+  // Organisation assets are private since REACTORY-302016408/20261231/4075309483.
+  // A signed-in caller gets a short-lived token bound to this path so an
+  // `<img src>` can still load it; anonymous callers get the plain URL and the
+  // CDN refuses them.
+  return appendCdnAssetToken(url, relativePath, {
+    userId: (context as any)?.user?._id?.toString?.() ?? (context as any)?.user?.id?.toString?.(),
+  });
+};
 
 //@ts-ignore - this has to be called without the () as this throws an error in the decorator
 @resolver
@@ -182,10 +196,10 @@ class OrganizationResolver {
   @property('Organization', 'avatarURL')
   avatarURL(organization: any, params: any, context: Reactory.Server.IReactoryContext) {
     if (organization && organization.avatar) {
-      return organizationImageUrl(organization, organization.avatar);
+      return organizationImageUrl(organization, organization.avatar, context);
     }
     if (organization && organization.logo) {
-      return organizationImageUrl(organization, organization.logo);
+      return organizationImageUrl(organization, organization.logo, context);
     }
     return null;
   }
@@ -197,9 +211,9 @@ class OrganizationResolver {
   }
 
   @property('Organization', 'logoURL')
-  logoURL(organization: any) {
+  logoURL(organization: any, _params?: any, context?: Reactory.Server.IReactoryContext) {
     if (organization && organization.logo) {
-      return organizationImageUrl(organization, organization.logo);
+      return organizationImageUrl(organization, organization.logo, context);
     }
     return null;
   }

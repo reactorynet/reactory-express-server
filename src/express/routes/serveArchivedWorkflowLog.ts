@@ -120,7 +120,7 @@ export function isAuthenticatedUser(user: any): boolean {
  * way we canonicalise the archive root, and resolves symlinks + case folding for
  * the part that does exist.
  */
-function realpathLongestExisting(target: string): string {
+export function realpathLongestExisting(target: string): string {
   let current = path.resolve(target);
   const tail: string[] = [];
 

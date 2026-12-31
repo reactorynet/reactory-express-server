@@ -3,7 +3,7 @@ type ReactoryFilePermissions {
   roles: [String]
   partnersIncluded: [ReactoryClient],
   partnersExcluded: [ReactoryClient],
-  usersIndcluded: [User],
+  usersIncluded: [User],
   usersExcluded: [User]
 }
 
@@ -154,6 +154,33 @@ type ReactoryFile {
   timeline: [Timeline]
   content: String
 }
+
+"""
+Who a single file is shared with. A share is an explicit, revocable grant on ONE
+file — never a folder — which is what makes `profiles/{userId}/**` liveable as
+owner-only. `usersIncluded` lists the users the file is shared with.
+"""
+input ReactoryFileShareInput {
+  fileId: String!
+  userEmails: [String]
+  userIds: [String]
+  roles: [String]
+}
+
+type ReactoryFileShareSuccess {
+  success: Boolean
+  file: ReactoryFile
+  """User ids the file is shared with after the change."""
+  sharedWith: [String]
+  message: String
+}
+
+type ReactoryFileShareError {
+  error: String
+  message: String
+}
+
+union ReactoryFileShareResult = ReactoryFileShareSuccess | ReactoryFileShareError
 
 type ReactoryFileUpdateSuccess {
   success: Boolean
@@ -379,6 +406,19 @@ type Mutation {
   ReactoryUpdateFile(id: String!, alias: String, path: String, filename: String, mimetype: String, size: Int): ReactoryFileUpdateResult @auth(roles: ["USER", "ADMIN"])
   ReactoryDeleteFile(input: ReactoryFileDeleteInput!): ReactoryFileDeleteResult @auth(roles: ["USER", "ADMIN"])
   ReactorySyncFileToRemote(id: String!, remoteId: String!): ReactoryFileRemoteSyncResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Shares ONE file with the named users (by email or id) and/or roles. Owner or
+  ADMIN only. Grants read access on that file alone — the CDN then serves the
+  asset to the grantee and nobody else. Revoked by ReactoryRevokeShare.
+  """
+  ReactoryShareFile(input: ReactoryFileShareInput!): ReactoryFileShareResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Revokes a share previously granted by ReactoryShareFile. With no users/roles
+  given, every share on the file is removed (back to owner-only).
+  """
+  ReactoryRevokeShare(input: ReactoryFileShareInput!): ReactoryFileShareResult @auth(roles: ["USER", "ADMIN"])
   ReactoryCreateFolder(name: String!, path: String!): ReactoryFolderCreateResult @auth(roles: ["USER", "ADMIN"])
   ReactoryDeleteFolder(path: String!): ReactoryFolderDeleteResult @auth(roles: ["USER", "ADMIN"])
   ReactoryMoveItem(itemPath: String!, newPath: String!, itemType: String!): ReactoryItemMoveResult @auth(roles: ["USER", "ADMIN"])
