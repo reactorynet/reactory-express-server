@@ -149,11 +149,22 @@ function remoteName(value: unknown, required: boolean): string | null {
 /* ------------------------------------------------------------------ errors */
 
 /**
+ * A refusal that is not really git failing but the repository lacking the one
+ * thing git cannot invent for a commit it has to create (a rebase replay): an
+ * author identity. The child has no identity from the host — `GIT_CONFIG_GLOBAL`
+ * is pointed at /dev/null — so this is a `user.name` / `user.email` away from
+ * working, and the message says so instead of leaving the user with "git
+ * refused the command".
+ */
+export const IDENTITY_MISSING_MESSAGE =
+  'git has no author identity for this repository — set user.name and user.email in its git config, then try again';
+
+/**
  * git's stderr, classified. The order matters: a URL git could not reach for a
  * `401` is an authentication failure, not an unreachable host, so the auth
  * patterns are tested before the transport ones.
  */
-const GIT_FAILURES: Array<{ code: WorkspaceErrorCode; pattern: RegExp }> = [
+const GIT_FAILURES: Array<{ code: WorkspaceErrorCode; pattern: RegExp; message?: string }> = [
   {
     code: 'OPERATION_IN_PROGRESS',
     pattern: /unable to create '[^']*\.lock': file exists|index\.lock'?: file exists/i,
@@ -195,6 +206,16 @@ const GIT_FAILURES: Array<{ code: WorkspaceErrorCode; pattern: RegExp }> = [
     pattern:
       /could not resolve host|unable to access|could not read from remote repository|does not appear to be a git repository|repository [^\n]* not found|connection refused|network is unreachable|connection timed out|operation timed out|failed to connect|no such file or directory|ssl certificate|tls handshake/i,
   },
+  {
+    // The child runs with GIT_CONFIG_GLOBAL=/dev/null, so it takes no identity
+    // from the host's gitconfig; a rebase (pull --rebase) that has to replay a
+    // commit needs one in the repository's own config, and git says "Author
+    // identity unknown". The default wording for GIT_UNAVAILABLE would send the
+    // user looking for a missing git, so this one says what to set instead.
+    code: 'GIT_UNAVAILABLE',
+    pattern: /author identity unknown|committer identity unknown|empty ident name|unable to auto-detect email address/i,
+    message: IDENTITY_MISSING_MESSAGE,
+  },
   { code: 'OPERATION_IN_PROGRESS', pattern: /another git process seems to be running/i },
 ];
 
@@ -205,6 +226,7 @@ const GIT_FAILURES: Array<{ code: WorkspaceErrorCode; pattern: RegExp }> = [
  * binary, and this message must never send anyone looking for one.
  */
 export const UNCLASSIFIED_FAILURE_MESSAGE = 'git refused the command';
+
 
 /** One sentence a person can act on, per code. */
 const FAILURE_MESSAGES: Partial<Record<WorkspaceErrorCode, string>> = {
@@ -243,7 +265,9 @@ export function gitFailureToError(error: unknown, token?: string | null): unknow
   // missing binary. The message says what happened and the scrubbed stderr is
   // in `details`.
   const code: WorkspaceErrorCode = matched ? matched.code : 'GIT_UNAVAILABLE';
-  const message = matched ? (FAILURE_MESSAGES[matched.code] ?? UNCLASSIFIED_FAILURE_MESSAGE) : UNCLASSIFIED_FAILURE_MESSAGE;
+  const message = matched
+    ? (matched.message ?? FAILURE_MESSAGES[matched.code] ?? UNCLASSIFIED_FAILURE_MESSAGE)
+    : UNCLASSIFIED_FAILURE_MESSAGE;
   return new WorkspaceError(code, message, truncateGitOutput(stderr || error.message, 1500));
 }
 

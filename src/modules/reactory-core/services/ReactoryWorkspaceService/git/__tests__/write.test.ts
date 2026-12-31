@@ -6,7 +6,11 @@ import path from 'path';
 import { WorkspaceError } from '../../workspaceFile';
 import { GIT_TOKEN_ENV } from '../credentials';
 import { GitCommandError, runGitWrite, type GitWriteRunner } from '../runner';
-import { UNCLASSIFIED_FAILURE_MESSAGE, WorkspaceGitWriter } from '../write';
+import {
+  IDENTITY_MISSING_MESSAGE,
+  UNCLASSIFIED_FAILURE_MESSAGE,
+  WorkspaceGitWriter,
+} from '../write';
 
 jest.setTimeout(60_000);
 
@@ -98,6 +102,13 @@ describe('WorkspaceGitWriter — git mutations (WP-07)', () => {
     fs.mkdirSync(work, { recursive: true });
     git(work, ['init', '-q', '-b', 'main']);
     git(work, ['config', 'commit.gpgsign', 'false']);
+    // A repository-local identity, as a developer's checkout has: the git child
+    // our runner starts runs with GIT_CONFIG_GLOBAL=/dev/null, so it takes no
+    // identity from the host, and a `pull --rebase` that has to replay a commit
+    // needs one from the repository itself. (CI's git has an empty passwd name,
+    // so without this the rebase fails there and only there.)
+    git(work, ['config', 'user.name', 'Ann']);
+    git(work, ['config', 'user.email', 'ann@example.com']);
     fs.writeFileSync(path.join(work, 'file.txt'), 'one\n', 'utf8');
     git(work, ['add', 'file.txt']);
     git(work, ['commit', '-q', '-m', 'one']);
@@ -106,6 +117,8 @@ describe('WorkspaceGitWriter — git mutations (WP-07)', () => {
 
     git(root, ['clone', '-q', remote, other]);
     git(other, ['config', 'commit.gpgsign', 'false']);
+    git(other, ['config', 'user.name', 'Bob']);
+    git(other, ['config', 'user.email', 'bob@example.com']);
 
     return { root, remote, work, other };
   };
@@ -908,6 +921,36 @@ describe('WorkspaceGitWriter — git mutations (WP-07)', () => {
       expect(git(pair.work, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']).split('\n')).toContain(
         'feature/from-worktree',
       );
+    });
+  });
+
+  /* ------------------------------- a repository with no identity (CI finding) */
+
+  describe('a rebase that git cannot make because the repository has no identity', () => {
+    it('says what to set, not "git refused the command"', async () => {
+      const pair = makePair('identity');
+      // A repository that has no identity of its own: exactly the shape the git
+      // child sees, because GIT_CONFIG_GLOBAL is /dev/null for a write.
+      git(pair.work, ['config', '--unset', 'user.name']);
+      git(pair.work, ['config', '--unset', 'user.email']);
+      const runWrite: GitWriteRunner = async () => {
+        throw new GitCommandError(
+          'pull --rebase origin main',
+          128,
+          'Committer identity unknown\n\n*** Please tell me who you are.\nfatal: empty ident name (for <runner@host>) not allowed\n',
+        );
+      };
+      const watchful = new WorkspaceGitWriter({ runWrite });
+
+      const error = await watchful.pull(pair.work, { rebase: true }).catch((err) => err);
+
+      expect(error).toBeInstanceOf(WorkspaceError);
+      const refusal = error as WorkspaceError;
+      expect(refusal.code).toBe('GIT_UNAVAILABLE');
+      expect(refusal.message).toBe(IDENTITY_MISSING_MESSAGE);
+      expect(refusal.message).toContain('user.name');
+      expect(refusal.message).not.toBe(UNCLASSIFIED_FAILURE_MESSAGE);
+      expect(refusal.details).toContain('Committer identity unknown');
     });
   });
 

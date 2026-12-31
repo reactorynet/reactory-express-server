@@ -29,8 +29,27 @@ const removeTree = (directory: string): void => {
   fs.rmdirSync(directory);
 };
 
+/**
+ * The author/committer identity the fixture commits need. A CI runner has an
+ * empty passwd name and no gitconfig, so `git commit` there fails with "Author
+ * identity unknown" unless it is told who it is — it is the test that commits,
+ * not the code under test.
+ */
+const AUTHOR_ENV = {
+  GIT_AUTHOR_NAME: 'Ann',
+  GIT_AUTHOR_EMAIL: 'ann@example.com',
+  GIT_COMMITTER_NAME: 'Ann',
+  GIT_COMMITTER_EMAIL: 'ann@example.com',
+};
+
 const git = (cwd: string, args: string[]): string =>
-  String(execFileSync('git', args, { cwd, stdio: 'pipe', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })).trim();
+  String(
+    execFileSync('git', args, {
+      cwd,
+      stdio: 'pipe',
+      env: { ...process.env, ...AUTHOR_ENV, GIT_OPTIONAL_LOCKS: '0' },
+    }),
+  ).trim();
 
 describe('assertReadArgs — the allow-list', () => {
   it('lets through the read commands the read model needs', () => {
