@@ -13,6 +13,11 @@ export type UserKeychainErrorCode =
   | 'UNAUTHENTICATED'
   /** No current Reactory client on the context. */
   | 'NO_CLIENT'
+  /**
+   * The context was lent to a workflow step that runs under an approval
+   * (or derives from such a context): it gives no access to the keychain.
+   */
+  | 'APPROVED_STEP'
   | 'INVALID_NAME'
   | 'INVALID_VALUE'
   | 'INVALID_DESCRIPTION'

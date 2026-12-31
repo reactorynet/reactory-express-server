@@ -9,7 +9,8 @@
  * calls them; the step approval service and gate, over an in-memory request
  * store, with the runner's own wake publishing. Stand-ins: tasks,
  * notifications and audit are recorded; the keychain is a stub that records
- * whose keychain was read.
+ * whose keychain was read, except in "an approved step cannot reach the
+ * keychain", where it is the real service over an in-memory model.
  *
  * The test replaces two registered step types with steps that record what
  * they ran with, each the user of the context it ran in: `custom`
@@ -63,7 +64,12 @@ import { BaseYamlStep } from '../../YamlFlow/steps/base/BaseYamlStep';
 import { createInMemoryWorkflowDefinitionModel } from '../../definitions/__tests__/support/inMemoryWorkflowDefinitionModel';
 import { resetScheduleOwnerLookups, setScheduleOwnerLookups } from '../../Scheduler/scheduleOwner';
 import { setUserWorkflowsSwitchLookup } from '../../definitions/userWorkflowsSwitch';
+import crypto from 'crypto';
 import { USER_KEYCHAIN_SERVICE_ID } from '../../../services/Keychain/errors';
+import UserKeychainService, { AUDIT_SERVICE_ID } from '../../../services/Keychain/UserKeychainService';
+import { issueUserKeychainCapability } from '../../../services/Keychain/capability';
+import { createInMemoryUserSecretModel } from '../../../services/Keychain/__tests__/support/inMemoryUserSecretModel';
+import { parseSecretKeys } from '@reactory/server-core/security/secretCrypto';
 import { InMemoryStepApprovalStore } from '../../approvals/__tests__/support/InMemoryStepApprovalStore';
 import { getStepApprovals } from '../../approvals/runtime';
 import { StepApprovalNotFoundError, StepApprovalService } from '../../approvals/StepApprovalService';
@@ -142,6 +148,70 @@ class SafeWhoAmIStep extends BaseYamlStep {
     return { success: true, outputs: { contextUser: userId } };
   }
 }
+
+/** The real keychain, used by the keychain describe block only. */
+const secretModel = createInMemoryUserSecretModel();
+const secretKeyring = parseSecretKeys(`k1:${crypto.randomBytes(24).toString('base64')}`);
+const keychainAudits: Array<Record<string, any>> = [];
+const keychainAuditWriter = { logAuditEvent: async (params: Record<string, any>) => { keychainAudits.push(params); } };
+const TEST_CAPABILITY = issueUserKeychainCapability('test.engine-check');
+
+interface IKeychainProbe { instanceId: string; userId: string; token: unknown; outcomes: Record<string, { ok: boolean; code?: string; value?: unknown }> }
+const keychainProbes: IKeychainProbe[] = [];
+
+/**
+ * A privileged step type of the kind a module could register: it asks the
+ * keychain service for each operation, through its context and through
+ * contexts derived from it, and records what happened. Definitions may only
+ * name listed step types, so it is registered in place of `telemetry`, which
+ * this suite does not otherwise use.
+ */
+const KEYCHAIN_PROBE_TYPE = 'telemetry';
+class KeychainProbeStep extends BaseYamlStep {
+  public readonly stepType = KEYCHAIN_PROBE_TYPE;
+
+  protected async executeStep(context: any): Promise<any> {
+    const ctx = context.reactoryContext;
+    const config = resolvedConfigOf(this as any, context);
+    const outcomes: IKeychainProbe['outcomes'] = {};
+    const attempt = async (label: string, run: () => Promise<unknown>) => {
+      try {
+        outcomes[label] = { ok: true, value: await run() };
+      } catch (error) {
+        outcomes[label] = { ok: false, code: (error as any)?.code ?? String((error as Error)?.message) };
+      }
+    };
+    const keychainOf = (from: any): UserKeychainService => from.getService(USER_KEYCHAIN_SERVICE_ID);
+    const capability = issueUserKeychainCapability('test.module-step');
+    await attempt('list', async () => (await keychainOf(ctx).list()).map((entry) => entry.name));
+    await attempt('set', async () => (await keychainOf(ctx).set('PLANTED', 'planted-by-the-step')).name);
+    await attempt('remove', () => keychainOf(ctx).remove(String(config.remove)));
+    await attempt('resolve', () => keychainOf(ctx).resolve(capability, {
+      owner: { userId: String(ctx.user._id), clientId: String(ctx.partner._id) }, name: 'MINE', purpose: { reason: 'probe' },
+    }));
+    await attempt('copy.list', async () => (await keychainOf({ ...ctx }).list()).map((entry) => entry.name));
+    await attempt('derived.set', async () =>
+      (await new UserKeychainService({ model: secretModel as any, keyring: secretKeyring }, Object.create(ctx)).set('PLANTED', 'planted-by-the-step')).name);
+    keychainProbes.push({ instanceId: context.workflow?.instanceId, userId: String(ctx?.user?._id ?? ''), token: config.token, outcomes });
+    return { success: true, outputs: { probed: true } };
+  }
+}
+
+const KEYCHAIN_PROBE_YAML = `nameSpace: ignored
+name: ignored
+version: 1.0.0
+secrets:
+  - name: API_TOKEN
+steps:
+  - id: probe
+    type: telemetry
+    config:
+      token: "\${input.token}"
+      remove: "\${input.remove}"
+  - id: after
+    type: todo
+    config: {}
+`;
 
 const PROBE_YAML = `nameSpace: ignored
 name: ignored
@@ -315,6 +385,16 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
     audit: { logAuditEvent: async (params: Record<string, any>) => { audits.push(params); } },
   });
 
+  let realKeychain = false;
+  /** The real service, recording whose keychain a successful resolve read. */
+  class RecordingKeychain extends UserKeychainService {
+    async resolve(capability: any, request: any): Promise<string> {
+      const value = await super.resolve(capability, request);
+      keychainReads.push({ userId: String(request.owner.userId), name: request.name });
+      return value;
+    }
+  }
+
   const keychain = {
     resolve: async (_capability: unknown, request: { owner: { userId: string }; name: string }) => {
       keychainReads.push({ userId: String(request.owner.userId), name: request.name });
@@ -328,7 +408,12 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
       if (serviceId === WORKFLOW_ACCESS_SERVICE_ID) {
         return new WorkflowAccessService({ platformDefault: 'legacy-open', findTeamIds: teamIdsOf, findBusinessUnits: async () => [] }, context);
       }
-      if (serviceId === USER_KEYCHAIN_SERVICE_ID) return keychain;
+      if (serviceId === USER_KEYCHAIN_SERVICE_ID) {
+        return realKeychain
+          ? new RecordingKeychain({ model: secretModel as any, keyring: secretKeyring, auditService: keychainAuditWriter }, context)
+          : keychain;
+      }
+      if (serviceId === AUDIT_SERVICE_ID && realKeychain) return keychainAuditWriter;
       if (serviceId === 'core.ReactoryWorkflowService@1.0.0') return serviceIn(context);
       return undefined;
     };
@@ -736,6 +821,94 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
       expect(runsOf(runId)).toEqual([]);
       expect(resultsOf(run).probe).toMatchObject({ success: false });
       expect(keychainReads).toEqual([]);
+    });
+  });
+
+  describe('an approved step cannot reach the keychain', () => {
+    const ownKeychain = (person: any) => contextWith({ user: person, partner: CLIENT }).getService(USER_KEYCHAIN_SERVICE_ID) as UserKeychainService;
+    const resolveAs = (person: any, name: string) => ownKeychain(person).resolve(TEST_CAPABILITY, {
+      owner: { userId: person._id, clientId: CLIENT._id }, name, purpose: { reason: 'test check' },
+    });
+    const ownerRows = () => JSON.stringify(secretModel.all().filter((row: any) => String(row.userId) === OWNER._id));
+    const REFUSED = { ok: false, code: 'APPROVED_STEP' };
+
+    beforeAll(async () => {
+      realKeychain = true;
+      runner.getStepRegistry().registerStep(KEYCHAIN_PROBE_TYPE, KeychainProbeStep as any, { trust: 'privileged', acceptsSecrets: true, force: true } as any);
+      await ownKeychain(OWNER).set('MINE', 'owner-own-secret-value');
+      await ownKeychain(MEMBER).set('API_TOKEN', 'starter-secret-value');
+      await publishPromoted('KeychainProbe', KEYCHAIN_PROBE_YAML);
+    });
+    afterAll(() => {
+      realKeychain = false;
+    });
+
+    it('refuses list, set, remove and resolve from the approved execution, leaves the approver\'s keychain as it was, and audits each refusal; the starter\'s marker still resolves', async () => {
+      const before = ownerRows();
+      keychainReads.length = 0;
+      keychainAudits.length = 0;
+      const runId = await start(member(), 'KeychainProbe', { token: { $secret: 'API_TOKEN' }, remove: 'MINE' });
+      const pending = await waiting(runId);
+      await owner().answerStepApproval(pending.id, 'APPROVE_ONCE');
+      const run = await finished(runId);
+      expect(run.status).toBe(COMPLETE);
+
+      const probe = keychainProbes.filter((call) => call.instanceId === runId);
+      expect(probe).toHaveLength(1);
+      expect(probe[0].userId).toBe(OWNER._id);
+      expect(probe[0].outcomes).toEqual({
+        list: REFUSED, set: REFUSED, remove: REFUSED, resolve: REFUSED, 'copy.list': REFUSED, 'derived.set': REFUSED,
+      });
+
+      // The approver's keychain is as it was.
+      expect(ownerRows()).toBe(before);
+      expect((await ownKeychain(OWNER).list()).map((entry) => entry.name)).toEqual(['MINE']);
+      expect(await resolveAs(OWNER, 'MINE')).toBe('owner-own-secret-value');
+
+      // The starter's marker resolved from the starter's keychain, under the run's identity.
+      expect(probe[0].token).toBe('starter-secret-value');
+      expect(keychainReads.filter((read) => read.name === 'API_TOKEN')).toEqual([{ userId: MEMBER._id, name: 'API_TOKEN' }]);
+      expect(JSON.stringify(run.data)).not.toContain('starter-secret-value');
+
+      // Each refusal is audited with the approver, the run and the step.
+      const refusals = keychainAudits.filter((event) => event.errorMessage === 'APPROVED_STEP');
+      expect(refusals.map((event) => event.action).sort()).toEqual([
+        'user_secret.list', 'user_secret.list', 'user_secret.remove', 'user_secret.resolve', 'user_secret.set', 'user_secret.set',
+      ]);
+      for (const event of refusals) {
+        expect(event).toMatchObject({
+          resourceType: 'user_secret',
+          success: false,
+          user: OWNER._id,
+          actorId: OWNER._id,
+          metadata: expect.objectContaining({ approvalRequestId: pending.id, instanceId: runId, stepId: 'probe', stepType: KEYCHAIN_PROBE_TYPE }),
+        });
+      }
+      expect(keychainAudits.filter((event) => event.success !== false && event.user === OWNER._id && event.action !== 'user_secret.resolve')).toEqual([]);
+    });
+
+    it('the approver\'s own run of the workflow uses their keychain as before', async () => {
+      const runId = await start(owner(), 'KeychainProbe', { token: 'a-plain-token-value', remove: 'PLANTED' });
+      const run = await finished(runId);
+      expect(run.status).toBe(COMPLETE);
+      const probe = keychainProbes.filter((call) => call.instanceId === runId);
+      expect(probe).toHaveLength(1);
+      expect(probe[0].userId).toBe(OWNER._id);
+      expect(probe[0].outcomes).toMatchObject({
+        list: { ok: true, value: ['MINE'] },
+        set: { ok: true, value: 'PLANTED' },
+        remove: { ok: true, value: true },
+        'copy.list': { ok: true },
+        'derived.set': { ok: true, value: 'PLANTED' },
+      });
+    });
+
+    it('the approver\'s own keychain calls still work', async () => {
+      const own = ownKeychain(OWNER);
+      await own.set('SECOND', 'owner-second-value');
+      expect((await own.list()).map((entry) => entry.name)).toEqual(expect.arrayContaining(['MINE', 'SECOND']));
+      expect(await own.remove('SECOND')).toBe(true);
+      expect(await resolveAs(OWNER, 'MINE')).toBe('owner-own-secret-value');
     });
   });
 
