@@ -28,16 +28,10 @@ jest.mock('@reactory/server-modules/reactory-core/workflow/ArchiveManager', () =
 import WorkflowResolver from '../WorkflowResolver';
 import UserKeychainResolver from '../../User/UserKeychainResolver';
 import { WorkflowRunner } from '../../../workflow/WorkflowRunner/WorkflowRunner';
-import { createAccessMatrixWorld, PRINCIPALS, type IAccessMatrixWorld, type PrincipalName } from '../../../services/Workflow/__tests__/support/accessMatrixWorld';
-import {
-  cellDifferences,
-  expectedCells,
-  GRAPHQL_ROWS,
-  RESOLVER_ONLY_ROWS,
-  undecidedCount,
-  type IMatrixRow,
-} from '../../../services/Workflow/__tests__/support/accessMatrixTable';
+import { type IAccessMatrixWorld, type PrincipalName } from '../../../services/Workflow/__tests__/support/accessMatrixWorld';
+import { GRAPHQL_ROWS, RESOLVER_ONLY_ROWS } from '../../../services/Workflow/__tests__/support/accessMatrixTable';
 import { openGraphQLDoor, type OperationCall } from '../../../services/Workflow/__tests__/support/accessMatrixDoors';
+import { currentWorld, describeRows } from '../../../services/Workflow/__tests__/support/accessMatrixRows';
 
 /** Resolver method by GraphQL operation, where the names differ. */
 const METHOD: Record<string, string> = {
@@ -103,50 +97,14 @@ function resolverCall(world: IAccessMatrixWorld, principal: PrincipalName): Oper
   };
 }
 
-let currentWorld: IAccessMatrixWorld | null = null;
-
 beforeAll(() => {
   jest.spyOn(WorkflowRunner, 'getInstance').mockImplementation(() => ({
     getStepRegistry: () => ({ getStepCatalog: () => [{ type: 'log' }] }),
-    ...(currentWorld?.runner as any),
+    ...(currentWorld()?.runner as any),
   }) as any);
 });
 
 afterAll(() => jest.restoreAllMocks());
 
-async function runRow(row: IMatrixRow, on: boolean): Promise<string> {
-  let world = await createAccessMatrixWorld();
-  world.setUserWorkflows(on);
-  currentWorld = world;
-  const actual: string[] = [];
-  try {
-    for (const principal of PRINCIPALS) {
-      const outcome = await openGraphQLDoor(world, principal, row.door, row.resource, resolverCall(world, principal));
-      actual.push(outcome.allowed ? 'A' : 'D');
-      if (outcome.changed) {
-        await world.stop();
-        world = await createAccessMatrixWorld();
-        world.setUserWorkflows(on);
-        currentWorld = world;
-      }
-    }
-  } finally {
-    await world.stop();
-    currentWorld = null;
-  }
-  return actual.join(' ');
-}
-
-describe('GraphQL doors, through the resolvers', () => {
-  describe.each([['on', true], ['off', false]])('user-owned workflows %s', (_label, on) => {
-    for (const row of [...GRAPHQL_ROWS, ...RESOLVER_ONLY_ROWS]) {
-      const test = row.knownFinding && !process.env.MATRIX_SHOW_FINDINGS ? it.failing : it;
-      test(`${row.door} on ${row.resource}${row.knownFinding ? ' (known finding)' : ''}`, async () => {
-        expect(cellDifferences(expectedCells(row, on as boolean), await runRow(row, on as boolean))).toEqual([]);
-      });
-      if (row.undecided) {
-        it.skip(`${row.door} on ${row.resource}: ${undecidedCount(row.cells)} cells not checked, rule under decision (${row.undecided})`, (): void => undefined);
-      }
-    }
-  });
-});
+describeRows('GraphQL doors, through the resolvers', [...GRAPHQL_ROWS, ...RESOLVER_ONLY_ROWS],
+  (world, principal, row) => openGraphQLDoor(world, principal, row.door, row.resource, resolverCall(world, principal)));

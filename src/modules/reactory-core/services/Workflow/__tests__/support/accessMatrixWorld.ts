@@ -205,13 +205,25 @@ export interface IAccessMatrixWorld {
 
 const switchSetting = (enabled: boolean) => ({ name: USER_WORKFLOWS_SETTING_NAME, data: { enabled } });
 
+export interface ICreateAccessMatrixWorldOptions {
+  /**
+   * Asked once, before the world installs its process-wide lookups: false
+   * when the row building it has been finished, and then nothing is built.
+   */
+  isCurrent?: () => boolean;
+}
+
+/** The world whose process-wide lookups are installed now. */
+let installedBy: symbol | null = null;
+
 /**
  * Builds and seeds the world: the owner's three workflows (private, shared
  * with a user, a team and an organisation, shared with a business unit),
  * four runs, the owner's personal schedule on the private workflow, and the
  * owner's keychain secret. User-owned workflows are on in both clients.
  */
-export async function createAccessMatrixWorld(): Promise<IAccessMatrixWorld> {
+export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldOptions = {}): Promise<IAccessMatrixWorld> {
+  if (options.isCurrent && !options.isCurrent()) throw new Error('The row building this world has finished');
   const clientA = makeClient('ca6230000000000000000000', 'client-a');
   const clientB = makeClient('cb6230000000000000000000', 'client-b');
   const clients = [clientA, clientB];
@@ -253,6 +265,10 @@ export async function createAccessMatrixWorld(): Promise<IAccessMatrixWorld> {
   const findBusinessUnitOrganizations = async (ids: string[]) =>
     Object.fromEntries(ids.filter((id) => units[id]).map((id) => [id, units[id].organizationId]));
 
+  // Every lookup below is installed before the first await, so no other world
+  // can install its own in between.
+  const token = Symbol('access matrix world');
+  installedBy = token;
   setWorkflowSharingLookups({
     findOrganizations: async (ids) => ids.filter((id) => organizations[id]).map((id) => ({ id, activeClients: organizations[id], deniedClients: [] })),
     findBusinessUnits: async (ids) => ids.filter((id) => units[id]).map((id) => ({ id, organizationId: units[id].organizationId })),
@@ -428,6 +444,9 @@ export async function createAccessMatrixWorld(): Promise<IAccessMatrixWorld> {
     stop: async () => {
       await runner.scheduler?.stop();
       await runner.lifecycleManager?.stop();
+      // Another world's lookups are left alone.
+      if (installedBy !== token) return;
+      installedBy = null;
       setWorkflowSharingLookups(null);
       resetWorkflowIdentityLoaders();
       resetScheduleOwnerLookups();

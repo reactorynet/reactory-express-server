@@ -267,6 +267,13 @@ export const REST_ROWS: IMatrixRow[] = [
   { door: 'REST GET /configs', resource: 'none', cells: WORKFLOW_ADMINS },
 ];
 
+/**
+ * The live activity stream (`routes/activity/Activity.ts`): a run event
+ * reaches a signed-in viewer only when the viewer could read the run, under
+ * the run rule (`RUN` above, decision D11).
+ */
+export const STREAM_ROWS: IMatrixRow[] = rows('GET /activity/stream', RUNS, (r) => and(SIGNED_IN, RUN[r]));
+
 /** Starting a workflow from a run of the principal's own, through the `invoke_workflow` step. */
 export const INVOKE_ROWS: IMatrixRow[] = rows('invoke_workflow', WORKFLOWS, (r) => VIEW[r]);
 
@@ -274,14 +281,11 @@ export const INVOKE_ROWS: IMatrixRow[] = rows('invoke_workflow', WORKFLOWS, (r) 
  * Doors other packages are changing. Add their rows here when their pull
  * requests are merged into the feature branch:
  *
- * - WP-36, the live activity stream (`GET /activity/stream`): a run event
- *   reaches a viewer only under the run rule (`RUN` above, decision D11).
  * - WP-34, promotion of a reviewed version to the trusted tier: workflow
  *   administrators of the workflow's client and platform roles (`EDIT` above,
  *   without the owner).
  */
 export const PENDING_DOORS: Array<{ door: string; package: string }> = [
-  { door: 'GET /activity/stream', package: 'WP-36' },
   { door: 'promotion to the trusted tier', package: 'WP-34' },
 ];
 
