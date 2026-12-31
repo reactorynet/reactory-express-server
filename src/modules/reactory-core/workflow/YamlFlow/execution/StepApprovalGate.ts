@@ -14,7 +14,9 @@
  *   the approved one; the approver's standing is checked again (exists, not
  *   deleted, enabled in the run's client, still allowed to approve) and the
  *   version's promotion must still hold. Then, and only then, a context is
- *   built from the approver's identity in the run's client (`run`). If the
+ *   built from the approver's identity in the run's client (`run`), and
+ *   registered as lent (`context/lentContexts.ts`): the approver's keychain
+ *   refuses it. If the
  *   fingerprint differs or the standing fails, the approval is superseded and
  *   a new request is made.
  * - an approval "for the rest of this run" in force on the same run covers
@@ -38,6 +40,7 @@ import { getStepApprovals } from '../../approvals/runtime';
 import { previewStepForApproval, type IStepApprovalPreview } from '../../approvals/StepApprovalPreview';
 import { findStepTrustViolations } from '../validators/StepTrustValidator';
 import type { IStepTrustLookup } from '../types/StepTrust';
+import { lendContext } from '@reactory/server-core/context/lentContexts';
 import { createWorkflowContext } from './YamlFlowRuntime';
 import type { IDefinitionOwner } from './RunAuthority';
 
@@ -147,6 +150,20 @@ export async function gateStepApproval(args: {
     let approverContext: any;
     try {
       approverContext = await createWorkflowContext({ userId: standing.approverId, partnerKey: request.clientKey }, { fresh: true });
+      // Lent to this one execution: services that act on the approver's own
+      // data (their keychain) refuse it and anything derived from it.
+      if (approverContext && typeof approverContext === 'object') {
+        lendContext(approverContext, {
+          approverId: String(standing.approverId),
+          clientId: approverContext.partner?._id ? String(approverContext.partner._id) : null,
+          clientKey: request.clientKey,
+          requestId: request.id,
+          instanceId,
+          executionId,
+          stepId: step.id,
+          stepType: step.type,
+        });
+      }
     } catch (error) {
       await service.supersede(request, 'The approver\'s identity could not be resolved; a new request was made.');
       return null;

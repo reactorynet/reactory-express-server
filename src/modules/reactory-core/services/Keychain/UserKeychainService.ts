@@ -20,6 +20,12 @@
  * store (and to read) secrets; listing and removing still work.
  *
  * No method returns, logs or audits a value except `resolve`, which returns it.
+ *
+ * A context the server lent to a workflow step that runs under an approval
+ * (`context/lentContexts.ts`) gives no access: from it, from anything derived
+ * or copied from it, and from a service instance built with it, all four
+ * methods are refused with `APPROVED_STEP` before anything is read or
+ * changed, and the refusal is audited with the approver, the run and the step.
  */
 import mongoose from 'mongoose';
 import Reactory from '@reactorynet/reactory-core';
@@ -32,6 +38,7 @@ import {
   SecretKeyring,
   SecretRecord,
 } from '@reactory/server-core/security/secretCrypto';
+import { ILentContext, lentContextOf } from '@reactory/server-core/context/lentContexts';
 import { isAnonymous } from '@reactory/server-modules/reactory-core/graph/directives/AuthDirective';
 import UserSecret, { IUserSecret } from '@reactory/server-modules/reactory-core/models/UserSecret';
 import type { IAuditLogParams } from '@reactory/server-modules/reactory-core/services/ReactoryAuditService';
@@ -48,6 +55,8 @@ export const AUDIT_SERVICE_ID = 'core.ReactoryAuditService@1.0.0';
 export const USER_SECRET_AUDIT_RESOURCE = 'user_secret';
 
 export const USER_SECRET_AUDIT_ACTIONS = {
+  /** Written only for a refused `list`; a listing is not audited. */
+  list: 'user_secret.list',
   set: 'user_secret.set',
   remove: 'user_secret.remove',
   resolve: 'user_secret.resolve',
@@ -133,6 +142,15 @@ const toMetadata = (row: Partial<IUserSecret>): IUserSecretMetadata => ({
   lastUsedAt: row.lastUsedAt ?? null,
 });
 
+/**
+ * Service instances built with a lent context, and the record of the approved
+ * execution each was built for. An instance keeps refusing even if its
+ * `context` is later replaced.
+ */
+const builtFromLentContext = new WeakMap<object, ILentContext>();
+
+type KeychainOperation = 'list' | 'set' | 'remove' | 'resolve';
+
 const isDuplicateKey = (error: unknown): boolean =>
   Boolean(error) && typeof error === 'object' && (error as { code?: unknown }).code === 11000;
 
@@ -166,6 +184,8 @@ export class UserKeychainService {
     this.context = context;
     this.model = this.props.model || UserSecret;
     this.auditService = this.props.auditService || null;
+    const lent = lentContextOf(context);
+    if (lent) builtFromLentContext.set(this, lent);
   }
 
   /** Called by the service manager with the declared audit dependency. */
@@ -179,6 +199,7 @@ export class UserKeychainService {
 
   /** The caller's secrets in the current client, by name. Metadata only. */
   async list(): Promise<IUserSecretMetadata[]> {
+    await this.refuseLentContext('list');
     const owner = this.caller();
     const rows = await this.model
       .find({ userId: objectId(owner.userId), clientId: objectId(owner.clientId) })
@@ -193,6 +214,7 @@ export class UserKeychainService {
    * Returns the metadata, never the value.
    */
   async set(name: string, value: string, description?: string | null): Promise<IUserSecretMetadata> {
+    await this.refuseLentContext('set');
     const owner = this.caller();
     const secretName = assertSecretName(name);
     const secretValue = assertSecretValue(value);
@@ -273,6 +295,7 @@ export class UserKeychainService {
 
   /** Delete a secret from the caller's keychain. False when there was none. */
   async remove(name: string): Promise<boolean> {
+    await this.refuseLentContext('remove');
     const owner = this.caller();
     const secretName = assertSecretName(name);
     let removed: UserSecretRow | null;
@@ -319,6 +342,7 @@ export class UserKeychainService {
    * every call. If the audit event cannot be written, nothing is returned.
    */
   async resolve(capability: UserKeychainCapability, request: IUserSecretResolveRequest): Promise<string> {
+    await this.refuseLentContext('resolve');
     if (!isUserKeychainCapability(capability)) {
       this.log('warn', 'Refused a resolve call without a keychain capability');
       await this.audit(
@@ -408,6 +432,54 @@ export class UserKeychainService {
   // -------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------
+
+  /**
+   * Throws `APPROVED_STEP` when this instance was built with a lent context,
+   * or its context is one (or was derived or copied from one). Called first by
+   * every method, so nothing is read or changed. The refusal is audited with
+   * the approver, the run and the step; it is refused whether or not the audit
+   * event can be written.
+   */
+  private async refuseLentContext(operation: KeychainOperation): Promise<void> {
+    const lent = builtFromLentContext.get(this) || lentContextOf(this.context);
+    if (!lent) return;
+    this.log('warn', `Refused ${operation}: the context was lent to an approved workflow step`, {
+      approverId: lent.approverId,
+      requestId: lent.requestId,
+      instanceId: lent.instanceId,
+      stepId: lent.stepId,
+    });
+    await this.audit(
+      {
+        action: USER_SECRET_AUDIT_ACTIONS[operation],
+        eventType: operation === 'list' || operation === 'resolve' ? 'access' : operation === 'set' ? 'update' : 'delete',
+        actorType: 'user',
+        actorId: lent.approverId,
+        user: lent.approverId,
+        organizationId: lent.clientId ?? undefined,
+        clientKey: lent.clientKey,
+        metadata: {
+          operation,
+          refusedBecause: 'approved_step',
+          clientId: lent.clientId,
+          clientKey: lent.clientKey,
+          approvalRequestId: lent.requestId,
+          instanceId: lent.instanceId,
+          executionId: lent.executionId,
+          stepId: lent.stepId,
+          stepType: lent.stepType,
+        },
+        success: false,
+        errorMessage: 'APPROVED_STEP',
+      },
+      false,
+      true,
+    );
+    throw new UserKeychainError(
+      'APPROVED_STEP',
+      'A workflow step that runs under an approval cannot use the keychain.',
+    );
+  }
 
   /** The signed-in user and current client of this service's context. */
   private caller(): IOwnerIds {
@@ -505,13 +577,22 @@ export class UserKeychainService {
     return new UserKeychainError('INTERNAL', `The keychain could not ${operation} the secret "${name}".`);
   }
 
-  private resolveAuditService(): IAuditWriter | null {
+  /**
+   * The audit service. `fromContextFirst`: the context's own audit service
+   * before one passed in props, so a caller cannot route a refusal's audit
+   * event elsewhere by constructing the service with its own writer.
+   */
+  private resolveAuditService(fromContextFirst = false): IAuditWriter | null {
+    const fromContext = (): IAuditWriter | null => {
+      try {
+        return (this.context?.getService?.(AUDIT_SERVICE_ID) as unknown as IAuditWriter | undefined) || null;
+      } catch {
+        return null;
+      }
+    };
+    if (fromContextFirst) return fromContext() || this.auditService;
     if (this.auditService) return this.auditService;
-    try {
-      return (this.context?.getService?.(AUDIT_SERVICE_ID) as unknown as IAuditWriter | undefined) || null;
-    } catch {
-      return null;
-    }
+    return fromContext();
   }
 
   /**
@@ -521,8 +602,9 @@ export class UserKeychainService {
   private async audit(
     params: Omit<IAuditLogParams, 'source' | 'resourceType'>,
     required: boolean,
+    fromContextFirst = false,
   ): Promise<void> {
-    const auditService = this.resolveAuditService();
+    const auditService = this.resolveAuditService(fromContextFirst);
     try {
       if (!auditService) throw new Error('the audit service is not available');
       await auditService.logAuditEvent({
