@@ -4,11 +4,12 @@ import os from 'os';
 import path from 'path';
 import { Response } from 'express';
 import chokidar, { FSWatcher } from 'chokidar';
-import { ObjectId } from 'mongodb';
 import ApiError from '@reactory/server-core/exceptions';
 import { service } from '@reactory/server-core/application/decorators/service';
+import { WorkspaceError } from './ReactoryWorkspaceService/workspaceFile';
+import { resolveWorkspaceContentPath } from './ReactoryWorkspaceService/workspaceContent';
 
-export type FileScope = 'server' | 'user';
+export type FileScope = 'server' | 'user' | 'workspace';
 
 const SESSION_TTL_MS = 60 * 60 * 1000;         // 1 hour
 const EVICTION_GRACE_MS = 60 * 1000;           // 60 s
@@ -31,12 +32,25 @@ export type FileSseEvent =
   | { type: 'file_deleted'; sessionId: string; timestamp: string }
   | { type: 'error';        sessionId: string; code: string; message: string; timestamp: string };
 
+/** Only the id is read from an actor; a full User/Client document satisfies it. */
+type SessionUser = { _id?: unknown } | null | undefined;
+type SessionPartner = { _id?: unknown; key: string } | null | undefined;
+
+/** `String(value)` for an id we only know as `unknown`; undefined stays undefined. */
+const idOf = (value: unknown): string | undefined =>
+  value === undefined || value === null ? undefined : String(value);
+
 interface OpenSessionArgs {
   path: string;
-  user: { _id: ObjectId | string };
-  partner: { _id: ObjectId | string; key: string };
-  /** 'server' (rooted at APP_DATA_ROOT) or 'user' (rooted at the caller's home). */
+  user: { _id?: unknown };
+  partner: { _id?: unknown; key: string };
+  /**
+   * 'server' (rooted at APP_DATA_ROOT), 'user' (rooted at the caller's home) or
+   * 'workspace' (the folders of the `.code-workspace` file in `workspace`).
+   */
   scope?: FileScope;
+  /** Path of the `.code-workspace` file; required when scope is 'workspace'. */
+  workspace?: string;
 }
 
 interface OpenSessionResult {
@@ -101,7 +115,7 @@ export class FileSSETransportManager {
 
   async openSession(args: OpenSessionArgs): Promise<OpenSessionResult> {
     const scope = args.scope ?? 'server';
-    const absolutePath = this.resolvePath(args.path, scope, args.user, args.partner);
+    const absolutePath = this.resolvePath(args.path, scope, args.user, args.partner, args.workspace);
     const sessionId = this.deriveSessionId(args.partner.key, absolutePath);
 
     let session = this.sessions.get(sessionId);
@@ -228,12 +242,13 @@ export class FileSSETransportManager {
     partnerKey: string,
     filePath: string,
     scope: FileScope = 'server',
-    user?: { _id: ObjectId | string },
-    partner?: { _id: ObjectId | string; key: string },
+    user?: SessionUser,
+    partner?: SessionPartner,
+    workspace?: string,
   ): string {
     return this.deriveSessionId(
       partnerKey,
-      this.resolvePath(filePath, scope, user, partner),
+      this.resolvePath(filePath, scope, user, partner, workspace),
     );
   }
 
@@ -254,8 +269,8 @@ export class FileSSETransportManager {
   // ───────────────────────────── internals ─────────────────────────────
 
   private userHomeRoot(
-    user?: { _id: ObjectId | string },
-    partner?: { _id: ObjectId | string; key: string },
+    user?: SessionUser,
+    partner?: SessionPartner,
   ): string {
     const appDataRoot = process.env.APP_DATA_ROOT;
     if (!appDataRoot) {
@@ -267,8 +282,8 @@ export class FileSSETransportManager {
         : os.homedir();
       return process.env.REACTOR_HOME_PATH || desktopRoot;
     }
-    const userId = user?._id ?? this.context?.user?._id;
-    const partnerId = partner?._id ?? this.context?.partner?._id;
+    const userId = idOf(user?._id ?? this.context?.user?._id);
+    const partnerId = idOf(partner?._id ?? this.context?.partner?._id);
     if (!userId || !partnerId) {
       throw new ApiError(
         'User or partner context missing for user-scope path resolution',
@@ -278,9 +293,9 @@ export class FileSSETransportManager {
     return path.join(
       appDataRoot,
       'profiles',
-      String(userId),
+      userId,
       'files',
-      String(partnerId),
+      partnerId,
       'home',
     );
   }
@@ -288,9 +303,32 @@ export class FileSSETransportManager {
   private resolvePath(
     inputPath: string,
     scope: FileScope = 'server',
-    user?: { _id: ObjectId | string },
-    partner?: { _id: ObjectId | string; key: string },
+    user?: SessionUser,
+    partner?: SessionPartner,
+    workspace?: string,
   ): string {
+    if (scope === 'workspace') {
+      const userId = idOf(user?._id ?? this.context?.user?._id);
+      if (!userId) {
+        throw new ApiError('Authentication required.', { code: 'ACCESS_DENIED' });
+      }
+      try {
+        // Confined to the folders the workspace file lists — the same guard the
+        // file service uses for `scope: workspace` (finding F3).
+        return resolveWorkspaceContentPath(inputPath, workspace, {
+          userId,
+          partnerId: idOf(partner?._id ?? this.context?.partner?._id),
+        });
+      } catch (err) {
+        if (err instanceof WorkspaceError) {
+          const meta: any = { code: err.code };
+          if (err.details) meta.details = err.details;
+          throw new ApiError(err.message, meta);
+        }
+        throw err;
+      }
+    }
+
     if (scope === 'user') {
       const rootAbs = path.resolve(this.userHomeRoot(user, partner));
 

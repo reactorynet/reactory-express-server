@@ -1,9 +1,7 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import Reactory from '@reactorynet/reactory-core';
 import { service } from '@reactory/server-core/application/decorators/service';
-import logger from '@reactory/server-core/logging';
 import {
   WorkspaceError,
   deriveWorkspaceName,
@@ -17,10 +15,21 @@ import {
   writeWorkspaceFile,
 } from './workspaceFile';
 import type { IWorkspaceFolderEntry } from './workspaceFile';
-import { canonicaliseExistingPrefix, hasTraversal, isInsideOrEqual, resolveScopedPath } from './pathScope';
+import type { WorkspaceRootSource } from './pathScope';
+import {
+  canonicaliseExistingPrefix,
+  hasTraversal,
+  isInsideOrEqual,
+  isUnderAppDataRoot,
+  resolveScopedPath,
+  resolveWorkspaceRoot,
+  workspaceHomeRoot,
+  workspaceScopeRoots,
+} from './pathScope';
 
 export * from './workspaceFile';
 export * from './pathScope';
+export * from './workspaceContent';
 
 export const WORKSPACE_SERVICE_ID = 'core.ReactoryWorkspaceService@1.0.0';
 
@@ -52,8 +61,6 @@ export interface IWorkspaceView {
   folders: IWorkspaceFolderView[];
   git: null;
 }
-
-export type WorkspaceRootSource = 'desktop-home' | 'reactor-workspace-root' | 'hosted-home';
 
 /** Where the create dialog should suggest a new workspace file goes (decision D4). */
 export interface IWorkspaceRootView {
@@ -87,18 +94,13 @@ export interface ICreateWorkspaceInput {
 
 /* ------------------------------------------------------------- environment */
 
-const isDesktop = (): boolean => process.env.IS_DESKTOP_INSTALL === 'true';
-
-/**
- * The desktop home root, computed exactly as `ReactoryFileService` computes it
- * so a workspace path resolves the same way in both places.
+/*
+ * The root helpers — `resolveWorkspaceRoot`, `isUnderAppDataRoot`, and the
+ * per-caller `workspaceHomeRoot` / `workspaceScopeRoots` — now live in
+ * `pathScope.ts`, beside the confinement check that uses them, because
+ * `ReactoryFileService` confines the files a workspace lists (`scope:
+ * workspace`) against the same roots and the two must not drift apart.
  */
-const desktopHome = (): string => {
-  const defaultHome = process.env.REACTOR_DESKTOP_ROOT
-    ? path.join(os.homedir(), process.env.REACTOR_DESKTOP_ROOT)
-    : os.homedir();
-  return process.env.REACTOR_HOME_PATH || defaultHome;
-};
 
 const isFile = (candidate: string): boolean => {
   try {
@@ -133,37 +135,6 @@ const isWritable = (target: string): boolean => {
     current = parent;
   }
 };
-
-/**
- * The folder new workspace files are suggested in (decision D4): `~/.reactor/workspaces`
- * on a desktop install, `REACTOR_WORKSPACE_ROOT/<userId>` on a hosted one.
- *
- * The root is never chosen under `APP_DATA_ROOT`: `express.static` publishes all
- * of that tree anonymously through the CDN, so a workspace file placed there
- * would be readable by anyone who guessed the URL.
- */
-export function resolveWorkspaceRoot(userId: string): { path: string; root: string; source: WorkspaceRootSource } {
-  if (isDesktop()) {
-    const root = path.join(desktopHome(), '.reactor', 'workspaces');
-    return { path: root, root, source: 'desktop-home' };
-  }
-  const configured = (process.env.REACTOR_WORKSPACE_ROOT ?? '').trim();
-  if (configured.length > 0) {
-    return { path: path.join(configured, userId), root: configured, source: 'reactor-workspace-root' };
-  }
-  // No REACTOR_WORKSPACE_ROOT: fall back to the server user's home, which is
-  // outside APP_DATA_ROOT on a normal install. `defaultRoot()` refuses it when
-  // it is not.
-  const root = path.join(os.homedir(), '.reactor', 'workspaces');
-  return { path: path.join(root, userId), root, source: 'hosted-home' };
-}
-
-/** True when the path sits under `APP_DATA_ROOT`, which the CDN serves anonymously. */
-export function isUnderAppDataRoot(candidate: string): boolean {
-  const appDataRoot = (process.env.APP_DATA_ROOT ?? '').trim();
-  if (appDataRoot.length === 0) return false;
-  return isInsideOrEqual(canonicaliseExistingPrefix(candidate), canonicaliseExistingPrefix(appDataRoot));
-}
 
 /* ----------------------------------------------------------------- service */
 
@@ -227,31 +198,12 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    * desktop home root, or the per-user folder under APP_DATA_ROOT when hosted.
    */
   private homeRoot(userId: string): string {
-    if (isDesktop()) return desktopHome();
-    const appDataRoot = (process.env.APP_DATA_ROOT ?? '').trim();
-    if (appDataRoot.length === 0) return desktopHome();
-    const partnerId = this.context?.partner?._id;
-    return partnerId
-      ? path.join(appDataRoot, 'profiles', userId, 'files', partnerId.toString(), 'home')
-      : path.join(appDataRoot, 'profiles', userId, 'home');
+    return workspaceHomeRoot(userId, this.context?.partner?._id?.toString?.());
   }
 
-  /**
-   * The roots this caller may reach. A workspace root that resolves inside
-   * APP_DATA_ROOT is left out — the CDN publishes that tree anonymously — so
-   * nothing is read from or written to it.
-   */
+  /** The roots this caller may reach — see `workspaceScopeRoots` in `pathScope.ts`. */
   private scopeRoots(userId: string): string[] {
-    const roots = [this.homeRoot(userId)];
-    const workspaceRoot = resolveWorkspaceRoot(userId).path;
-    if (isUnderAppDataRoot(workspaceRoot)) {
-      logger.warn(
-        `ReactoryWorkspaceService: the workspace root ${workspaceRoot} is inside APP_DATA_ROOT, which the CDN serves anonymously. It is not used.`,
-      );
-    } else {
-      roots.push(workspaceRoot);
-    }
-    return roots;
+    return workspaceScopeRoots(userId, this.context?.partner?._id?.toString?.());
   }
 
   /** Resolve and confine the path of an existing workspace file. */

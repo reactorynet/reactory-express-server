@@ -14,7 +14,8 @@ import logger from "@reactory/server-core/logging";
 import { template } from "lodash";
 import { roles } from "@reactory/server-core/authentication/decorators";
 import safeUrl, { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
-import { parseWorkspaceFile, resolveFolderPath } from './ReactoryWorkspaceService/workspaceFile';
+import { WorkspaceError, parseWorkspaceFile, resolveFolderPath } from './ReactoryWorkspaceService/workspaceFile';
+import { resolveWorkspaceContentPath } from './ReactoryWorkspaceService/workspaceContent';
 import { appendCdnAssetToken } from '@reactory/server-core/utils/url/assetTokenUrl';
 import { fileAclGrantsUser } from './FileAccessControl';
 const { APP_DATA_ROOT, CDN_ROOT } = process.env;
@@ -47,6 +48,31 @@ interface IFileDownloadResult {
   success?: boolean;
   error?: string;
   size?: number;
+}
+
+/**
+ * Where a `<File />` operation may point.
+ *
+ * - `server`: rooted at APP_DATA_ROOT. ADMIN/DEVELOPER only.
+ * - `user`: rooted at the caller's home folder.
+ * - `workspace`: confined to the folders a `.code-workspace` file lists, which
+ *   is what lets a workspace folder *outside* the caller's home be previewed and
+ *   edited (WP-02, finding F3). The workspace file itself must be one the caller
+ *   may reach — see `ReactoryWorkspaceService/workspaceContent.ts`.
+ */
+export type ReactoryFileContentScope = "server" | "user" | "workspace";
+
+/**
+ * Turn a `WorkspaceError` from the path-scope guards into the `ApiError` the
+ * resolvers already map onto `ReactoryFileError`. The code is preserved:
+ * `INVALID_PATH` for a malformed path or `..`, `PATH_OUTSIDE_WORKSPACE` for a
+ * path (or symlink) outside the workspace's folders, `WORKSPACE_NOT_FOUND` /
+ * `WORKSPACE_INVALID` for the workspace file itself.
+ */
+function asScopeApiError(err: WorkspaceError): ApiError {
+  const meta: any = { code: err.code };
+  if (err.details) meta.details = err.details;
+  return new ApiError(err.message, meta);
 }
 
 /**
@@ -704,12 +730,33 @@ export class ReactoryFileService
    *   template expansion. ADMIN/DEVELOPER only (caller enforces).
    * - `user` scope: rooted at the current user's home folder. No template
    *   expansion — paths are always relative to the user's home.
+   * - `workspace` scope: confined to the folders the named `.code-workspace`
+   *   file lists (`workspace` is the path of that file). No home-root
+   *   confinement — that is what lets a workspace folder outside home be
+   *   previewed and edited (finding F3).
    */
   private resolveContentPath(
     inputPath: string,
-    scope: "server" | "user" = "server",
+    scope: ReactoryFileContentScope = "server",
+    workspace?: string,
   ): string {
     const appDataRoot = process.env.APP_DATA_ROOT ?? APP_DATA_ROOT;
+
+    if (scope === "workspace") {
+      const userId = this.context?.user?._id?.toString();
+      if (!userId) {
+        throw new ApiError("Authentication required.", { code: "ACCESS_DENIED" });
+      }
+      try {
+        return resolveWorkspaceContentPath(inputPath, workspace, {
+          userId,
+          partnerId: this.context?.partner?._id?.toString(),
+        });
+      } catch (err) {
+        if (err instanceof WorkspaceError) throw asScopeApiError(err);
+        throw err;
+      }
+    }
 
     if (scope === "user") {
       const rootAbs = path.resolve(this.userHomeRoot());
@@ -768,8 +815,24 @@ export class ReactoryFileService
    * - server: ADMIN/DEVELOPER only.
    * - user: any authenticated user (confinement to their own home is enforced
    *   by `resolveContentPath('user')`).
+   * - workspace: any authenticated user, given the workspace file. Ownership is
+   *   proved when the file is resolved: it must sit in the caller's own home or
+   *   their own `REACTOR_WORKSPACE_ROOT/<userId>`, so another user's workspace
+   *   is never reachable here. A missing descriptor is refused rather than
+   *   defaulted, so nothing is read without one.
    */
-  private assertContentAccess(scope: "server" | "user"): void {
+  private assertContentAccess(scope: ReactoryFileContentScope, workspace?: string): void {
+    if (scope === "workspace") {
+      if (!this.context.user?._id) {
+        throw new ApiError("Authentication required.", { code: "ACCESS_DENIED" });
+      }
+      if (typeof workspace !== "string" || workspace.trim().length === 0) {
+        throw new ApiError('A workspace is required for scope "workspace"', {
+          code: "INVALID_PATH",
+        });
+      }
+      return;
+    }
     if (scope === "user") {
       if (!this.context.user?._id) {
         throw new ApiError("Authentication required.", { code: "ACCESS_DENIED" });
@@ -787,12 +850,16 @@ export class ReactoryFileService
    * Read a text file's contents plus a deterministic revision hash.
    * Revision = sha256(content) first 16 hex chars.
    *
-   * @param scope - 'server' (ADMIN/DEVELOPER, rooted at APP_DATA_ROOT) or
-   *   'user' (any authenticated user, rooted at their home folder).
+   * @param scope - 'server' (ADMIN/DEVELOPER, rooted at APP_DATA_ROOT),
+   *   'user' (any authenticated user, rooted at their home folder) or
+   *   'workspace' (the folders a `.code-workspace` file lists).
+   * @param workspace - path of the `.code-workspace` file; required for
+   *   'workspace' and ignored otherwise.
    */
   async readFileContent(
     inputPath: string,
-    scope: "server" | "user" = "server",
+    scope: ReactoryFileContentScope = "server",
+    workspace?: string,
   ): Promise<{
     content: string;
     revision: string;
@@ -800,9 +867,9 @@ export class ReactoryFileService
     bytes: number;
     modified: Date;
   }> {
-    this.assertContentAccess(scope);
+    this.assertContentAccess(scope, workspace);
 
-    const absolute = this.resolveContentPath(inputPath, scope);
+    const absolute = this.resolveContentPath(inputPath, scope, workspace);
 
     if (!fs.existsSync(absolute)) {
       throw new ApiError(`File not found: ${inputPath}`, {
@@ -836,16 +903,20 @@ export class ReactoryFileService
    * Optimistic concurrency: if `baseRevision` is provided and the on-disk
    * revision differs, throws STALE_REVISION unless `force === true`.
    *
-   * @param scope - 'server' (ADMIN/DEVELOPER) or 'user' (owner-scoped).
+   * @param scope - 'server' (ADMIN/DEVELOPER), 'user' (owner-scoped) or
+   *   'workspace' (the folders a `.code-workspace` file lists).
+   * @param workspace - path of the `.code-workspace` file; required for
+   *   'workspace' and ignored otherwise.
    */
   async writeFileContent(
     inputPath: string,
     content: string,
     baseRevision?: string,
     force?: boolean,
-    scope: "server" | "user" = "server",
+    scope: ReactoryFileContentScope = "server",
+    workspace?: string,
   ): Promise<{ revision: string; savedAt: Date; bytesWritten: number }> {
-    this.assertContentAccess(scope);
+    this.assertContentAccess(scope, workspace);
 
     const buffer = Buffer.from(content, "utf-8");
     if (buffer.byteLength > MAX_EDITABLE_BYTES) {
@@ -855,7 +926,7 @@ export class ReactoryFileService
       );
     }
 
-    const absolute = this.resolveContentPath(inputPath, scope);
+    const absolute = this.resolveContentPath(inputPath, scope, workspace);
 
     if (baseRevision && fs.existsSync(absolute) && force !== true) {
       const currentBuffer = fs.readFileSync(absolute);
@@ -897,8 +968,12 @@ export class ReactoryFileService
    * Public helper so callers (e.g. FileSSETransportManager, resolvers) can
    * resolve a scoped path to an absolute path without reaching into internals.
    */
-  resolveScopedPath(inputPath: string, scope: "server" | "user"): string {
-    return this.resolveContentPath(inputPath, scope);
+  resolveScopedPath(
+    inputPath: string,
+    scope: ReactoryFileContentScope,
+    workspace?: string,
+  ): string {
+    return this.resolveContentPath(inputPath, scope, workspace);
   }
 
   async downloadFile(
