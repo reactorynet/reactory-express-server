@@ -12,12 +12,14 @@ Module and catalog workflows are files and are platform-owned. Workflows that us
 | `userWorkflowStart.ts` | What the runner checks before it starts a run of a user-owned definition. |
 | `draftChecks.ts` | The checks a draft goes through when it is saved and before it is published: the same as the runner's, on the YAML stamped with the workflow's identity, plus the step limit. |
 | `definitionLimits.ts` | The client setting `workflow.definitions.limits` and its defaults. |
+| `promotion.ts` | Whether a stored version is trusted: its promotion record, checked against its own content (WP-34). |
+| `promotionChecks.ts` | Which findings a promotion lifts and which it never lifts, in one list; the promotion fields an author may not write. |
 
-Saving, publishing and sharing go through the workflow service (`services/Workflow/userDefinitions.ts`) and GraphQL; `workflow/README.md`, "User-Owned Workflows", describes the operations, who may call each, and the sharing rules. Nothing else writes to the store.
+Saving, publishing, sharing and promotion go through the workflow service (`services/Workflow/userDefinitions.ts`, `services/Workflow/userPromotion.ts`) and GraphQL; `workflow/README.md`, "User-Owned Workflows", describes the operations, who may call each, and the sharing rules. Nothing else writes to the store.
 
 ## Authoring, in short
 
-- An author holds `WORKFLOW_AUTHOR` (or a workflow administrator role) in the client they are signed in to. The owner is the author, the client is that client, the namespace is `user-<ownerId>` and the tier is `restricted`; none of these can be given.
+- An author holds `WORKFLOW_AUTHOR` (or a workflow administrator role) in the client they are signed in to. The owner is the author, the client is that client, the namespace is `user-<ownerId>` and the tier is `restricted`; none of these can be given. Only a workflow administrator's promotion writes a trusted version (below).
 - The draft is a working copy: saved whatever the checks find, with the problems returned. Publishing is refused while a problem remains.
 - The owner and the workflow administrators of the client may read the draft, save, publish, disable, enable, delete and share. Everybody else gets "not found". People it is shared with get `view`, `execute` and `schedule` on its published versions.
 - Limits for authors who are not workflow administrators (`definitionLimits.ts`): 20 workflows per user, 10 versions kept per workflow (the oldest are soft deleted, `softDeleteVersion`), 256 KiB of source, 50 steps.
@@ -31,9 +33,9 @@ Saving, publishing and sharing go through the workflow service (`services/Workfl
 
 Use `runner.getUserDefinitions().getStore()` for writes: that store is built with this server's reserved namespaces.
 
-## Always restricted
+## Restricted unless promoted
 
-A user-owned definition is built with the `restricted` trust tier. The tier comes from the registry entry's origin (`workflowBuildTier`), never from the document: a stored `trustTier: trusted` changes nothing. Platform entries are built with the builder's default, exactly as before; a test registers every shipped definition through the runner and compares its engine graph and fingerprint with the default build.
+A user-owned definition is built with the `restricted` trust tier, unless the version was created by a promotion that still holds (next section). The tier is decided by `workflowBuildTier` from the registry entry, never from the document's `trustTier` field or anything in the YAML: a stored `trustTier: trusted` on its own changes nothing. Platform entries are built with the builder's default, exactly as before; a test registers every shipped definition through the runner and compares its engine graph and fingerprint with the default build.
 
 Before a version is registered, `validateUserWorkflowDefinition` checks:
 
@@ -41,6 +43,8 @@ Before a version is registered, `validateUserWorkflowDefinition` checks:
 2. the YAML parses and validates, and names the same namespace, name and version as the document;
 3. the three save-time validators of the restricted tier pass: steps (`findStepTrustViolations`), expressions (`findUnsafeExpressions`) and secret references (`findSecretReferenceViolations`);
 4. the definition writes no `{ "$secret": "NAME" }` marker anywhere (`findLiteralSecretMarkers`): a marker is how the person starting a workflow hands over a secret, and one written by the author never resolves for anyone the workflow is shared with.
+
+A promoted version is checked the same way with the findings a promotion lifts left out (`promotionChecks.ts`); a step type no module on the server registers is then reported as `STEP_TYPE_UNKNOWN`.
 
 The rules can tighten after a version was published, so this runs on every load. A version whose id a module or catalog workflow already holds is never registered.
 
@@ -54,6 +58,16 @@ It is not registered. The reason is logged as a warning and kept on the server:
 
 The record lives in memory. Every server checks the same document with the same code, so every server holds the same record, and it is rebuilt at each start.
 
+## Promotion to the trusted tier
+
+A workflow administrator may promote reviewed content of a user-owned workflow to the trusted tier (decision D2, WP-34). The service rules (who may, what a promotion lifts, the calls) are in `workflow/README.md`, "Promotion to the trusted tier". On this side:
+
+- **The store** (`WorkflowDefinitionStore.promote(ref, { contentHash, actorId, note?, version? })`) reads the content named by `contentHash` from the draft, else from the newest published version that holds it, computes the hash again from that text, and writes it as a **new** published version with its own number, `trustTier: 'trusted'` and a promotion record: `{ version, contentHash, promotedBy, promotedAt, sourceVersion, note, selfPromotion, withdrawnAt, withdrawnBy, withdrawalReason }`. When neither holds the hash it writes nothing (`PROMOTION_CONTENT_CHANGED`). Nothing else in the store writes a tier or a promotion; `publish` always writes `restricted`. A tier never changes in place: the engine's fingerprint ignores the tier, so changing it on a registered version would break its runs in flight.
+- **Withdrawal** (`withdrawPromotion(ref, version, { actorId, reason })`) sets the version's status to `disabled`, as `disable` does, and marks the record withdrawn in the same write. `enable` refuses that version by name (`PROMOTION_WITHDRAWN`) and skips it when enabling every version.
+- **The loader** builds a version trusted only when `verifiedPromotionOf(record)` (`promotion.ts`) accepts it: `trustTier: 'trusted'`, a record with every field the promotion path writes, for this version, not withdrawn, and a promoted hash equal to both the document's `contentHash` and the hash of its YAML computed on load. Anything else (a tier field alone, an incomplete record, a hash that does not match, a record for another version) is checked and built restricted, with a warning naming why. The verified promotion is a frozen object only `promotion.ts` makes; the loader puts it on the entry (`promotion`), and `workflowBuildTier` trusts nothing else. A version built trusted whose promotion no longer holds is not enabled again on this server.
+- **Every server** reads the record from the store through the sync, so every server builds the version with the same tier.
+- **At run time**, a version built trusted runs its privileged steps only in its owner's runs; in any other run the step guard refuses the first privileged step and terminates the run (`YamlFlow/execution/StepTrustGuard.ts`, `decideStepTrust`).
+
 ## The registry entry
 
 A user-owned entry carries, besides the usual fields (`nameSpace`, `name`, `version`, `workflowType: 'YAML'`, `props` with the parsed definition, `category: 'user-definition'`):
@@ -64,7 +78,8 @@ A user-owned entry carries, besides the usual fields (`nameSpace`, `name`, `vers
 | `ownerId` | owner's user id (hex) |
 | `clientId`, `clientKey` | the definition's single client |
 | `access` | the sharing settings: `visibility`, `roles`, `organizations`, `businessUnits`, `users`, `teams` (owner and client forced from the document) |
-| `trustTier` | `'restricted'`, informational |
+| `trustTier` | `'restricted'`, or `'trusted'` for a promoted version; informational |
+| `promotion` | the verified promotion of a promoted version, else `null`; the only thing `workflowBuildTier` trusts |
 | `definitionId`, `definitionUpdatedAt` | the store document, for the sync |
 | `retired` | `null`, or `{ reason: 'disabled' \| 'deleted', at }` |
 
@@ -148,4 +163,5 @@ Publishing, disabling, enabling, deleting and changing the sharing settings all 
 - `__tests__/draftChecks.test.ts`: the draft checks and the limits.
 - `workflow/WorkflowRunner/__tests__/WorkflowRunner.userWorkflowAuthoring.engine.test.ts`: author, publish, run, share with a team, schedule, unshare and delete on a real engine host.
 - `resolvers/Workflow/__tests__/WorkflowResolver.userDefinitions.test.ts` (needs the telemetry module, so CI skips it) and `graph/types/__tests__/WorkflowUserDefinitionsSchema.test.ts`.
+- Promotion (WP-34): `__tests__/support/promotionScenarios.ts` (store and loader, including each fail-closed case, on the in-memory model in `UserWorkflowDefinitions.test.ts` and on MongoDB 7 in `UserWorkflowDefinitions.mongo.test.ts`), `__tests__/promotion.test.ts` (the record and `workflowBuildTier`), `__tests__/promotionChecks.test.ts` (every finding code classified; one finding of each kind), `services/Workflow/__tests__/support/userPromotionScenarios.ts` (who may promote and withdraw, exact content, promotion fields refused, audit; in memory and on MongoDB 7), `workflow/YamlFlow/__tests__/execution/PromotedSharedRunGuard.test.ts`, and `workflow/WorkflowRunner/__tests__/WorkflowRunner.promotion.engine.test.ts` (a promoted version runs its privileged step for its owner, on the owner's schedule and on a second server; refused in a shared run, after withdrawal, and when not promoted).
 - Shared runs: `workflow/YamlFlow/__tests__/execution/SharedRuns.engine.test.ts` (the secret rules, the record and `service_invoke`, on a real engine host), `workflow/WorkflowRunner/__tests__/WorkflowRunner.sharedRuns.engine.test.ts` (stamping, `invoke_workflow` down a chain, pinned schedules and publishing, through the runner on a real engine host) and `workflow/YamlFlow/__tests__/execution/RunAuthority.test.ts`.

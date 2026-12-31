@@ -190,6 +190,12 @@ export const GRAPHQL_ROWS: IMatrixRow[] = [
   ...rows('enableUserWorkflow', USER_WORKFLOWS, (r) => and(SIGNED_IN, EDIT[r])),
   ...rows('setUserWorkflowAccess', USER_WORKFLOWS, (r) => and(SIGNED_IN, EDIT[r])),
   ...rows('deleteUserWorkflow', USER_WORKFLOWS, (r) => and(SIGNED_IN, EDIT[r])),
+  // Promotion to the trusted tier and its withdrawal (WP-34, decision D2): a
+  // workflow administrator of the workflow's client, never another client's,
+  // and never the owner as such. A platform role passes only if it also holds
+  // ADMIN or WORKFLOW_ADMIN there, as the gate names only those.
+  ...rows('promoteUserWorkflow', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r])),
+  ...rows('withdrawUserWorkflowPromotion', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r])),
   // Runs
   ...rows('workflowInstances', RUNS, (r) => and(SIGNED_IN, RUN[r])),
   ...rows('workflowInstance', RUNS, (r) => and(SIGNED_IN, RUN[r])),
@@ -276,13 +282,9 @@ export const INVOKE_ROWS: IMatrixRow[] = rows('invoke_workflow', WORKFLOWS, (r) 
  *
  * - WP-36, the live activity stream (`GET /activity/stream`): a run event
  *   reaches a viewer only under the run rule (`RUN` above, decision D11).
- * - WP-34, promotion of a reviewed version to the trusted tier: workflow
- *   administrators of the workflow's client and platform roles (`EDIT` above,
- *   without the owner).
  */
 export const PENDING_DOORS: Array<{ door: string; package: string }> = [
   { door: 'GET /activity/stream', package: 'WP-36' },
-  { door: 'promotion to the trusted tier', package: 'WP-34' },
 ];
 
 /** The cells of a row with the switch on or off. */

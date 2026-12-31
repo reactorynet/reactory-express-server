@@ -56,6 +56,10 @@ const INTEGRATION_SUITES = [
     path: 'src/modules/reactory-core/services/Workflow/__tests__/ReactoryWorkflowService.userDefinitions.mongo.test.ts',
     needs: 'a live MongoDB, from WORKFLOW_DEFINITION_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-user-workflows-<random>), never the one the URI names, runs the user-owned workflow definition scenarios of the workflow service against a real reactory_workflow_definitions collection there, and drops that database at the end.',
   },
+  {
+    path: 'src/modules/reactory-core/services/Workflow/__tests__/ReactoryWorkflowService.userPromotion.mongo.test.ts',
+    needs: 'a live MongoDB, from WORKFLOW_DEFINITION_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-user-promotion-<random>), never the one the URI names, runs the promotion scenarios of the workflow service against a real reactory_workflow_definitions collection there, and drops that database at the end.',
+  },
 ];
 
 // Both projects derive their patterns from this list, so a path that is not a

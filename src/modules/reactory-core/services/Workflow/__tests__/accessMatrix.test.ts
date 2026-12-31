@@ -131,6 +131,8 @@ function serviceCall(world: IAccessMatrixWorld, principal: PrincipalName): Opera
       case 'enableUserWorkflow': return service.enableUserWorkflow(args.nameSpace, args.name, args.version);
       case 'deleteUserWorkflow': return service.deleteUserWorkflow(args.nameSpace, args.name);
       case 'setUserWorkflowAccess': return service.setUserWorkflowAccess(args.nameSpace, args.name, args.access);
+      case 'promoteUserWorkflow': return service.promoteUserWorkflow(args.nameSpace, args.name, args.contentHash, args.note);
+      case 'withdrawUserWorkflowPromotion': return service.withdrawUserWorkflowPromotion(args.nameSpace, args.name, args.version, args.reason);
       case 'workflowInstances': return service.getWorkflowInstances(args.filter, args.pagination);
       case 'workflowInstance': return service.getWorkflowInstance(args.id);
       case 'workflowExecutionHistory': return service.getWorkflowHistory(args.filter, args.pagination);

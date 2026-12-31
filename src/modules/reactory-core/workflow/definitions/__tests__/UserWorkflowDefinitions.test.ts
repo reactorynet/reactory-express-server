@@ -10,6 +10,7 @@ jest.mock('../../../../../logging', () => ({ debug: jest.fn(), info: jest.fn(), 
 import logger from '../../../../../logging';
 import { createInMemoryWorkflowDefinitionModel } from './support/inMemoryWorkflowDefinitionModel';
 import { FakeDefinitionRunner, describeUserWorkflowDefinitions, safeYaml } from './support/runnerScenarios';
+import { describeWorkflowPromotion } from './support/promotionScenarios';
 import {
   DEFAULT_DEFINITION_SYNC_INTERVAL_MS,
   UserDefinitionsUnavailableError,
@@ -30,6 +31,11 @@ import { USER_WORKFLOW_PROBLEM_CODES, validateUserWorkflowDefinition } from '../
 import { YamlStepRegistry } from '../../YamlFlow/steps/registry/YamlStepRegistry';
 
 describeUserWorkflowDefinitions('UserWorkflowDefinitions (in-memory model)', () => {
+  const model = createInMemoryWorkflowDefinitionModel();
+  return { model, reset: async () => undefined, documents: async () => model.all() };
+});
+
+describeWorkflowPromotion('Promotion to the trusted tier (in-memory model)', () => {
   const model = createInMemoryWorkflowDefinitionModel();
   return { model, reset: async () => undefined, documents: async () => model.all() };
 });

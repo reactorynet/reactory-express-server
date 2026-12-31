@@ -16,7 +16,10 @@
  *   Publishing validates the draft and writes a new version: the patch number
  *   of the newest existing version plus one, unless the caller asks for a
  *   higher unused version. Publishing content equal to the newest published
- *   version writes nothing.
+ *   version writes nothing. A published version is always `restricted`.
+ * - **Promotion (WP-34).** `promote` writes reviewed content as a new version
+ *   marked `trusted`, with a promotion record; `withdrawPromotion` disables
+ *   such a version for good. Nothing else writes a tier or a promotion.
  *
  * The store has no dependency on the workflow runner, does not register
  * anything with the engine and makes no access decisions: callers check
@@ -111,6 +114,30 @@ export interface WorkflowDefinitionAccessInput {
   teams?: IdLike[] | null;
 }
 
+export interface PromoteWorkflowOptions {
+  /** The content the administrator reviewed: a `contentHash` of the draft or of a published version. */
+  contentHash: string;
+  /** The administrator. */
+  actorId: IdLike;
+  note?: string | null;
+  /** A version to create, higher than every version so far. Defaults to the next patch number. */
+  version?: string;
+}
+
+export interface PromoteWorkflowResult {
+  /** The new, trusted version. */
+  definition: WorkflowDefinitionRecord;
+  /** Where the content came from: a version, or null for the draft. */
+  sourceVersion: string | null;
+  /** Validator warnings for the promoted text. */
+  warnings: ParseError[];
+}
+
+export interface WithdrawPromotionOptions {
+  actorId: IdLike;
+  reason: string;
+}
+
 export interface ListByOwnerFilter {
   name?: string;
   status?: WorkflowDefinitionStatus | WorkflowDefinitionStatus[];
@@ -163,7 +190,13 @@ export type WorkflowDefinitionStoreErrorCode =
   | 'VERSION_CONFLICT'
   | 'INVALID_DEFINITION'
   | 'INVALID_ACCESS'
-  | 'INVALID_INPUT';
+  | 'INVALID_INPUT'
+  /** WP-34: neither the draft nor a published version holds the content named. */
+  | 'PROMOTION_CONTENT_CHANGED'
+  /** WP-34: the version carries no promotion, or it was already withdrawn. */
+  | 'NOT_PROMOTED'
+  /** WP-34: the version's promotion was withdrawn; it cannot be enabled again. */
+  | 'PROMOTION_WITHDRAWN';
 
 export class WorkflowDefinitionStoreError extends Error {
   readonly code: WorkflowDefinitionStoreErrorCode;
@@ -614,9 +647,179 @@ export class WorkflowDefinitionStore {
     return this.setVersionStatus(ref, 'published', 'disabled', options);
   }
 
-  /** Undo `disable`. Returns how many versions changed. */
+  /**
+   * Undo `disable`. Returns how many versions changed. A version whose
+   * promotion was withdrawn is never enabled: named, it is refused
+   * (`PROMOTION_WITHDRAWN`); in an enable of every version, it is skipped.
+   */
   async enable(ref: WorkflowDefinitionRef, options: VersionStatusOptions = {}): Promise<number> {
     return this.setVersionStatus(ref, 'disabled', 'published', options);
+  }
+
+  /**
+   * Promote reviewed content to the trusted tier (WP-34, decision D2). Callers
+   * decide who may; the store only writes.
+   *
+   * The content is named by its `contentHash`. It is read from the draft when
+   * the draft holds it, else from the newest published version that does,
+   * and the hash is computed again from that text; when neither holds it,
+   * nothing is written (`PROMOTION_CONTENT_CHANGED`). The content is written
+   * as a new published version with its own number, `trustTier: 'trusted'`
+   * and a promotion record. A tier never changes in place: earlier versions
+   * keep theirs, and anything published afterwards is restricted.
+   */
+  async promote(ref: WorkflowDefinitionRef, options: PromoteWorkflowOptions): Promise<PromoteWorkflowResult> {
+    const { ownerId, nameSpace, name } = this.resolveRef(ref);
+    await this.assertWritable(nameSpace);
+    if (!options || typeof options !== 'object') fail('INVALID_INPUT', 'promote needs options');
+    const contentHash = typeof options.contentHash === 'string' ? options.contentHash.trim().toLowerCase() : '';
+    if (!/^[0-9a-f]{64}$/.test(contentHash)) fail('INVALID_INPUT', 'contentHash must be the sha256 hex hash of the reviewed content');
+    const actor = requireHexId(options.actorId, 'INVALID_INPUT', 'The actor id');
+    if (options.version !== undefined && options.version !== null && !isValidDefinitionVersion(options.version)) {
+      fail('INVALID_VERSION', `Version '${String(options.version)}' is not MAJOR.MINOR.PATCH`);
+    }
+
+    const draft = await this.findDraft(nameSpace, name);
+    if (!draft) fail('NOT_FOUND', `No workflow named '${name}' in ${nameSpace}`);
+
+    const holds = (record: WorkflowDefinitionRecord): boolean =>
+      record.contentHash === contentHash && workflowContentHash(record.yaml || '', nameSpace, name) === contentHash;
+
+    let source: WorkflowDefinitionRecord | null = holds(draft) ? draft : null;
+    let sourceVersion: string | null = null;
+    if (!source) {
+      const published = (await this.model
+        .find({ nameSpace, name, status: 'published', deletedAt: null, contentHash })
+        .lean<WorkflowDefinitionRecord[]>())
+        .filter(holds);
+      const newest = this.newest(published);
+      if (newest) {
+        source = newest;
+        sourceVersion = String(newest.version);
+      }
+    }
+    if (!source) {
+      fail('PROMOTION_CONTENT_CHANGED', `Neither the draft nor a published version of '${name}' holds the content ${contentHash}`);
+    }
+
+    const parsed = parseYaml(source.yaml || '');
+    if (parsed.ok === false) fail('INVALID_DEFINITION', `The content of '${name}' is not a valid workflow definition`, parsed.errors);
+    const { document } = parsed;
+
+    const versions = await this.model
+      .find({ nameSpace, name, status: { $ne: 'draft' } })
+      .select({ version: 1 })
+      .lean<Pick<WorkflowDefinitionRecord, 'version'>[]>();
+    const newestVersion = newestDefinitionVersion(versions.map((doc) => doc.version).filter(isValidDefinitionVersion));
+    const version = this.chooseVersion(newestVersion, options.version);
+
+    document.set('nameSpace', nameSpace);
+    document.set('name', name);
+    document.set('version', version);
+    const yaml = String(document);
+    if (workflowContentHash(yaml, nameSpace, name) !== contentHash) {
+      fail('PROMOTION_CONTENT_CHANGED', `The content of '${name}' changed while it was being promoted`);
+    }
+    const validation = this.getParser().parseFromString(yaml);
+    if (!validation.success) {
+      fail('INVALID_DEFINITION', `The content of '${name}' is not a valid workflow definition`, validation.errors);
+    }
+
+    const now = this.now();
+    const note = typeof options.note === 'string' && options.note.trim() !== '' ? options.note.trim().slice(0, 2000) : null;
+    try {
+      const created = await this.model.create({
+        nameSpace,
+        name,
+        version,
+        status: 'published',
+        title: draft.title,
+        description: draft.description,
+        tags: draft.tags || [],
+        yaml,
+        designer: source.designer ?? null,
+        contentHash,
+        ownerId: draft.ownerId,
+        clientId: draft.clientId,
+        clientKey: draft.clientKey,
+        access: draft.access,
+        trustTier: 'trusted',
+        promotion: {
+          version,
+          contentHash,
+          promotedBy: new mongoose.Types.ObjectId(actor),
+          promotedAt: now,
+          sourceVersion,
+          note,
+          selfPromotion: actor === ownerId,
+          withdrawnAt: null,
+          withdrawnBy: null,
+          withdrawalReason: null,
+        },
+        secrets: source.secrets || [],
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: new mongoose.Types.ObjectId(actor),
+        deletedAt: null,
+      });
+      return { definition: created.toObject() as WorkflowDefinitionRecord, sourceVersion, warnings: validation.warnings || [] };
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        fail('VERSION_CONFLICT', `Version ${version} of '${name}' was published by another request`);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Withdraw the promotion of one version (WP-34). The version is disabled,
+   * as `disable` does, and its promotion record is marked withdrawn in the
+   * same write, so it can never be enabled again (`enable` refuses it). Runs
+   * in flight finish. Returns the updated version.
+   */
+  async withdrawPromotion(
+    ref: WorkflowDefinitionRef,
+    versionValue: string,
+    options: WithdrawPromotionOptions,
+  ): Promise<WorkflowDefinitionRecord> {
+    const { nameSpace, name } = this.resolveRef(ref);
+    await this.assertWritable(nameSpace);
+    if (!isValidDefinitionVersion(versionValue)) fail('INVALID_VERSION', `Version '${String(versionValue)}' is not MAJOR.MINOR.PATCH`);
+    const actor = requireHexId(options?.actorId, 'INVALID_INPUT', 'The actor id');
+    const reason = typeof options?.reason === 'string' ? options.reason.trim().slice(0, 2000) : '';
+    if (!reason) fail('INVALID_INPUT', 'A withdrawal needs a reason');
+    const version = canonicalVersion(versionValue);
+
+    const current = await this.model
+      .findOne({ nameSpace, name, version, deletedAt: null })
+      .lean<WorkflowDefinitionRecord>();
+    if (!current || current.status === 'draft') fail('NOT_FOUND', `'${name}' has no version ${version}`);
+    const promotion = (current as any).promotion;
+    if (!promotion || typeof promotion !== 'object') fail('NOT_PROMOTED', `Version ${version} of '${name}' was not promoted`);
+    if (promotion.withdrawnAt) fail('NOT_PROMOTED', `The promotion of version ${version} of '${name}' was already withdrawn`);
+
+    const now = this.now();
+    const updated = await this.model
+      .findOneAndUpdate(
+        { _id: current._id, deletedAt: null, 'promotion.withdrawnAt': null },
+        {
+          $set: {
+            status: 'disabled',
+            promotion: {
+              ...promotion,
+              withdrawnAt: now,
+              withdrawnBy: new mongoose.Types.ObjectId(actor),
+              withdrawalReason: reason,
+            },
+            updatedAt: now,
+            updatedBy: new mongoose.Types.ObjectId(actor),
+          },
+        },
+        { new: true, runValidators: true },
+      )
+      .lean<WorkflowDefinitionRecord>();
+    if (!updated) fail('NOT_PROMOTED', `The promotion of version ${version} of '${name}' was already withdrawn`);
+    return updated;
   }
 
   /**
@@ -870,8 +1073,13 @@ export class WorkflowDefinitionStore {
         .findOne({ nameSpace, name, version, deletedAt: null })
         .lean<WorkflowDefinitionRecord>();
       if (!exists) fail('NOT_FOUND', `'${name}' has no version ${version}`);
+      if (to === 'published' && (exists as any).promotion?.withdrawnAt) {
+        fail('PROMOTION_WITHDRAWN', `The promotion of version ${version} of '${name}' was withdrawn; it cannot be enabled again`);
+      }
       filter.version = version;
     }
+    // A version whose promotion was withdrawn stays disabled (WP-34).
+    if (to === 'published') filter['promotion.withdrawnAt'] = null;
     const result = await this.model.updateMany(filter, {
       $set: { status: to, updatedAt: this.now(), updatedBy: this.actor(options.actorId, ownerId) },
     });

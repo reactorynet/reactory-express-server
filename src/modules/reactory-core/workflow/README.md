@@ -364,7 +364,7 @@ Each built YAML definition has a tier, passed as the optional second argument of
 | `validation` patterns | `RegExp` | Length limits and a time bound per test and per step (`YamlFlow/policy/BoundedRegex.ts`) |
 | `retryOnErrors` patterns (`/…/` entries of a step's or `metadata.retryPolicy`) | `RegExp` | The same bounds, per failed attempt. A pattern that reaches a bound makes the failure final (no retry), and the final error says the retry filter could not be evaluated within its limits. Plain-text entries stay a case-insensitive substring test |
 
-The tier is bound when the engine class is built and is never read from instance data; the step body reads it (`YamlStepBody.tier`) to choose how `retryOnErrors` patterns are tested. A retry policy otherwise works in a restricted definition exactly as in a trusted one (`maxAttempts`, backoff, delays). Saving a user-owned draft reports a `retryOnErrors` pattern longer than a restricted run allows (`validators/RetryPatternValidator.ts`, code `USER_WORKFLOW_RETRY_PATTERN_TOO_LONG`), and such a draft cannot be published. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".
+The tier is bound when the engine class is built and is never read from instance data; the step body reads it (`YamlStepBody.tier`) to choose how `retryOnErrors` patterns are tested. User-owned definitions are built restricted, except a version a workflow administrator promoted ("Promotion to the trusted tier", under "User-Owned Workflows"); in a run of such a version by anyone but its owner, the run stops at the first privileged step, with the reason recorded. A retry policy otherwise works in a restricted definition exactly as in a trusted one (`maxAttempts`, backoff, delays). Saving a user-owned draft reports a `retryOnErrors` pattern longer than a restricted run allows (`validators/RetryPatternValidator.ts`, code `USER_WORKFLOW_RETRY_PATTERN_TOO_LONG`), and such a draft cannot be published or promoted. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".
 
 #### Expressions in restricted workflows
 
@@ -1042,9 +1042,9 @@ Creating, saving and publishing need the per-client role `WORKFLOW_AUTHOR`, or a
 | Namespace | `user-<ownerId>` |
 | Client | the caller's current client; a hard boundary nothing overrides |
 | Owner | the caller who creates it |
-| Trust tier | `restricted`, always; promotion to trusted is not available |
+| Trust tier | `restricted` for everything the owner publishes; only a workflow administrator's promotion creates a `trusted` version ("Promotion to the trusted tier" below) |
 
-An input that names `nameSpace`, `clientId`, `clientKey`, `ownerId`, `owner`, `trustTier` (or `client`, `partner`, `tier`, `origin`) is refused, and the GraphQL inputs have no such fields. The namespace, name and version written in the YAML are replaced when a version is published. The secrets a definition declares are read from its YAML's `secrets:` block.
+An input that names `nameSpace`, `clientId`, `clientKey`, `ownerId`, `owner`, `trustTier` (or `client`, `partner`, `tier`, `origin`, `promotion`, `promotedBy`, `promotedAt`) is refused, YAML that names a promotion field (`promotion`, `trustTier`, `tier`, `promotedBy`, `promotedAt`, at the top level, in `metadata` or in `metadata.security`) is refused on create and save, and the GraphQL inputs have no such fields. The namespace, name and version written in the YAML are replaced when a version is published. The secrets a definition declares are read from its YAML's `secrets:` block.
 
 ### Operations
 
@@ -1058,12 +1058,70 @@ An input that names `nameSpace`, `clientId`, `clientKey`, `ownerId`, `owner`, `t
 | `setUserWorkflowAccess(nameSpace, name, access)` | as above | Sets the sharing settings on the draft and every version. Takes effect at once, without a new version. |
 | `userWorkflow(nameSpace, name)` | as above | The draft (source, designer layout), status, versions with their registration state, problems, declared secrets, sharing settings and the caller's permissions. |
 | `userWorkflows(filter, pagination)` | anyone, for their own | The caller's own workflows in their current client, in every state. A workflow admin may pass `ownerId` or `allOwners`; anyone else asking for that gets an empty list. |
+| `promoteUserWorkflow(nameSpace, name, contentHash, note?)` | a workflow admin of its client | Promotes the reviewed content to a new trusted version. See "Promotion to the trusted tier". |
+| `withdrawUserWorkflowPromotion(nameSpace, name, version, reason)` | a workflow admin of its client | Withdraws a promotion: the version is disabled for good. |
 
 Anyone else, including a workflow administrator of another client and a person the workflow is shared with, gets the same "not found" for every one of these, whether or not the workflow exists. Published versions are read and run through the registry as any workflow is (`workflows`, `workflowYamlDefinition`, `startWorkflow`).
 
 **Checks on a draft** (`draftChecks.ts`): the YAML parses and validates against the workflow schema once stamped with the workflow's namespace, name and version, and passes the three checks of the restricted tier (steps, expressions, secret references) exactly as the runner will check it, plus the step limit. A problem is `{ code, message, path, stepId }`.
 
 **Why the runner refused a version**: each version on `userWorkflow` has `registration` (`REGISTERED`, `REJECTED`, `RETIRED`, `NOT_LOADED`) and, when rejected, its problems. The reasons are held in memory by each server (every server checks the same document with the same code), so they are rebuilt at start rather than stored.
+
+### Promotion to the trusted tier
+
+A user-owned workflow runs in the restricted tier. A workflow administrator may promote content they reviewed to the trusted tier, so its privileged steps run and the other limits of the restricted tier no longer apply to it (decision D2). The code is in `services/Workflow/userPromotion.ts`, `definitions/promotion.ts` and `definitions/promotionChecks.ts`.
+
+**Who.** A workflow administrator of the workflow's client: ADMIN or WORKFLOW_ADMIN in that client, by the access service's rules (`isWorkflowAdminPrincipal`), acting from that client; the same people who may save a platform definition with `saveWorkflowYaml`. The GraphQL gate is ADMIN or WORKFLOW_ADMIN; the service then checks the client. An administrator of another client gets "not found", like anyone who may not manage the workflow; the owner, whose `WORKFLOW_AUTHOR` role gives nothing here, is refused. An administrator may promote a workflow they own; the record and the audit event say so (`selfPromotion`).
+
+**What.** Exact content. The administrator reads the draft (`userWorkflow`, which records `workflow_definition.admin_read` when the workflow is someone else's private one) or a version, and promotes by naming the `contentHash` they read. The call is refused (`PROMOTION_CONTENT_CHANGED`) when neither the draft nor a published version holds that content any more, for example because the owner saved in between. The content is written as a **new** published version with its own number, marked trusted, with who promoted it, when, the hash, the note, and where it was read from. A tier never changes in place, so earlier versions keep theirs. Anything the owner publishes afterwards is restricted until it is promoted again: that is how an edit by the owner resets a promotion.
+
+**What a promotion lifts, and what it never lifts** (`definitions/promotionChecks.ts`, one list):
+
+| Lifted | Never lifted |
+| --- | --- |
+| A privileged step (`STEP_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`) | Parse and schema errors, the identity of the document, a step type no module registers (`STEP_TYPE_UNKNOWN`) |
+| An expression only the safe evaluator refuses (`EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_WORKFLOW`) | The author limits of `workflow.definitions.limits` (steps, source size, versions kept) |
+| At run time: the restricted tier's limits (server environment kept out of templates, outbound policy, `service_invoke` allowlist, bounded loops, regular expressions and delays) | A literal `{ "$secret": … }` marker, secret references in steps that take none, the `startFromSharedRuns` mark, a promotion field, a `wait_event` timeout, a `retryOnErrors` pattern longer than the restricted limit, and every other finding; a code in neither list is never lifted |
+
+The checks run as trusted when the content is promoted and again whenever a server loads the version. When a check that is never lifted finds something, the result has `promoted: false` and its problems, and nothing is written.
+
+**What stays.** A promoted workflow is still user-owned: its namespace, owner, sharing, the shared-run rules (decision D10, next section), schedule pinning and the version limit apply unchanged. Changing who it is shared with does not reset the promotion; the audit event records the sharing settings at the time of promotion. People it is shared with can view, start and schedule it as before, but a run by anyone other than its owner stops at the first privileged step (below).
+
+**Runs by anyone but the owner.** Only the owner's own runs, and runs of the owner's own schedules, use the trusted tier for privileged steps. In any other run of a promoted version (a person it is shared with, a workflow administrator who is not the owner, a schedule of theirs, or a run another person's workflow started with `invoke_workflow`), the steps before the first privileged step run, and that step is refused before it does anything: the run is terminated, and the reason is recorded in the run's errors and termination reason ("… in a promoted workflow it runs only in runs of the workflow's owner …"). Every privileged step is refused this way, module steps included. The refusal is not retried under a retry policy and `continueOnError` does not skip it. The decision is one function, `decideStepTrust` in `YamlFlow/execution/StepTrustGuard.ts`, called once, from `YamlStepBody.run`.
+
+**How the tier is decided.** Only from the stored promotion record, checked on every load against the version's own content: a `trustTier` field on its own, a record with a field missing, or a hash that does not match the version's YAML builds the version restricted (`definitions/README.md`, "Promotion to the trusted tier"). Nothing an author writes is read for it, and no setting or variable makes a user-owned workflow trusted.
+
+**Withdrawing.** `withdrawUserWorkflowPromotion` disables the version, as disabling does, and marks its promotion withdrawn. Nobody can enable that version again: named, `enableUserWorkflow` refuses it (`PROMOTION_WITHDRAWN`); enabling every version skips it. Runs in flight finish. To trust the content again, promote it again, which creates another version.
+
+**Audit.** `workflow_definition.promote` (actor, owner, version, hash, the version it was read from, note, `selfPromotion`, sharing settings) and `workflow_definition.promotion_withdraw` (actor, owner, version, hash, reason).
+
+**For a review screen.** Read the draft and the versions with `userWorkflow`; promote with the hash that was shown:
+
+```graphql
+query Review($ns: String!, $name: String!) {
+  userWorkflow(nameSpace: $ns, name: $name) {
+    id owner { id } yaml contentHash problems { code message }
+    versions { version status trustTier contentHash
+      promotion { promotedBy { id } promotedAt note selfPromotion withdrawnAt withdrawalReason holds } }
+  }
+}
+
+mutation Promote($ns: String!, $name: String!, $hash: String!, $note: String) {
+  promoteUserWorkflow(nameSpace: $ns, name: $name, contentHash: $hash, note: $note) {
+    promoted version workflowId sourceVersion registered trustTier
+    problems { code message path stepId } warnings { code message }
+    definition { id versions { version trustTier } }
+  }
+}
+
+mutation Withdraw($ns: String!, $name: String!, $version: String!, $reason: String!) {
+  withdrawUserWorkflowPromotion(nameSpace: $ns, name: $name, version: $version, reason: $reason) {
+    id versions { version status trustTier promotion { withdrawnAt withdrawalReason holds } }
+  }
+}
+```
+
+`UserWorkflow.trustTier` keeps its meaning for existing callers: the tier a publish of the draft gets, always `RESTRICTED`. Each version has its own `trustTier`; `RegisteredWorkflow.trustTier` is `TRUSTED` for a promoted version whose promotion holds.
 
 ### Sharing
 
@@ -1088,6 +1146,7 @@ A shared run acts with no more authority than the owner of the workflow, and wit
 | `{ "$secret": "NAME" }` in the inputs | resolves | resolves only where the person starting it put it: in the inputs they passed, or in their own schedule's properties |
 | `invoke_workflow` | starts what the owner may start | starts only a user-owned workflow, or a platform workflow an operator marked `startFromSharedRuns` (see below); and only what the run's user and every owner whose workflow is in the chain may start, each checked by the access service in their workflow's client; an owner who no longer exists, is deleted, or has no enabled membership there may start nothing. Anything else is refused before the child starts |
 | `service_invoke` | methods on the restricted allowlist | only methods whose allowlist entry says `sharedRuns: true` (off by default), in either tier |
+| A privileged step of a promoted version | runs | refused before it does anything; the run stops there with the reason recorded, as in a restricted workflow (`YamlFlow/execution/PromotedSharedRunGuard.ts`) |
 | A run it starts | as before | a shared run, in which no secret resolves at all |
 
 **For an author.** Write `${secrets.NAME}` only for a workflow you run yourself; publishing one is allowed, with a warning (`SECRET_REFERENCE_OWNER_ONLY`). For a workflow you share, declare an input and let each person pass their own secret as `{ "$secret": "NAME" }` when they start or schedule it. Never write a marker in the definition: a marker anywhere in it (an input default, a step's configuration, the input of an `invoke_workflow` step, a value a step sets, the designer's JSON for a step's inputs) stops the publish (`SECRET_MARKER_IN_DEFINITION`), and the runner refuses to load such a version. A workflow you share can start only workflows you may start yourself, and of platform workflows only those an operator marked as safe to start from shared runs. An `invoke_workflow` step whose literal target a shared run will not be allowed to start (a platform workflow that is not marked, or one you cannot see) publishes with a warning (`INVOKE_TARGET_OWNER_ONLY`): your own runs still start it. A target written as a template is checked when it runs.
