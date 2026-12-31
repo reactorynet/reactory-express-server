@@ -5,6 +5,7 @@ import ApiError, { OrganizationNotFoundError } from '@reactory/server-core/excep
 import Reactory from '@reactorynet/reactory-core';
 import { resolver, property, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver'
 import { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
+import { appendCdnAssetToken } from '@reactory/server-core/utils/url/assetTokenUrl';
 
 // TODO: Convert to a reactory resolver class type.
 
@@ -25,12 +26,24 @@ const organizationResolver = {
       return null;
     },
     avatarURL(organization: any, params: any, context: Reactory.Server.IReactoryContext) { //eslint-disable-line
+      const userId = (context as any)?.user?._id?.toString?.() ?? (context as any)?.user?.id?.toString?.();
+
       if (organization && organization.avatar) {
-        return safeCDNUrl(`organization/${organization._id}/${organization.avatar}?t=${moment().format('YYYMMDDhh')}`);
+        const relativePath = `organization/${organization._id}/${organization.avatar}`;
+        return appendCdnAssetToken(
+          safeCDNUrl(`${relativePath}?t=${moment().format('YYYMMDDhh')}`),
+          relativePath,
+          { userId },
+        );
       }
 
       if (organization && organization.logo) {
-        return safeCDNUrl(`organization/${organization._id}/${organization.logo}?t=${moment().format('YYYMMDDhh')}`);
+        const relativePath = `organization/${organization._id}/${organization.logo}`;
+        return appendCdnAssetToken(
+          safeCDNUrl(`${relativePath}?t=${moment().format('YYYMMDDhh')}`),
+          relativePath,
+          { userId },
+        );
       }
 
       return null;
@@ -40,9 +53,17 @@ const organizationResolver = {
 
       return organization.tradingName || organization.name;
     },
-    logoURL: (organization) => {
+    logoURL: (organization, _params?: any, context?: Reactory.Server.IReactoryContext) => {
       if (organization && organization.logo) {
-        return safeCDNUrl(`organization/${organization._id}/${organization.logo}?t=${moment().format('YYYMMDDhh')}`);
+        // Organisation assets are private since REACTORY-302016408/20261231/4075309483:
+        // a signed-in caller gets a short-lived token bound to the path.
+        const relativePath = `organization/${organization._id}/${organization.logo}`;
+        const userId = (context as any)?.user?._id?.toString?.() ?? (context as any)?.user?.id?.toString?.();
+        return appendCdnAssetToken(
+          safeCDNUrl(`${relativePath}?t=${moment().format('YYYMMDDhh')}`),
+          relativePath,
+          { userId },
+        );
       }
 
       return null;
