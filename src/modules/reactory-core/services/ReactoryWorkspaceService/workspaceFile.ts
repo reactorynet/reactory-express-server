@@ -32,6 +32,11 @@ export type WorkspaceErrorCode =
   | 'FOLDER_DUPLICATE'
   | 'NOT_A_GIT_REPO'
   | 'GIT_UNAVAILABLE'
+  // WP-03 — item CRUD inside a workspace folder (decision D5).
+  | 'ITEM_EXISTS'
+  | 'ITEM_NOT_FOUND'
+  | 'DIRECTORY_NOT_EMPTY'
+  | 'INVALID_NAME'
   /* the git mutations (WP-07) */
   | 'DIRTY_WORKING_TREE'
   | 'BRANCH_EXISTS'
@@ -57,6 +62,10 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'FOLDER_DUPLICATE',
   'NOT_A_GIT_REPO',
   'GIT_UNAVAILABLE',
+  'ITEM_EXISTS',
+  'ITEM_NOT_FOUND',
+  'DIRECTORY_NOT_EMPTY',
+  'INVALID_NAME',
   'DIRTY_WORKING_TREE',
   'BRANCH_EXISTS',
   'BRANCH_NOT_FOUND',

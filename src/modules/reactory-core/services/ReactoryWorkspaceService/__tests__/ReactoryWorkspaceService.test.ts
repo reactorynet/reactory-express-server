@@ -610,4 +610,191 @@ describe('ReactoryWorkspaceService', () => {
       expect(service.read(created.path).name).toBe('hosted');
     });
   });
+
+  /* ------------------------------------------------- item CRUD (WP-03, D5) */
+
+  describe('item CRUD inside a workspace folder', () => {
+    it('creates a folder and a file in a listed folder, and leaves the workspace file byte-identical', () => {
+      const before = fs.readFileSync(workspaceFile, 'utf8');
+
+      // The folder by its label, then by the path string the file stores.
+      const afterFolder = service.createFolder(workspaceFile, '🛠️ Server', '.', 'fresh');
+      service.createFile(workspaceFile, './server', '.', 'todo.md', '# notes\n');
+
+      expect(fs.statSync(path.join(serverDir, 'fresh')).isDirectory()).toBe(true);
+      expect(fs.readFileSync(path.join(serverDir, 'todo.md'), 'utf8')).toBe('# notes\n');
+
+      expect(afterFolder.__typename).toBe('ReactoryWorkspace');
+      expect(afterFolder.folders.map((folder) => folder.path)).toEqual([serverDir, clientDir, '/opt/docs']);
+      // D5: editing what is inside a folder is not the workspace file's business.
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(before);
+    });
+
+    it('names the workspace folder by the absolute path the read model returns', () => {
+      const folderPath = service.read(workspaceFile).folders[1].path;
+
+      service.createFile(workspaceFile, folderPath, '.', 'client.txt', 'hi');
+
+      expect(fs.readFileSync(path.join(clientDir, 'client.txt'), 'utf8')).toBe('hi');
+    });
+
+    it('creates into a sub-folder, named relatively or absolutely', () => {
+      service.createFolder(workspaceFile, './server', '.', 'deep');
+      const deepDir = path.join(serverDir, 'deep');
+
+      service.createFile(workspaceFile, './server', 'deep', 'a.txt', 'a');
+      service.createFile(workspaceFile, './server', deepDir, 'b.txt', 'b');
+
+      expect(fs.existsSync(path.join(deepDir, 'a.txt'))).toBe(true);
+      expect(fs.existsSync(path.join(deepDir, 'b.txt'))).toBe(true);
+    });
+
+    it('refuses a second create of the same name with ITEM_EXISTS', () => {
+      service.createFolder(workspaceFile, './server', '.', 'fresh');
+      service.createFile(workspaceFile, './server', '.', 'todo.md', 'first');
+
+      expect(rejection(() => service.createFolder(workspaceFile, './server', '.', 'fresh'))).toBe('ITEM_EXISTS');
+      expect(rejection(() => service.createFile(workspaceFile, './server', '.', 'todo.md', 'second'))).toBe('ITEM_EXISTS');
+      expect(fs.readFileSync(path.join(serverDir, 'todo.md'), 'utf8')).toBe('first');
+    });
+
+    it('renames a file and a folder: the old path is gone and the new one exists', () => {
+      fs.writeFileSync(path.join(serverDir, 'old.txt'), 'x', 'utf8');
+      fs.mkdirSync(path.join(serverDir, 'before'));
+      fs.writeFileSync(path.join(serverDir, 'before', 'inside.txt'), 'y', 'utf8');
+
+      service.renameItem(workspaceFile, './server', 'old.txt', 'new.txt');
+      service.renameItem(workspaceFile, './server', 'before', 'after');
+
+      expect(fs.existsSync(path.join(serverDir, 'old.txt'))).toBe(false);
+      expect(fs.readFileSync(path.join(serverDir, 'new.txt'), 'utf8')).toBe('x');
+      expect(fs.existsSync(path.join(serverDir, 'before'))).toBe(false);
+      expect(fs.readFileSync(path.join(serverDir, 'after', 'inside.txt'), 'utf8')).toBe('y');
+    });
+
+    it('deletes a file, an empty folder, and a non-empty folder with recursive: true', () => {
+      fs.writeFileSync(path.join(serverDir, 'bye.txt'), 'x', 'utf8');
+      fs.mkdirSync(path.join(serverDir, 'hollow'));
+      fs.mkdirSync(path.join(serverDir, 'full'));
+      fs.writeFileSync(path.join(serverDir, 'full', 'kept.txt'), 'x', 'utf8');
+
+      service.deleteItem(workspaceFile, './server', 'bye.txt');
+      service.deleteItem(workspaceFile, './server', 'hollow');
+      service.deleteItem(workspaceFile, './server', 'full', true);
+
+      expect(fs.existsSync(path.join(serverDir, 'bye.txt'))).toBe(false);
+      expect(fs.existsSync(path.join(serverDir, 'hollow'))).toBe(false);
+      expect(fs.existsSync(path.join(serverDir, 'full'))).toBe(false);
+    });
+
+    it('refuses a non-empty folder without recursive and removes nothing', () => {
+      fs.mkdirSync(path.join(serverDir, 'full'));
+      fs.writeFileSync(path.join(serverDir, 'full', 'kept.txt'), 'x', 'utf8');
+
+      expect(rejection(() => service.deleteItem(workspaceFile, './server', 'full'))).toBe('DIRECTORY_NOT_EMPTY');
+      expect(rejection(() => service.deleteItem(workspaceFile, './server', 'full', false))).toBe('DIRECTORY_NOT_EMPTY');
+      expect(fs.readFileSync(path.join(serverDir, 'full', 'kept.txt'), 'utf8')).toBe('x');
+    });
+
+    it('refuses a folder the workspace does not list, and one only listed below another', () => {
+      fs.mkdirSync(path.join(home, 'not-listed'));
+      fs.mkdirSync(path.join(serverDir, 'inner'));
+
+      // Not inside any folder the workspace lists at all.
+      expect(rejection(() => service.createFolder(workspaceFile, path.join(home, 'not-listed'), '.', 'x'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      // A sub-folder of a listed folder is not the workspace folder.
+      expect(rejection(() => service.createFolder(workspaceFile, path.join(serverDir, 'inner'), '.', 'x'))).toBe('FOLDER_MISSING');
+      // A bare relative name is resolved against the workspace file's own folder,
+      // so `home/inner` — not `home/server/inner` — is what it names.
+      expect(rejection(() => service.createFolder(workspaceFile, 'inner', '.', 'x'))).toBe('PATH_OUTSIDE_WORKSPACE');
+    });
+
+    it('refuses a folder the workspace lists but this caller cannot reach', () => {
+      expect(rejection(() => service.createFolder(workspaceFile, '/opt/docs', '.', 'x'))).toBe('PATH_OUTSIDE_WORKSPACE');
+    });
+
+    it('refuses a path outside the workspace folder: a traversal and an absolute path', () => {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'do not touch', 'utf8');
+
+      expect(rejection(() => service.createFile(workspaceFile, './server', '../../outside', 'x.txt'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.createFile(workspaceFile, './server', outside, 'x.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => service.deleteItem(workspaceFile, './server', path.join(outside, 'secret.txt')))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => service.renameItem(workspaceFile, './server', path.join(outside, 'secret.txt'), 'stolen.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
+
+      expect(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8')).toBe('do not touch');
+      expect(fs.readdirSync(outside)).toEqual(['secret.txt']);
+    });
+
+    it('refuses a symlink inside the workspace folder and leaves what it points at alone', () => {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'do not touch', 'utf8');
+      fs.symlinkSync(outside, path.join(serverDir, 'escape'));
+
+      expect(rejection(() => service.deleteItem(workspaceFile, './server', 'escape', true))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => service.createFile(workspaceFile, './server', 'escape', 'x.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => service.renameItem(workspaceFile, './server', 'escape', 'renamed'))).toBe('PATH_OUTSIDE_WORKSPACE');
+
+      expect(fs.lstatSync(path.join(serverDir, 'escape')).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8')).toBe('do not touch');
+    });
+
+    it('never writes through the legacy stub folder under APP_DATA_ROOT', () => {
+      const legacy = path.join(
+        process.env.APP_DATA_ROOT,
+        'profiles',
+        context.user._id.toString(),
+        'files',
+        context.partner._id.toString(),
+        'home',
+      );
+      fs.mkdirSync(legacy, { recursive: true });
+
+      // The legacy ReactoryCreateFolder path is not a root this feature accepts.
+      expect(rejection(() => service.createFolder(workspaceFile, './server', legacy, 'x'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(fs.readdirSync(legacy)).toEqual([]);
+    });
+
+    it('refuses an item operation with no signed-in user', () => {
+      const anon = new ReactoryWorkspaceService({} as any, { ...context, user: undefined });
+
+      expect(rejection(() => anon.createFolder(workspaceFile, './server', '.', 'x'))).toBe('INVALID_PATH');
+      expect(rejection(() => anon.createFile(workspaceFile, './server', '.', 'x.txt'))).toBe('INVALID_PATH');
+      expect(rejection(() => anon.renameItem(workspaceFile, './server', 'x', 'y'))).toBe('INVALID_PATH');
+      expect(rejection(() => anon.deleteItem(workspaceFile, './server', 'x'))).toBe('INVALID_PATH');
+      expect(fs.readdirSync(serverDir)).toEqual([]);
+    });
+
+    it('refuses a caller who is not the owner of the workspace', () => {
+      // Hosted layout: the home root is per user, so another user's workspace
+      // file is not a path this caller can reach at all.
+      delete process.env.IS_DESKTOP_INSTALL;
+      delete process.env.REACTOR_HOME_PATH;
+      delete process.env.REACTOR_WORKSPACE_ROOT;
+      process.env.APP_DATA_ROOT = path.join(tmp, 'app-data');
+
+      const ownerHome = path.join(
+        process.env.APP_DATA_ROOT,
+        'profiles',
+        context.user._id.toString(),
+        'files',
+        context.partner._id.toString(),
+        'home',
+      );
+      const ownerFolder = path.join(ownerHome, 'server');
+      fs.mkdirSync(ownerFolder, { recursive: true });
+      const ownedWorkspace = path.join(ownerHome, 'owned.code-workspace');
+      fs.writeFileSync(ownedWorkspace, JSON.stringify({ folders: [{ path: './server' }] }), 'utf8');
+
+      const owner = new ReactoryWorkspaceService({} as any, context);
+      owner.createFile(ownedWorkspace, './server', '.', 'mine.txt', 'mine');
+      expect(fs.readFileSync(path.join(ownerFolder, 'mine.txt'), 'utf8')).toBe('mine');
+
+      const stranger = new ReactoryWorkspaceService({} as any, makeContext());
+      expect(rejection(() => stranger.createFolder(ownedWorkspace, './server', '.', 'hack'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => stranger.createFile(ownedWorkspace, ownerFolder, '.', 'hack.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => stranger.renameItem(ownedWorkspace, './server', 'mine.txt', 'theirs.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(rejection(() => stranger.deleteItem(ownedWorkspace, './server', 'mine.txt', true))).toBe('PATH_OUTSIDE_WORKSPACE');
+
+      expect(fs.readFileSync(path.join(ownerFolder, 'mine.txt'), 'utf8')).toBe('mine');
+    });
+  });
 });

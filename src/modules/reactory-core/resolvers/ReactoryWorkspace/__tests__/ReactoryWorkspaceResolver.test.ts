@@ -44,6 +44,10 @@ describe('ReactoryWorkspaceResolver', () => {
       gitCreateBranch: jest.fn(),
       gitCheckout: jest.fn(),
       gitDeleteBranch: jest.fn(),
+      createFolder: jest.fn(),
+      createFile: jest.fn(),
+      renameItem: jest.fn(),
+      deleteItem: jest.fn(),
     };
     context = {
       user: { _id: 'user-1', email: 'user@reactory.net' },
@@ -72,11 +76,15 @@ describe('ReactoryWorkspaceResolver', () => {
       'ReactoryCreateWorkspace',
       'ReactoryDeleteWorkspace',
       'ReactoryRemoveWorkspaceFolder',
+      'ReactoryWorkspaceCreateFile',
+      'ReactoryWorkspaceCreateFolder',
+      'ReactoryWorkspaceDeleteItem',
       'ReactoryWorkspaceGitCheckout',
       'ReactoryWorkspaceGitCreateBranch',
       'ReactoryWorkspaceGitDeleteBranch',
       'ReactoryWorkspaceGitPull',
       'ReactoryWorkspaceGitPush',
+      'ReactoryWorkspaceRenameItem',
     ]);
 
     // Each entry is declared in the schema, and each mutation is USER/ADMIN only.
@@ -402,5 +410,164 @@ describe('ReactoryWorkspaceResolver', () => {
 
     expect(() => harvest().Query.ReactoryWorkspace({}, { workspace: '/w/a.code-workspace' }, context)).toThrow();
     expect(workspaceService.readWithGit).not.toHaveBeenCalled();
+  });
+
+  /* ------------------------------------------- item CRUD (WP-03, D5) */
+
+  describe('item CRUD inside a workspace folder', () => {
+    const args = {
+      workspace: '/w/all.code-workspace',
+      folder: './server',
+      path: '.',
+      name: 'notes.txt',
+    };
+    const view = { __typename: 'ReactoryWorkspace', id: '/w/all.code-workspace', folders: [] as unknown[] };
+
+    it('passes ReactoryWorkspaceCreateFolder through to the service', () => {
+      workspaceService.createFolder.mockReturnValue(view);
+
+      const result = harvest().Mutation.ReactoryWorkspaceCreateFolder({}, args, context);
+
+      expect(workspaceService.createFolder).toHaveBeenCalledWith(
+        args.workspace,
+        args.folder,
+        args.path,
+        args.name,
+      );
+      expect(result).toBe(view);
+    });
+
+    it('passes ReactoryWorkspaceCreateFile through with its content', () => {
+      workspaceService.createFile.mockReturnValue(view);
+
+      const result = harvest().Mutation.ReactoryWorkspaceCreateFile(
+        {},
+        { ...args, content: 'hello' },
+        context,
+      );
+
+      expect(workspaceService.createFile).toHaveBeenCalledWith(
+        args.workspace,
+        args.folder,
+        args.path,
+        args.name,
+        'hello',
+      );
+      expect(result).toBe(view);
+    });
+
+    it('passes ReactoryWorkspaceCreateFile through with no content', () => {
+      workspaceService.createFile.mockReturnValue(view);
+
+      harvest().Mutation.ReactoryWorkspaceCreateFile({}, args, context);
+
+      expect(workspaceService.createFile).toHaveBeenCalledWith(
+        args.workspace,
+        args.folder,
+        args.path,
+        args.name,
+        undefined,
+      );
+    });
+
+    it('passes ReactoryWorkspaceRenameItem through to the service', () => {
+      workspaceService.renameItem.mockReturnValue(view);
+
+      const result = harvest().Mutation.ReactoryWorkspaceRenameItem(
+        {},
+        { workspace: args.workspace, folder: args.folder, path: 'old.txt', name: 'new.txt' },
+        context,
+      );
+
+      expect(workspaceService.renameItem).toHaveBeenCalledWith(
+        args.workspace,
+        args.folder,
+        'old.txt',
+        'new.txt',
+      );
+      expect(result).toBe(view);
+    });
+
+    it('passes ReactoryWorkspaceDeleteItem through with its recursive flag', () => {
+      workspaceService.deleteItem.mockReturnValue(view);
+
+      const result = harvest().Mutation.ReactoryWorkspaceDeleteItem(
+        {},
+        { workspace: args.workspace, folder: args.folder, path: 'sub', recursive: true },
+        context,
+      );
+
+      expect(workspaceService.deleteItem).toHaveBeenCalledWith(
+        args.workspace,
+        args.folder,
+        'sub',
+        true,
+      );
+      expect(result).toBe(view);
+    });
+
+    it('turns an item refusal into the union error arm', () => {
+      workspaceService.deleteItem.mockImplementation(() => {
+        throw new WorkspaceError('DIRECTORY_NOT_EMPTY', '/w/server/sub is not empty', '1 entry');
+      });
+
+      const result = harvest().Mutation.ReactoryWorkspaceDeleteItem(
+        {},
+        { workspace: args.workspace, folder: args.folder, path: 'sub' },
+        context,
+      );
+
+      expect(result).toEqual({
+        __typename: 'ReactoryWorkspaceError',
+        code: 'DIRECTORY_NOT_EMPTY',
+        message: '/w/server/sub is not empty',
+        details: '1 entry',
+      });
+    });
+
+    it('lets an unexpected item error through as an error, not as a refusal', () => {
+      workspaceService.createFile.mockImplementation(() => {
+        throw new TypeError('boom');
+      });
+
+      expect(() =>
+        harvest().Mutation.ReactoryWorkspaceCreateFile({}, args, context),
+      ).toThrow(TypeError);
+    });
+
+    it('refuses all four item mutations without USER or ADMIN, before the service runs', () => {
+      context.hasRole = jest.fn(() => false);
+      const map = harvest().Mutation;
+
+      expect(() => map.ReactoryWorkspaceCreateFolder({}, args, context)).toThrow();
+      expect(() => map.ReactoryWorkspaceCreateFile({}, args, context)).toThrow();
+      expect(() => map.ReactoryWorkspaceRenameItem({}, args, context)).toThrow();
+      expect(() => map.ReactoryWorkspaceDeleteItem({}, args, context)).toThrow();
+
+      expect(workspaceService.createFolder).not.toHaveBeenCalled();
+      expect(workspaceService.createFile).not.toHaveBeenCalled();
+      expect(workspaceService.renameItem).not.toHaveBeenCalled();
+      expect(workspaceService.deleteItem).not.toHaveBeenCalled();
+    });
+
+    it('is the only path to item CRUD: no legacy folder mutation is reachable from here (D5)', () => {
+      const map = harvest().Mutation;
+
+      // The legacy ReactoryCreateFolder / ReactoryDeleteFolder / ReactoryMoveItem
+      // resolvers live in the ReactoryFile resolver, hard-code a folder under
+      // APP_DATA_ROOT and are deliberately left alone. Nothing in this feature
+      // may route through them.
+      ['ReactoryCreateFolder', 'ReactoryDeleteFolder', 'ReactoryMoveItem'].forEach((name) => {
+        expect(Object.keys(map)).not.toContain(name);
+      });
+
+      // `context.getService` is only ever asked for the workspace service.
+      workspaceService.readWithGit.mockResolvedValue(view);
+      workspaceService.createFile.mockReturnValue(view);
+      harvest().Mutation.ReactoryWorkspaceCreateFile({}, args, context);
+
+      expect(context.getService).toHaveBeenCalledWith(WORKSPACE_SERVICE_ID);
+      expect(context.getService).not.toHaveBeenCalledWith('core.ReactoryFileService@1.0.0');
+    });
   });
 });
