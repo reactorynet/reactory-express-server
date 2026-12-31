@@ -18,9 +18,13 @@ import {
 } from './workspaceFile';
 import type { IWorkspaceFolderEntry } from './workspaceFile';
 import { canonicaliseExistingPrefix, hasTraversal, isInsideOrEqual, resolveScopedPath } from './pathScope';
+import { aggregateGit, workspaceGit } from './git/read';
+import type { IGitBranchList, IGitInfo, WorkspaceGitReader } from './git/read';
 
 export * from './workspaceFile';
 export * from './pathScope';
+export * from './git/read';
+export * from './git/runner';
 
 export const WORKSPACE_SERVICE_ID = 'core.ReactoryWorkspaceService@1.0.0';
 
@@ -36,6 +40,11 @@ export interface IWorkspaceFolderView {
   relativePath: string;
   /** True when it is a folder on disk *and* inside a root this user may reach. */
   exists: boolean;
+  /**
+   * The repository holding this folder, or null when it is not git controlled
+   * (or does not exist). `read()` leaves it null; `readWithGit()` fills it in.
+   */
+  git: IGitInfo | null;
 }
 
 /**
@@ -50,7 +59,8 @@ export interface IWorkspaceView {
   name: string;
   path: string;
   folders: IWorkspaceFolderView[];
-  git: null;
+  /** Roll-up of the folders' repositories, or null when none is one. */
+  git: IGitInfo | null;
 }
 
 export type WorkspaceRootSource = 'desktop-home' | 'reactor-workspace-root' | 'hosted-home';
@@ -193,10 +203,17 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
   version = '1.0.0';
   context: Reactory.Server.IReactoryContext;
   props: Reactory.Service.IReactoryServiceProps;
+  /** The git reader. One shared cache by default; a test may hand in its own. */
+  private readonly gitReader: WorkspaceGitReader;
 
-  constructor(props: Reactory.Service.IReactoryServiceProps, context: Reactory.Server.IReactoryContext) {
+  constructor(
+    props: Reactory.Service.IReactoryServiceProps,
+    context: Reactory.Server.IReactoryContext,
+    gitReader: WorkspaceGitReader = workspaceGit,
+  ) {
     this.props = props;
     this.context = context;
+    this.gitReader = gitReader;
   }
 
   onStartup(): Promise<void> {
@@ -278,6 +295,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
       path: resolved,
       relativePath: relativeFolderPath(workspaceDir, resolved),
       exists: reachable && isDirectory(canonical),
+      git: null,
     };
   }
 
@@ -302,6 +320,131 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
     return this.viewOf(filePath, fs.readFileSync(filePath, 'utf8'), roots);
+  }
+
+  /* -------------------------------------------------------------- git reads */
+
+  /**
+   * The workspace with each folder's git state filled in.
+   *
+   * Git state belongs to a repository root (Q1): a folder that is a plain
+   * directory containing repositories reports `git: null`, and each repository
+   * inside it reports its own when it is expanded through `gitInfo`.
+   *
+   * Reading a workspace file has nothing to do with git, so a host without git
+   * — or a folder git cannot read — degrades to `git: null` here. The explicit
+   * git queries report `GIT_UNAVAILABLE` themselves.
+   */
+  async readWithGit(workspace: string): Promise<IWorkspaceView> {
+    const view = this.read(workspace);
+    const roots = this.scopeRoots(this.userId());
+    const folders = await Promise.all(
+      view.folders.map(async (folder) => ({
+        ...folder,
+        git: folder.exists ? await this.folderGit(folder.path, roots) : null,
+      })),
+    );
+    return { ...view, folders, git: aggregateGit(folders) };
+  }
+
+  /**
+   * The repository holding `folderPath`, or null when it is not git controlled.
+   *
+   * `GIT_UNAVAILABLE` — no git on this host, or a repository git cannot read
+   * (a corrupt index, a checkout too large to `status`) — degrades to null and a
+   * warning: one unreadable folder must not fail the workspace the user opened.
+   * The explicit git queries report the code instead.
+   */
+  private async folderGit(folderPath: string, roots: string[]): Promise<IGitInfo | null> {
+    const canonical = canonicaliseExistingPrefix(folderPath);
+    const reachable = roots.some((root) => isInsideOrEqual(canonical, canonicaliseExistingPrefix(root)));
+    // Nothing outside the folders this user may reach is ever handed to git.
+    if (!reachable) return null;
+    try {
+      return await this.gitReader.info(canonical);
+    } catch (err) {
+      if (err instanceof WorkspaceError && err.code === 'GIT_UNAVAILABLE') {
+        logger.warn(
+          `ReactoryWorkspaceService: git state for ${canonical} is omitted: ${err.message}${err.details ? ` (${err.details})` : ''}`,
+        );
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * The git state of the repository holding `path`, which must be inside one of
+   * the workspace's folders. This is what answers "is this child folder a
+   * repository of its own?" (Q1) and what a nested-repo badge is drawn from.
+   */
+  async gitInfo(workspace: string, path: string): Promise<IGitInfo> {
+    const userId = this.userId();
+    const roots = this.scopeRoots(userId);
+    const filePath = this.workspaceFile(workspace, userId, roots);
+    const directory = this.workspaceDirectory(filePath, path, roots);
+    const info = await this.gitReader.info(directory);
+    if (!info) {
+      throw new WorkspaceError('NOT_A_GIT_REPO', `${path} is not inside a git repository`, directory);
+    }
+    return info;
+  }
+
+  /** The local and remote-tracking branches of the repository holding `folder`. */
+  async gitBranches(workspace: string, folder: string): Promise<IGitBranchList> {
+    const userId = this.userId();
+    const roots = this.scopeRoots(userId);
+    const filePath = this.workspaceFile(workspace, userId, roots);
+    const directory = this.workspaceDirectory(filePath, folder, roots);
+    const root = await this.gitReader.repositoryRoot(directory);
+    if (!root) {
+      throw new WorkspaceError('NOT_A_GIT_REPO', `${folder} is not inside a git repository`, directory);
+    }
+    return this.gitReader.branches(directory);
+  }
+
+  /**
+   * Resolve one path named against a workspace (`path` or `folder` argument) to
+   * a directory inside one of the folders the workspace lists.
+   *
+   * The path may be a folder's label, the path string the file stores, or any
+   * absolute or workspace-relative path inside a listed folder. It is confined
+   * twice: it must lie inside a folder the workspace lists *and* inside a root
+   * this user may reach, so a hand-written entry pointing at `/etc` cannot be
+   * used to run git on the host.
+   */
+  private workspaceDirectory(filePath: string, input: string, roots: string[]): string {
+    const requested = (input ?? '').trim();
+    if (requested.length === 0) {
+      throw new WorkspaceError('INVALID_PATH', 'A path is required');
+    }
+
+    const workspaceDir = path.dirname(filePath);
+    const { entries } = parseWorkspaceFile(fs.readFileSync(filePath, 'utf8'));
+    const listed = entries.map((entry) => ({
+      entry,
+      resolved: canonicaliseExistingPrefix(resolveFolderPath(workspaceDir, entry.path)),
+    }));
+    const reachable = listed.filter((item) =>
+      roots.some((root) => isInsideOrEqual(item.resolved, canonicaliseExistingPrefix(root))),
+    );
+
+    const named = reachable.find(({ entry }) => {
+      const label = typeof entry.name === 'string' ? entry.name.trim() : '';
+      return entry.path === requested || (label.length > 0 && label === requested);
+    });
+
+    const directory = named
+      ? named.resolved
+      : resolveScopedPath(requested, {
+          roots: reachable.map((item) => item.resolved),
+          baseDir: workspaceDir,
+        });
+
+    if (!isDirectory(directory)) {
+      throw new WorkspaceError('FOLDER_MISSING', `${requested} is not a folder on disk`, directory);
+    }
+    return directory;
   }
 
   /** The folder the create dialog should suggest. */

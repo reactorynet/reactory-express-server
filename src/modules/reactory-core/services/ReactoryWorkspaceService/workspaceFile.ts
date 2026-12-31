@@ -29,7 +29,9 @@ export type WorkspaceErrorCode =
   | 'PATH_OUTSIDE_WORKSPACE'
   | 'FOLDER_MISSING'
   | 'FOLDER_EXISTS'
-  | 'FOLDER_DUPLICATE';
+  | 'FOLDER_DUPLICATE'
+  | 'NOT_A_GIT_REPO'
+  | 'GIT_UNAVAILABLE';
 
 export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'WORKSPACE_NOT_FOUND',
@@ -39,6 +41,8 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'FOLDER_MISSING',
   'FOLDER_EXISTS',
   'FOLDER_DUPLICATE',
+  'NOT_A_GIT_REPO',
+  'GIT_UNAVAILABLE',
 ];
 
 /** The one error type this feature throws. `code` is the contract. */

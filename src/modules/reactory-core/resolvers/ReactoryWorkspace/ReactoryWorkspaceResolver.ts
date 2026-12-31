@@ -13,6 +13,11 @@ import type {
  * Workspace management: read a `.code-workspace`, create one, add or remove a
  * folder, delete one.
  *
+ * The git read model (WP-04) rides on the same resolvers: `ReactoryWorkspace`
+ * fills in each folder's repository, `ReactoryWorkspaceGitInfo` reports the
+ * repository holding any directory inside a folder (the nested-repo badge, Q1),
+ * and `ReactoryWorkspaceGitBranches` lists a repository's branches.
+ *
  * The resolver is a transport layer. Everything a caller may or may not do is
  * decided in `ReactoryWorkspaceService`, and every refusal arrives as a
  * `WorkspaceError` whose `code` the union carries to the client.
@@ -50,6 +55,19 @@ const attempt = <T>(run: () => T): T | IWorkspaceErrorView => {
   }
 };
 
+/**
+ * The same, for a service call that has to wait on git. A refusal becomes the
+ * error arm; anything else rejects, so a bug still surfaces as a GraphQL error.
+ */
+const attemptAsync = async <T>(run: () => T | Promise<T>): Promise<T | IWorkspaceErrorView> => {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof WorkspaceError) return errorView(err);
+    throw err;
+  }
+};
+
 /** Resolver for `.code-workspace` files. */
 @(resolver as unknown as ClassDecorator)
 export class ReactoryWorkspaceResolver {
@@ -62,7 +80,27 @@ export class ReactoryWorkspaceResolver {
     args: { workspace: string; refresh?: boolean },
     context: Reactory.Server.IReactoryContext,
   ) {
-    return attempt(() => service(context).read(args.workspace));
+    return attemptAsync(() => service(context).readWithGit(args.workspace));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @query('ReactoryWorkspaceGitInfo')
+  gitInfo(
+    _obj: unknown,
+    args: { workspace: string; path: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() => service(context).gitInfo(args.workspace, args.path));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @query('ReactoryWorkspaceGitBranches')
+  gitBranches(
+    _obj: unknown,
+    args: { workspace: string; folder: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() => service(context).gitBranches(args.workspace, args.folder));
   }
 
   @roles(['USER', 'ADMIN'], 'args.context')
