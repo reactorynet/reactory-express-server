@@ -607,6 +607,104 @@ class ReactoryFile {
     }
   }
 
+  @mutation("ReactoryShareFile")
+  async shareFile(
+    obj: any,
+    params: {
+      input: {
+        fileId: string;
+        userEmails?: string[];
+        userIds?: string[];
+        roles?: string[];
+      };
+    },
+    context: Reactory.Server.IReactoryContext
+  ): Promise<any> {
+    return this.applyShare(params?.input, context, (service, input) =>
+      service.shareFile(input.fileId, input)
+    );
+  }
+
+  @mutation("ReactoryRevokeShare")
+  async revokeShare(
+    obj: any,
+    params: {
+      input: {
+        fileId: string;
+        userEmails?: string[];
+        userIds?: string[];
+        roles?: string[];
+      };
+    },
+    context: Reactory.Server.IReactoryContext
+  ): Promise<any> {
+    return this.applyShare(params?.input, context, (service, input) =>
+      service.revokeFileShare(input.fileId, input)
+    );
+  }
+
+  /**
+   * Shared body of ReactoryShareFile / ReactoryRevokeShare: run the service call
+   * and map its outcome (or refusal) onto the GraphQL union.
+   */
+  private async applyShare(
+    input: { fileId: string; userEmails?: string[]; userIds?: string[]; roles?: string[] },
+    context: Reactory.Server.IReactoryContext,
+    run: (service: any, input: any) => Promise<any>
+  ): Promise<any> {
+    context.log("ReactoryFile.applyShare", input, "debug", "ReactoryFile.ts");
+    if (!context.user?._id) {
+      return {
+        __typename: "ReactoryFileShareError",
+        error: "Unauthorized",
+        message: "You must be logged in to share files.",
+      };
+    }
+    if (!input?.fileId) {
+      return {
+        __typename: "ReactoryFileShareError",
+        error: "InvalidInput",
+        message: "fileId is required.",
+      };
+    }
+
+    try {
+      const service = context.getService(
+        "core.ReactoryFileService@1.0.0"
+      ) as any;
+      const file = await run(service, input);
+
+      if (!file) {
+        return {
+          __typename: "ReactoryFileShareError",
+          error: "FileNotFound",
+          message: "The specified file does not exist.",
+        };
+      }
+
+      const sharedWith = (file.permissions ?? [])
+        .reduce((ids: string[], entry: any) => {
+          (entry?.usersIncluded ?? []).forEach((id: any) => ids.push(String(id)));
+          (entry?.usersIndcluded ?? []).forEach((id: any) => ids.push(String(id)));
+          return ids;
+        }, []);
+
+      return {
+        __typename: "ReactoryFileShareSuccess",
+        success: true,
+        file,
+        sharedWith: Array.from(new Set(sharedWith)),
+      };
+    } catch (error) {
+      context.log("Error sharing file", error, "error", "ReactoryFile.ts");
+      return {
+        __typename: "ReactoryFileShareError",
+        error: "ShareFailed",
+        message: error?.message || "The share could not be applied.",
+      };
+    }
+  }
+
   @mutation("ReactoryUpdateFile")
   async updateFile(
     obj: any,

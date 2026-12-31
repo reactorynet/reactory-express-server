@@ -89,7 +89,29 @@ const ReactoryFileSchema: Schema<Reactory.Models.IReactoryFileModel> = new Schem
   tags: {
     type: [String],
     default: [],
-  }
+  },
+  /**
+   * Per-file ACL — who beyond the owner may read this file.
+   *
+   * This existed only as a GraphQL DTO (`ReactoryFilePermissions`) and was never
+   * stored or consulted, so "share this file with one person" was not expressible
+   * at all: the only access model was the global `public` / `published` flag.
+   * `FileAccessControl.fileAclGrantsUser` evaluates this record, for the GraphQL
+   * read path AND for the served-asset path, so the two cannot disagree.
+   *
+   * Both `usersIncluded` and the DTO's original `usersIndcluded` spelling are
+   * honoured when the ACL is evaluated.
+   */
+  permissions: [
+    {
+      roles: [String],
+      usersIncluded: [{ type: ObjectId, ref: 'User' }],
+      usersIndcluded: [{ type: ObjectId, ref: 'User' }],
+      usersExcluded: [{ type: ObjectId, ref: 'User' }],
+      partnersIncluded: [{ type: ObjectId, ref: 'ReactoryClient' }],
+      partnersExcluded: [{ type: ObjectId, ref: 'ReactoryClient' }],
+    },
+  ],
 });
 
 ReactoryFileSchema.statics.getItem = async (link: string): Promise<Reactory.Models.IReactoryFileModel> => {

@@ -14,6 +14,8 @@ import logger from "@reactory/server-core/logging";
 import { template } from "lodash";
 import { roles } from "@reactory/server-core/authentication/decorators";
 import safeUrl, { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
+import { appendCdnAssetToken } from '@reactory/server-core/utils/url/assetTokenUrl';
+import { fileAclGrantsUser } from './FileAccessControl';
 const { APP_DATA_ROOT, CDN_ROOT } = process.env;
 
 // One shared collator: `localeCompare` with an options object builds a new
@@ -370,6 +372,27 @@ export class ReactoryFileService
         const filePath = path.join(absoluteFolder, dirent.name);
         const stats = fs.statSync(filePath);
         const ext = path.extname(dirent.name).replace(".", "");
+
+        // ONE normalised string feeds BOTH the URL and the token.
+        //
+        // The link points into the user's private profile folder, which the CDN
+        // only serves to the owner (or a share). Minting a short-lived token for
+        // THIS caller keeps the explorer's preview and download links working —
+        // see REACTORY-302016408/20261231/4075309483.
+        //
+        // The token is bound to the path it signs, so the path must be EXACTLY
+        // the one the browser will request. Building it separately from the URL
+        // is how it broke before: `linkRootPath` is the caller's root path, which
+        // is "/" for the default listing, so a segment-array join produced
+        // "profiles/{uid}/home///note.md" while the URL said
+        // "profiles/{uid}/home/note.md" and the token never verified. path.join
+        // collapses the separators once, and safeCDNUrl's own collapse cannot
+        // then diverge from the signed path.
+        const linkRelativePath = path
+          .join("profiles", userId.toString(), "home", linkRootPath, dirent.name)
+          .split(path.sep)
+          .join("/");
+
         //@ts-ignore
         files.push({
           _id: new ObjectId(),
@@ -377,13 +400,9 @@ export class ReactoryFileService
           mimetype: this.getMimeType(ext) || "application/octet-stream",
           alias: dirent.name,
           size: stats.size,
-          link: safeCDNUrl(path.join(
-            "profiles",
-            userId.toString(),
-            "home",
-            linkRootPath,
-            dirent.name
-          )),
+          link: appendCdnAssetToken(safeCDNUrl(linkRelativePath), linkRelativePath, {
+            userId: userId?.toString?.(),
+          }),
           hash: Hash(filePath),
           uploadedBy: this.context.user._id,
           createdAt: stats.birthtime,
@@ -1199,13 +1218,35 @@ export class ReactoryFileService
   }
 
   /**
-   * A file is readable by: an ADMIN, its owner/uploader, or anybody once it is
-   * marked public or published.
+   * Roles the caller holds, for the role-based branch of a file ACL.
+   */
+  private callerRoles(): string[] {
+    const held: string[] = [];
+    const user: any = this.context?.user;
+    if (Array.isArray(user?.roles)) held.push(...user.roles.map((role: any) => String(role)));
+    for (const role of ['USER', 'ADMIN', 'DEVELOPER']) {
+      try {
+        if (this.context?.hasRole?.(role) === true && !held.includes(role)) held.push(role);
+      } catch {
+        // A context that throws on hasRole simply does not hold the role.
+      }
+    }
+    return held;
+  }
+
+  /**
+   * A file is readable by: an ADMIN, its owner/uploader, anybody once it is
+   * marked public or published, or a caller an ACL entry explicitly includes.
+   *
+   * The ACL branch is the same evaluation the served-asset route uses
+   * (`FileAccessControl.fileAclGrantsUser`), so "the API says you may read it"
+   * and "the CDN will serve it to you" cannot disagree.
    */
   private canReadFile(file: Reactory.Models.IReactoryFileModel): boolean {
     if (this.isAdmin()) return true;
     if (this.isFileOwner(file)) return true;
-    return file.public === true || file.published === true;
+    if (file.public === true || file.published === true) return true;
+    return fileAclGrantsUser(file, { userId: this.callerId(), roles: this.callerRoles() });
   }
 
   /**
@@ -1267,6 +1308,154 @@ export class ReactoryFileService
     await file.save();
     return file;
   }
+  /**
+   * Share ONE file with specific people.
+   *
+   * This is the piece that did not exist: the only access model a file had was
+   * the global `public`/`published` flag, so sharing a file with a single
+   * colleague was not expressible. A share is an ACL entry
+   * (`permissions.usersIncluded`, or a role grant) on THIS file — never on a
+   * folder, so sharing one document can never publish the user's home folder.
+   *
+   * OWNER or ADMIN only. Revoked by `revokeFileShare`.
+   */
+  @roles(["USER", "ADMIN"])
+  async shareFile(
+    id: string,
+    grant: { userEmails?: string[]; userIds?: string[]; roles?: string[] }
+  ): Promise<Reactory.Models.IReactoryFileModel> {
+    const file = await this.loadFileModel(id);
+    if (!file) return null;
+    if (this.isAdmin() === false && this.isFileOwner(file) === false) {
+      throw new InsufficientPermissions(
+        `User [${this.callerId() ?? 'anonymous'}] does not have permissions to share this file`,
+        { id }
+      );
+    }
+
+    const userIds = new Set<string>();
+    for (const candidate of grant?.userIds ?? []) {
+      if (ObjectId.isValid(String(candidate))) userIds.add(String(candidate));
+    }
+
+    const emails = (grant?.userEmails ?? [])
+      .map((email: any) => String(email).trim().toLowerCase())
+      .filter((email: string) => email.length > 0);
+
+    if (emails.length > 0) {
+      // Required lazily so importing the file service does not load every model.
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const User = require('@reactory/server-modules/reactory-core/models/User').default;
+      const users: any[] = await User.find({ email: { $in: emails } }).select('_id').lean();
+      users.forEach((user: any) => userIds.add(String(user._id)));
+    }
+
+    const existing: any[] = Array.isArray(file.permissions)
+      ? (file.permissions as any[])
+      : [];
+    const first: any = existing.length > 0 && existing[0] ? existing[0] : {};
+
+    // Carry the DTO's legacy `usersIndcluded` across as well: it is the spelling
+    // `ReactoryFilePermissions` originally shipped with and fileAclGrantsUser
+    // honours it, so writing a fresh entry that only filled `usersIncluded`
+    // would silently revoke every pre-existing legacy grant on the first share.
+    // Normalising it into `usersIncluded` on write keeps one truthful list.
+    const includedIds = [
+      ...(first.usersIncluded ?? []),
+      ...(first.usersIndcluded ?? []),
+    ].map((value: any) => String(value));
+
+    userIds.forEach((value: string) => {
+      if (!includedIds.includes(value)) includedIds.push(value);
+    });
+
+    const roles = Array.from(new Set([
+      ...(first.roles ?? []).map((role: any) => String(role)),
+      ...(grant?.roles ?? []).map((role: any) => String(role)),
+    ]));
+
+    const entry = {
+      roles,
+      usersIncluded: includedIds.map((value: string) => new ObjectId(value)),
+      usersExcluded: first.usersExcluded ?? [],
+      partnersIncluded: first.partnersIncluded ?? [],
+      partnersExcluded: first.partnersExcluded ?? [],
+    };
+
+    (file as any).permissions = [entry, ...existing.slice(1)];
+    await file.save();
+
+    logger.debug(`Shared file ${id} with ${includedIds.length} user(s) and ${roles.length} role(s)`);
+    return file;
+  }
+
+  /**
+   * Revoke a share previously granted by `shareFile`.
+   *
+   * Removes the named users/roles from the ACL entry; when nothing is left the
+   * entry is dropped entirely, returning the file to owner-only.
+   */
+  @roles(["USER", "ADMIN"])
+  async revokeFileShare(
+    id: string,
+    grant: { userEmails?: string[]; userIds?: string[]; roles?: string[] }
+  ): Promise<Reactory.Models.IReactoryFileModel> {
+    const file = await this.loadFileModel(id);
+    if (!file) return null;
+    if (this.isAdmin() === false && this.isFileOwner(file) === false) {
+      throw new InsufficientPermissions(
+        `User [${this.callerId() ?? 'anonymous'}] does not have permissions to revoke a share on this file`,
+        { id }
+      );
+    }
+
+    const revokeIds = new Set<string>();
+    for (const candidate of grant?.userIds ?? []) {
+      if (ObjectId.isValid(String(candidate))) revokeIds.add(String(candidate));
+    }
+
+    const emails = (grant?.userEmails ?? [])
+      .map((email: any) => String(email).trim().toLowerCase())
+      .filter((email: string) => email.length > 0);
+
+    if (emails.length > 0) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const User = require('@reactory/server-modules/reactory-core/models/User').default;
+      const users: any[] = await User.find({ email: { $in: emails } }).select('_id').lean();
+      users.forEach((user: any) => revokeIds.add(String(user._id)));
+    }
+
+    const revokeRoles = new Set((grant?.roles ?? []).map((role: any) => String(role)));
+    const revokeEverything = revokeIds.size === 0 && revokeRoles.size === 0;
+
+    const existing: any[] = Array.isArray(file.permissions) ? (file.permissions as any[]) : [];
+    const remaining = existing
+      .map((entry: any) => {
+        if (revokeEverything) return null;
+        const usersIncluded = (entry?.usersIncluded ?? [])
+          .filter((value: any) => !revokeIds.has(String(value)));
+        // The legacy spelling is a grant too (fileAclGrantsUser honours it), so
+        // a revoke has to remove the user from it as well.
+        const usersIndcluded = (entry?.usersIndcluded ?? [])
+          .filter((value: any) => !revokeIds.has(String(value)));
+        const roles = (entry?.roles ?? [])
+          .filter((role: any) => !revokeRoles.has(String(role)));
+        const stillHasGrant =
+          usersIncluded.length > 0 || roles.length > 0
+          || usersIndcluded.length > 0
+          || (entry?.partnersIncluded ?? []).length > 0;
+        if (!stillHasGrant) return null;
+        return { ...entry, usersIncluded, usersIndcluded, roles };
+      })
+      .filter((entry: any) => entry !== null);
+
+    (file as any).permissions = remaining;
+    await file.save();
+
+    logger.debug(`Revoked share on file ${id}; ${remaining.length} ACL entry(ies) remain`);
+    return file;
+  }
+
   sync(): Promise<Reactory.Models.IReactoryFileModel[]> {
     throw new Error("Method not implemented.");
   }
