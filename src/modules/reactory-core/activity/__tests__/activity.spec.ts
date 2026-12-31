@@ -1,4 +1,9 @@
 import { EventEmitter } from 'events';
+
+jest.mock('@reactory/server-modules/reactory-core/models', () => ({
+  User: { findById: jest.fn(async () => null) },
+}));
+
 import {
   ACTIVITY_STAFF_ROLES,
   ActivityEvent,
@@ -22,9 +27,19 @@ const ticketEvent = (patch: Partial<Extract<ActivityEvent, { type: 'ticket.chang
 });
 
 describe('visibleTo', () => {
-  it('shows runs to every signed-in user', () => {
-    const run: ActivityEvent = { type: 'run.started', instanceId: 'r1', workflowId: 'core.Job@1.0.0', at: 'now' };
-    expect(visibleTo(run, { id: 'someone', roles: ['USER'] })).toBe(run);
+  it('shows a run only to a viewer whose run check allows it, without the check-only fields', () => {
+    const run: ActivityEvent = {
+      type: 'run.started', instanceId: 'r1', workflowId: 'core.Job@1.0.0', at: 'now',
+      startedBy: 'u1', startedByEmail: 'u1@example.test', client: 'client-a',
+    };
+    const mayReadRun = jest.fn((check: any) => check.startedBy === 'u1');
+    expect(visibleTo(run, { id: 'u1', roles: ['USER'], mayReadRun })).toEqual({
+      type: 'run.started', instanceId: 'r1', workflowId: 'core.Job@1.0.0', at: 'now',
+    });
+    expect(mayReadRun).toHaveBeenCalledWith({ instanceId: 'r1', startedBy: 'u1', startedByEmail: 'u1@example.test', client: 'client-a' });
+    expect(visibleTo(run, { id: 'someone', roles: ['USER'], mayReadRun: () => false })).toBeNull();
+    // Roles alone grant nothing: the run check decides.
+    expect(visibleTo(run, { id: 'someone', roles: ['ADMIN', 'USER'] })).toBeNull();
   });
 
   it('shows ticket changes to support staff, the author and the assignee, without saying who they are', () => {
@@ -49,14 +64,17 @@ describe('announcing activity', () => {
     const received: ActivityEvent[] = [];
     const stop = subscribeActivity((event) => received.push(event));
 
-    announceRunStarted('r1', 'core.Job@1.0.0');
-    announceRunFinished('r1', 'core.Job@1.0.0', 'failed');
+    announceRunStarted('r1', 'core.Job@1.0.0', { startedBy: 'u1', client: 'client-a' });
+    announceRunFinished('r1', 'core.Job@1.0.0', 'failed', { startedBy: 'u1', startedByEmail: '', client: 'client-a' });
     announceTicketChanged('created', { _id: { toString: () => 't1' }, createdBy: { _id: 'u1' }, assignedTo: null });
     stop();
     announceRunStarted('r2', 'core.Job@1.0.0');
 
     expect(received.map((event) => event.type)).toEqual(['run.started', 'run.finished', 'ticket.changed']);
-    expect(received[1]).toMatchObject({ instanceId: 'r1', workflowId: 'core.Job@1.0.0', status: 'failed' });
+    expect(received[0]).toMatchObject({ instanceId: 'r1', startedBy: 'u1', client: 'client-a' });
+    expect(received[1]).toMatchObject({ instanceId: 'r1', workflowId: 'core.Job@1.0.0', status: 'failed', startedBy: 'u1', client: 'client-a' });
+    // Facts that are not set are left out.
+    expect(received[1]).not.toHaveProperty('startedByEmail');
     expect(received[2]).toMatchObject({ change: 'created', ticketId: 't1', createdBy: 'u1' });
     expect(received[2]).not.toHaveProperty('assignedTo');
   });
@@ -88,15 +106,15 @@ describe('GET /activity/stream', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  it('refuses a request without a signed-in user', () => {
+  it('refuses a request without a signed-in user', async () => {
     const res = response();
-    streamActivity(request(undefined), res);
+    await streamActivity(request(undefined), res);
     expect(res.status).toHaveBeenCalledWith(401);
-    streamActivity(request({ _id: 'x', anon: true }), res);
+    await streamActivity(request({ _id: 'x', anon: true }), res);
     expect(res.status).toHaveBeenLastCalledWith(401);
   });
 
-  it('streams what the user may see, keeps the connection alive and stops on close', () => {
+  it('streams what the user may see, keeps the connection alive and stops on close', async () => {
     let emit: (event: ActivityEvent) => void = () => {};
     const unsubscribe = jest.fn();
     const subscribe = (listener: (event: ActivityEvent) => void) => {
@@ -106,12 +124,14 @@ describe('GET /activity/stream', () => {
     const req = request({ _id: 'author' }, ['USER']);
     const res = response();
 
-    streamActivity(req, res, { heartbeatMs: 1000, subscribe });
+    const runReader = { refresh: jest.fn(async () => undefined), mayRead: jest.fn(() => true) };
+    await streamActivity(req, res, { heartbeatMs: 1000, subscribe, runReader });
+    expect(runReader.refresh).toHaveBeenCalledWith({ reload: false });
     expect(res.headers['Content-Type']).toBe('text/event-stream');
     expect(res.written[0]).toBe('retry: 5000\n\n');
     expect(res.written[1]).toMatch(/^event: hello\n/);
 
-    emit({ type: 'run.started', instanceId: 'r1', workflowId: 'core.Job@1.0.0', at: 'now' });
+    emit({ type: 'run.started', instanceId: 'r1', workflowId: 'core.Job@1.0.0', at: 'now', startedBy: 'author', client: 'client-a' });
     emit(ticketEvent({ createdBy: 'someone-else', assignedTo: undefined }));
     emit(ticketEvent());
     expect(res.written.slice(2).map((frame: string) => frame.split('\n')[0])).toEqual(['event: run.started', 'event: ticket.changed']);

@@ -18,7 +18,8 @@ import Redis from 'ioredis';
 import { isArray } from 'lodash';
 import moment from 'moment';
 import amq from '../../../../amq';
-import { announceRunFinished, announceRunStarted } from '../../activity';
+import { announceRunFinished, announceRunStarted, type ActivityRunFacts } from '../../activity';
+import { runFactsOf } from '../../activity/runFacts';
 
 /** Engine statuses that end a run as failed: Terminated (3) and DeadLettered (4). */
 const ENGINE_FAILED_STATUSES = new Set([3, 4]);
@@ -65,10 +66,12 @@ import {
 } from '../definitions/UserWorkflowDefinitions';
 import {
   isRetiredWorkflowEntry,
+  isUserOwnedWorkflowEntry,
   workflowBuildTier,
   type IUserOwnedWorkflowFields,
 } from '../definitions/userWorkflowEntry';
-import { assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
+import { assertUserWorkflowClientEnabled, assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
+import { isUserWorkflowNamespace, userNamespaceReservedMessage } from '../definitions/reservedUserNamespace';
 import {
   WorkflowInstanceLifecycleRecorder,
   type ISalvageRecordInput,
@@ -370,8 +373,12 @@ export class WorkflowRunner {
    * Bounded by concurrency (not by the size of the `workflows` collection), so a
    * signal/crash handler can record a reason for each in O(running), not O(all).
    * Populated on start, cleared when the instance reaches a terminal state.
+   *
+   * `run` is who started the run and its client, read from the stamped start
+   * data, so that every activity event about it can be checked against the
+   * run rule; the dead-letter listener has nothing else at hand.
    */
-  private readonly inFlightInstances: Map<string, { workflowId: string; startedAt: Date }> = new Map();
+  private readonly inFlightInstances: Map<string, { workflowId: string; startedAt: Date; run: ActivityRunFacts }> = new Map();
 
   /** Process-level handlers installed for the fatal paths; removed by stop(). */
   private fatalErrorHandlers: {
@@ -732,6 +739,12 @@ export class WorkflowRunner {
    * Register workflow
    */
   public registerWorkflow(workflow: IWorkflow): void {
+    // The user namespace belongs to the definition store: an entry there that
+    // did not come from it is never registered.
+    if (isUserWorkflowNamespace(workflow?.nameSpace) && !isUserOwnedWorkflowEntry(workflow as any)) {
+      logger.warn(`Not registering ${workflow.nameSpace}.${workflow.name}@${workflow.version}: ${userNamespaceReservedMessage(workflow.nameSpace)}`);
+      return;
+    }
     try {
       if (!this.validateWorkflow(workflow)) {
         throw new Error('Invalid workflow');
@@ -1319,7 +1332,7 @@ export class WorkflowRunner {
             // the map grew for the process lifetime and every deploy re-labelled
             // long-finished runs. trackInFlightInstance now also schedules the
             // terminal sweep, which prunes either kind.
-            this.trackInFlightInstance(startResult, id);
+            this.trackInFlightInstance(startResult, id, runFactsOf({ data: runData, tenantId }));
           }
           return startResult;
         },
@@ -1467,6 +1480,8 @@ export class WorkflowRunner {
     tdata[RUN_ORIGIN_KEY] = resolveRunOrigin(origin, { context, data });
     // A user-owned definition runs as a user, in its own client.
     assertUserWorkflowRunIdentity(workflow, tdata.__identity);
+    // ...and only while its client has user-owned workflows turned on (WP-62).
+    await assertUserWorkflowClientEnabled(workflow);
     // Whether this is a shared run, whose authority bounds it, and which secret
     // markers the starter passed (from their payload, before any default the
     // definition adds). Written by the server only; see RunAuthority.ts.
@@ -1486,7 +1501,7 @@ export class WorkflowRunner {
     // Ensure the per-instance log manager is finalized when the run ends —
     // including failures (the in-graph FinalizeStepBody only covers success) —
     // and that the in-flight entry is dropped as soon as the run is terminal.
-    this.trackInFlightInstance(instanceId, engineId);
+    this.trackInFlightInstance(instanceId, engineId, runFactsOf({ data: tdata, tenantId }));
 
     return instanceId;
   }
@@ -1542,7 +1557,7 @@ export class WorkflowRunner {
           this.yamlFinalizeWatch.delete(instanceId);
           const tracked = this.inFlightInstances.get(instanceId);
           this.inFlightInstances.delete(instanceId);
-          void this.announceFinished(instanceId, tracked?.workflowId);
+          void this.announceFinished(instanceId, tracked);
           // A terminated publish-path run that reported a worktree gets a salvage
           // record, so its work is recoverable instead of silently discarded.
           try {
@@ -1562,30 +1577,46 @@ export class WorkflowRunner {
   // ============================================
 
   /**
-   * Remember that this process is running an engine instance, so a signal or a
-   * fatal error can record a reason for it. O(1); bounded by concurrency.
-   *
-   * Also schedules the terminal sweep for the id, so a run that COMPLETES is
-   * removed from the registry promptly instead of lingering until the process
-   * exits. That was the gap that let a deploy rewrite finished runs as SHUTDOWN.
+   * Tell live-activity listeners how a run ended (never throws). The starter
+   * and client come from the tracked record when this process started the
+   * run, else from the persisted instance. `status` overrides the persisted
+   * one (the dead-letter listener runs before the engine persists it).
    */
-  /** Tell live-activity listeners how a run ended (never throws). */
-  private async announceFinished(instanceId: string, workflowId?: string): Promise<void> {
+  private async announceFinished(
+    instanceId: string,
+    tracked?: { workflowId?: string; run?: ActivityRunFacts },
+    status?: 'complete' | 'failed',
+  ): Promise<void> {
     try {
       const instance = this.persistence ? await this.persistence.getWorkflowInstance(instanceId) : null;
       const failed = ENGINE_FAILED_STATUSES.has(instance?.status);
-      announceRunFinished(instanceId, workflowId ?? instance?.workflowDefinitionId ?? '', failed ? 'failed' : 'complete');
+      const run = tracked?.run?.client ? tracked.run : runFactsOf(instance);
+      announceRunFinished(
+        instanceId,
+        tracked?.workflowId ?? instance?.workflowDefinitionId ?? '',
+        status ?? (failed ? 'failed' : 'complete'),
+        run,
+      );
     } catch {
       /* activity is a side channel */
     }
   }
 
-  private trackInFlightInstance(instanceId: string, workflowId: string): void {
+  /**
+   * Remember that this process is running an engine instance, so a signal or a
+   * fatal error can record a reason for it. O(1); bounded by concurrency.
+   * `run` (its starter and client) goes on every activity event about it.
+   *
+   * Also schedules the terminal sweep for the id, so a run that COMPLETES is
+   * removed from the registry promptly instead of lingering until the process
+   * exits. That was the gap that let a deploy rewrite finished runs as SHUTDOWN.
+   */
+  private trackInFlightInstance(instanceId: string, workflowId: string, run: ActivityRunFacts): void {
     if (!instanceId) return;
     try {
-      this.inFlightInstances.set(instanceId, { workflowId, startedAt: new Date() });
+      this.inFlightInstances.set(instanceId, { workflowId, startedAt: new Date(), run });
       this.scheduleYamlFinalize(instanceId);
-      announceRunStarted(instanceId, workflowId);
+      announceRunStarted(instanceId, workflowId, run);
     } catch {
       /* bookkeeping must never break a workflow start */
     }
@@ -1688,7 +1719,13 @@ export class WorkflowRunner {
 
           const tracked = this.inFlightInstances.get(instanceId);
           this.inFlightInstances.delete(instanceId);
-          announceRunFinished(instanceId, tracked?.workflowId ?? '', 'failed');
+          if (tracked) {
+            announceRunFinished(instanceId, tracked.workflowId, 'failed', tracked.run);
+          } else {
+            // Not started by this process: who started it and its client are
+            // on the persisted instance.
+            void this.announceFinished(instanceId, undefined, 'failed');
+          }
           const { code, message } = classifyDeadLetterReason(event.reason, event.errorMessage);
 
           void this.terminationRecorder
@@ -1939,6 +1976,10 @@ export class WorkflowRunner {
       for (const nsDir of namespaceDirs) {
         const nameSpace = nsDir.name;
         const nsPath = path.join(catalogRoot, nameSpace);
+        if (isUserWorkflowNamespace(nameSpace)) {
+          logger.warn(`Catalog folder ${nsPath} is skipped: ${userNamespaceReservedMessage(nameSpace)}`);
+          continue;
+        }
 
         // Level 2: workflow name directories
         const nameDirs = fs.readdirSync(nsPath, { withFileTypes: true })

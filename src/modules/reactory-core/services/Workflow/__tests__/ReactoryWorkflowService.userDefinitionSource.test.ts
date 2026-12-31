@@ -43,7 +43,8 @@ const entry: any = {
 const serviceWith = (definitions: any) => {
   const context: any = { user: OWNER, partner: CLIENT, log: jest.fn(), colors: { green: (t: string) => t } };
   context.getService = (id: string) => (id === WORKFLOW_ACCESS_SERVICE_ID
-    ? new WorkflowAccessService({ platformDefault: 'legacy-open', findTeamIds: async () => [], findBusinessUnits: async () => [] }, context)
+    // User-owned workflows are on in this client (WP-62).
+    ? new WorkflowAccessService({ platformDefault: 'legacy-open', findTeamIds: async () => [], findBusinessUnits: async () => [], isUserWorkflowsEnabled: async () => true }, context)
     : undefined);
   const service = new ReactoryWorkflowService({}, context);
   (service as any).workflowRunner = {

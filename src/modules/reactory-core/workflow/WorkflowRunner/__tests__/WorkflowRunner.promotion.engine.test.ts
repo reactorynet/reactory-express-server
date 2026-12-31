@@ -63,6 +63,12 @@ import { MongoScheduleStore } from '../../Scheduler/MongoScheduleStore';
 import { resetScheduleOwnerLookups, setScheduleOwnerLookups } from '../../Scheduler/scheduleOwner';
 import { createClock, FakeFileScheduleStore } from '../../Scheduler/__tests__/support/fakes';
 import { createInMemorySchedulerLockModel, createInMemoryWorkflowScheduleModel } from '../../Scheduler/__tests__/support/inMemoryScheduleModels';
+import { setUserWorkflowsSwitchLookup } from '../../definitions/userWorkflowsSwitch';
+
+// User-owned workflows are on in every client of this suite (WP-62); the
+// switch has its own tests in definitions/__tests__/userWorkflowsSwitch.test.ts.
+beforeAll(() => setUserWorkflowsSwitchLookup(async () => true));
+afterAll(() => setUserWorkflowsSwitchLookup(null));
 
 jest.setTimeout(60000);
 

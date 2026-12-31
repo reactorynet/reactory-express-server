@@ -38,6 +38,7 @@ import { keepTerminatedByStep } from './TerminatedByStep';
 import { resolveStepSecrets } from './StepSecretResolution';
 import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
 import { SecretRedactor, StepSecretValues } from '../secrets/StepSecrets';
+import { createBoundedRegexTester } from '../policy/BoundedRegex';
 import type { WorkflowTrustTier } from '../types/StepTrust';
 import { StepCreationParams } from '../types/WorkflowDefinition';
 import { StepControlDirective, StepExecutionResult } from '../steps/interfaces/IYamlStep';
@@ -46,7 +47,7 @@ import {
   computeRetryDelay,
   describeRetryPolicy,
   hasAttemptsLeft,
-  isRetryableError,
+  evaluateRetryFilter,
   resolveRetryPolicy,
   RetryPolicyInput,
 } from './RetryPolicy';
@@ -506,7 +507,10 @@ export class YamlStepBody extends StepBody {
    * final throw runs the compensation instead.
    *
    * A failure is final when the attempt budget is spent or when `retryOnErrors`
-   * rules the error out.
+   * rules the error out. In a restricted definition (the tier bound into this
+   * step) the `retryOnErrors` patterns are tested under the bounds of
+   * `policy/BoundedRegex.ts`; when one is reached the filter cannot be
+   * evaluated, and the failure is final and says so.
    *
    * The caller passes a message that is already redacted, and the redacting
    * logger: the message is logged, persisted in the pointer (`__retry.lastError`)
@@ -523,7 +527,9 @@ export class YamlStepBody extends StepBody {
     const persisted = ((context as any).persistenceData || {}) as Record<string, any>;
     const previous = persisted.__retry && typeof persisted.__retry.attempt === 'number' ? persisted.__retry.attempt : 0;
     const attempt = previous + 1;
-    const retryable = isRetryableError(policy, message);
+    const tester = this.tier === 'restricted' ? createBoundedRegexTester() : undefined;
+    const filter = evaluateRetryFilter(policy, message, tester);
+    const retryable = filter.retryable;
     const label = `Step "${def.id}" (${def.type}) attempt ${attempt} of ${policy.maxAttempts}`;
 
     if (retryable && hasAttemptsLeft(policy, attempt)) {
@@ -536,7 +542,9 @@ export class YamlStepBody extends StepBody {
       });
     }
 
-    const why = !retryable
+    const why = filter.unevaluated
+      ? `not retried: the retryOnErrors filter could not be evaluated within its limits (${filter.unevaluated})`
+      : !retryable
       ? `not retried: the error matches none of retryOnErrors [${policy.retryOnErrors.join(', ')}]`
       : policy.maxAttempts <= 1
         ? 'no retries configured'

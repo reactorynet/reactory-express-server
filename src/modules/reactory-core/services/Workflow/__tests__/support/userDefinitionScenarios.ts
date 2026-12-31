@@ -215,9 +215,15 @@ export function describeUserDefinitions(title: string, harness: IUserDefinitionM
           expect(missing).toBeInstanceOf(RecordNotFoundError);
           expect((missing as Error).message).toBe(`Workflow definition ${ns}.NoSuchWorkflow not found`);
         }
-        // Nothing was changed, and nothing was audited for them.
+        // Nothing was changed. The only events written for them are refusals
+        // (WP-62): one per refused operation on the workflow that exists, none
+        // for the unknown name, and none at all across clients, so the log
+        // never tells an unknown workflow from a hidden one.
         expect(JSON.stringify(await harness.all())).toBe(before);
-        expect(world.auditEvents().filter((event) => event.actorId === caller._id)).toEqual([]);
+        const theirs = world.auditEvents().filter((event) => event.actorId === caller._id);
+        expect(theirs.every((event) => event.action === 'workflow_access.denied')).toBe(true);
+        expect(theirs.every((event) => event.resourceId === `${ns}.Greeter`)).toBe(true);
+        expect(theirs).toHaveLength(clientName === 'clientA' ? everyOperation(service, ns, 'Greeter').length : 0);
 
         // Every read of the registry hides it as well.
         expect((await service.getWorkflows({ scope: 'ALL' } as any, { page: 1, limit: 100 })).workflows

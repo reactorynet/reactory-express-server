@@ -150,6 +150,16 @@ describe('ReactoryAuditService', () => {
     expect(systemRow.clientKey).toBeNull();
   });
 
+  it('lets a system event name the client it belongs to, but never overrides a request\'s own (WP-62)', async () => {
+    mockRepo.create.mockImplementation((v: any) => v);
+    mockRepo.save.mockImplementation(async (v: any) => v);
+    const systemRow: any = await service.logAuditEvent({ action: 'x', source: 's', clientKey: 'tenant-b' } as any);
+    expect(systemRow.clientKey).toBe('tenant-b');
+    const tenantService = new ReactoryAuditService({}, { ...mockContext, partner: { _id: 'p1', key: 'tenant-a' } });
+    const tenantRow: any = await tenantService.logAuditEvent({ action: 'x', source: 's', clientKey: 'tenant-b' } as any);
+    expect(tenantRow.clientKey).toBe('tenant-a');
+  });
+
   it('scopes purge and reads to the request tenant when there is one', async () => {
     const tenantRepo = { delete: jest.fn().mockResolvedValue({ affected: 2 }), find: jest.fn().mockResolvedValue([]) };
     const tenancy = require('@reactory/server-core/database/tenant/TenantRepository');

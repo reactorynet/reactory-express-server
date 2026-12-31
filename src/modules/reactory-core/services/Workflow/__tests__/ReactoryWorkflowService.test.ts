@@ -1501,6 +1501,15 @@ describe('ReactoryWorkflowService', () => {
     });
 
     describe('deleteWorkflowHistory', () => {
+      // History is deleted only for a run that can be read and that the caller
+      // may control: each id reads as a run of the caller's client.
+      beforeEach(() => {
+        mockLifecycleManager.getWorkflowHistoryById.mockImplementation(async (id: string) => ({
+          id, workflowDefinitionId: 'core.Sample@1.0.0', tenantId: 'test-client',
+          data: { __identity: { userId: 'another-user', partnerKey: 'test-client' } },
+        }));
+      });
+
       it('should delete a single workflow history item successfully', async () => {
         mockLifecycleManager.deleteWorkflowHistory.mockResolvedValue({
           success: true,
@@ -1545,6 +1554,15 @@ describe('ReactoryWorkflowService', () => {
     });
 
     describe('deleteWorkflowHistoryBatch', () => {
+      // History is deleted only for a run that can be read and that the caller
+      // may control: each id reads as a run of the caller's client.
+      beforeEach(() => {
+        mockLifecycleManager.getWorkflowHistoryById.mockImplementation(async (id: string) => ({
+          id, workflowDefinitionId: 'core.Sample@1.0.0', tenantId: 'test-client',
+          data: { __identity: { userId: 'another-user', partnerKey: 'test-client' } },
+        }));
+      });
+
       it('should delete multiple workflow history items successfully', async () => {
         mockLifecycleManager.deleteWorkflowHistoryBatch.mockResolvedValue({
           success: true,
@@ -1600,7 +1618,8 @@ describe('ReactoryWorkflowService', () => {
 
         expect(result.success).toBe(true);
         expect(result.data?.deletedCount).toBe(100);
-        expect(mockLifecycleManager.clearWorkflowHistory).toHaveBeenCalledWith('core.CleanCacheWorkflow@1.0.0');
+        // Only the runs in the caller's list scope are cleared.
+        expect(mockLifecycleManager.clearWorkflowHistory).toHaveBeenCalledWith('core.CleanCacheWorkflow@1.0.0', { scope: { tenantId: 'test-client' } });
       });
 
       it('should handle empty results when no history exists', async () => {

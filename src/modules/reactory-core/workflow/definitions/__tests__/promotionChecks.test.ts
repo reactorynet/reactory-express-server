@@ -18,6 +18,7 @@ import { USER_WORKFLOW_PROBLEM_CODES } from '../userWorkflowValidation';
 import { YamlStepRegistry } from '../../YamlFlow/steps/registry/YamlStepRegistry';
 import { STEP_NOT_ALLOWED_CODE } from '../../YamlFlow/validators/StepTrustValidator';
 import { EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_CODE } from '../../YamlFlow/validators/ExpressionSafetyValidator';
+import { RESTRICTED_REGEX_MAX_PATTERN_LENGTH } from '../../YamlFlow/policy/RestrictedLimits';
 
 const CORE = path.resolve(__dirname, '../../..');
 const YAMLFLOW = path.join(CORE, 'workflow/YamlFlow');
@@ -185,6 +186,20 @@ steps:
       message: hi
 `;
     expect(codes(yaml, 'trusted', 1)).toEqual([DRAFT_PROBLEM_CODES.TOO_MANY_STEPS]);
+  });
+
+  it('does not lift an over-long retryOnErrors pattern (WP-36)', () => {
+    const yaml = `steps:
+  - id: one
+    type: cli_command
+    config:
+      command: echo
+    retryPolicy:
+      maxAttempts: 2
+      retryOnErrors:
+        - '/${'a'.repeat(RESTRICTED_REGEX_MAX_PATTERN_LENGTH + 1)}/'
+`;
+    expect(codes(yaml, 'trusted')).toEqual([DRAFT_PROBLEM_CODES.RETRY_PATTERN_TOO_LONG]);
   });
 });
 

@@ -32,6 +32,9 @@ import {
   SECRET_REFERENCE_OWNER_ONLY_CODE,
 } from '../YamlFlow/validators/SharedRunSecretValidator';
 import { WAIT_EVENT_TIMEOUT_CODE } from '../YamlFlow/validators/WaitEventTimeoutContract';
+import { RETRY_PATTERN_TOO_LONG_CODE } from '../YamlFlow/validators/RetryPatternValidator';
+import { USER_WORKFLOWS_NOT_ENABLED_CODE } from './userWorkflowsSwitch';
+import { USER_NAMESPACE_RESERVED_CODE } from './reservedUserNamespace';
 import {
   INVOKE_TARGET_OWNER_ONLY_CODE,
   SHARED_RUN_START_MARK_IN_DEFINITION_CODE,
@@ -75,6 +78,12 @@ export const NEVER_LIFTED_BY_PROMOTION: readonly string[] = Object.freeze([
   'NOT_A_WORKFLOW',
   'USER_WORKFLOW_TOO_MANY_STEPS',
   PROMOTION_FINDING_CODES.SOURCE_TOO_LARGE,
+  // A bound on retry patterns (WP-36): a limit on what an author may write, kept after promotion.
+  RETRY_PATTERN_TOO_LONG_CODE,
+  // Refusals before any check (WP-62): the client's switch is off, or a
+  // platform save path named a user namespace.
+  USER_WORKFLOWS_NOT_ENABLED_CODE,
+  USER_NAMESPACE_RESERVED_CODE,
   // This package.
   PROMOTION_FINDING_CODES.PROMOTION_FIELD_IN_DEFINITION,
   PROMOTION_FINDING_CODES.STEP_TYPE_UNKNOWN,

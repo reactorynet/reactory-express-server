@@ -18,6 +18,11 @@
  * whose literal target a shared run will not be allowed to start, when the
  * caller passes `invokeTargetStartsInSharedRuns`.
  *
+ * A `retryOnErrors` pattern (`/…/`) longer than a restricted run allows, on a
+ * step or on `metadata.retryPolicy`, is a problem: at run time it can never be
+ * evaluated, so the failure it filters would never be retried
+ * (`YamlFlow/validators/RetryPatternValidator.ts`).
+ *
  * A draft that names `startFromSharedRuns` (an operator's mark for platform
  * workflows, `YamlFlow/policy/SharedRunStartPolicy.ts`) has a problem: no
  * user-owned definition may carry it. So does a draft that names a promotion
@@ -45,6 +50,7 @@ import {
   invokeTargetOwnerOnlyMessage,
   sharedRunStartMarkPaths,
 } from '../YamlFlow/policy/SharedRunStartPolicy';
+import { RETRY_PATTERN_TOO_LONG_CODE, findOverlongRetryPatterns } from '../YamlFlow/validators/RetryPatternValidator';
 import type { IWorkflowSecretRequirement } from '../../models/WorkflowDefinition';
 import { PROMOTION_FINDING_CODES, promotionFieldPaths } from './promotionChecks';
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
@@ -62,6 +68,7 @@ export const DRAFT_PROBLEM_CODES = {
   TOO_MANY_STEPS: 'USER_WORKFLOW_TOO_MANY_STEPS',
   SHARED_RUN_START_MARK_IN_DEFINITION: SHARED_RUN_START_MARK_IN_DEFINITION_CODE,
   PROMOTION_FIELD_IN_DEFINITION: PROMOTION_FINDING_CODES.PROMOTION_FIELD_IN_DEFINITION,
+  RETRY_PATTERN_TOO_LONG: RETRY_PATTERN_TOO_LONG_CODE,
 } as const;
 
 /** The version a draft is stamped with for checking when nothing is published yet. */
@@ -231,6 +238,13 @@ export function checkWorkflowDraft(input: IDraftCheckInput): IDraftCheckResult {
     message: `${path}: the trust tier and promotion of a workflow you own are set only by a workflow administrator's ` +
       'promotion, never in the definition',
     path,
+  }));
+
+  findOverlongRetryPatterns(data).forEach((finding) => problems.push({
+    code: DRAFT_PROBLEM_CODES.RETRY_PATTERN_TOO_LONG,
+    message: finding.message,
+    path: finding.path,
+    ...(finding.stepId ? { stepId: finding.stepId } : {}),
   }));
 
   if (input.maxSteps !== undefined && input.maxSteps !== null && stepCount > input.maxSteps) {

@@ -1239,7 +1239,16 @@ export class WorkflowLifecycleManager extends EventEmitter {
    */
   public async clearWorkflowHistory(
     workflowDefinitionId: string,
-    options: { batchSize?: number; maxBatches?: number } = {},
+    options: {
+      batchSize?: number;
+      maxBatches?: number;
+      /**
+       * Only runs in this list scope (the caller's client, and their own runs
+       * unless they see all of it), applied in the query. Absent: every run of
+       * the definition, for system callers.
+       */
+      scope?: IInstanceListScope | null;
+    } = {},
   ): Promise<{
     success: boolean;
     deletedCount: number;
@@ -1271,13 +1280,16 @@ export class WorkflowLifecycleManager extends EventEmitter {
       for (let batch = 0; batch < maxBatches; batch += 1) {
         // Always page from 0: the previous batch was deleted, so the next window
         // slides up. Rows held back for salvage are skipped by id, not by paging.
-        const { instances } = await this.persistence.queryWorkflowInstances({
+        const query = {
           workflowDefinitionId,
           take: batchSize,
           skip: 0,
-          sortField: 'createTime',
-          sortOrder: 'asc',
-        });
+          sortField: 'createTime' as const,
+          sortOrder: 'asc' as const,
+        };
+        const { instances } = options.scope !== undefined
+          ? await queryInstancesInScope(this.persistence, query as any, options.scope)
+          : await this.persistence.queryWorkflowInstances(query as any);
 
         if (!instances || instances.length === 0) {
           hasMore = false;

@@ -34,6 +34,11 @@
  *   maxDelay         Upper bound for any computed delay, ms. Default 30000.
  *   retryOnErrors    Optional list of substrings or /regex/ patterns. When given, a
  *                    failure whose message matches none of them is NOT retried.
+ *                    In a restricted definition a /regex/ entry is tested under the
+ *                    bounds of policy/BoundedRegex.ts (pattern length, input length,
+ *                    a time limit per test, a budget per evaluation), as a
+ *                    `validation` step's patterns are. When a bound is reached the
+ *                    filter cannot be evaluated and the failure is final.
  *
  *   Precedence: step.retryPolicy → workflow metadata.retryPolicy → defaults. Fields
  *   merge, so a step may override only `maxAttempts` and keep the workflow backoff.
@@ -55,6 +60,8 @@
  *   pollIntervalMs (10 s by default). The effective delay is therefore at least the
  *   computed delay, rounded up to the next poll.
  */
+
+import { RegexBoundError, type RegexTester } from '../policy/BoundedRegex';
 
 export type BackoffStrategy = 'fixed' | 'linear' | 'exponential';
 
@@ -106,6 +113,13 @@ function asPolicy(value: unknown): RetryPolicyInput | undefined {
     }
   }
   return typeof value === 'object' ? (value as RetryPolicyInput) : undefined;
+}
+
+/** The `retryOnErrors` entries a policy value names, as `resolveRetryPolicy` reads them. */
+export function retryOnErrorsOf(value: unknown): string[] {
+  const policy = asPolicy(value);
+  const entries = Array.isArray(policy?.retryOnErrors) ? policy!.retryOnErrors : [];
+  return entries.filter((p) => typeof p === 'string' && p.trim() !== '');
 }
 
 /**
@@ -169,30 +183,87 @@ export function computeRetryDelay(policy: ResolvedRetryPolicy, retryNumber: numb
   return Math.max(MIN_DELAY_MS, Math.min(policy.maxDelay, Math.round(delay)));
 }
 
-/** Compile one retryOnErrors entry. "/x/i" is a regex; anything else is a case-insensitive substring. */
-function matcher(pattern: string): (message: string) => boolean {
-  const re = pattern.match(/^\/(.+)\/([a-z]*)$/);
+/**
+ * A `retryOnErrors` entry written as `/source/flags`, split into its parts.
+ * Null for a plain-text entry.
+ */
+export function parseRetryPattern(entry: string): { source: string; flags: string } | null {
+  const re = String(entry).match(/^\/(.+)\/([a-z]*)$/);
+  return re ? { source: re[1], flags: re[2] } : null;
+}
+
+/**
+ * Compile one retryOnErrors entry. "/x/i" is a regex; anything else is a
+ * case-insensitive substring. An invalid regex is matched literally.
+ *
+ * With a `tester` (restricted definitions) a regex is tested through it, and a
+ * `RegexBoundError` it throws is passed on to the caller.
+ */
+function matcher(pattern: string, tester?: RegexTester): (message: string) => boolean {
+  const needle = pattern.toLowerCase();
+  const literal = (m: string) => m.toLowerCase().includes(needle);
+  const re = parseRetryPattern(pattern);
+  if (re && tester) {
+    return (m) => {
+      try {
+        return tester.test(re.source, m, re.flags);
+      } catch (error) {
+        if (error instanceof RegexBoundError) throw error;
+        // An invalid pattern or flags: matched literally, as below.
+        return literal(m);
+      }
+    };
+  }
   if (re) {
     try {
-      const compiled = new RegExp(re[1], re[2]);
+      const compiled = new RegExp(re.source, re.flags);
       return (m) => compiled.test(m);
     } catch {
       /* an invalid regex is matched literally */
     }
   }
-  const needle = pattern.toLowerCase();
-  return (m) => m.toLowerCase().includes(needle);
+  return literal;
 }
 
 /**
  * Should a failure with this message be retried under this policy?
  * Only answers the "which errors" question. The attempt budget is checked by
  * `hasAttemptsLeft`.
+ *
+ * Without `tester`, regex entries run on native RegExp, as trusted definitions
+ * always have. With one, they run through it, and a bound it reaches is thrown
+ * as `RegexBoundError`; `evaluateRetryFilter` turns that into an answer.
  */
-export function isRetryableError(policy: ResolvedRetryPolicy, message: string): boolean {
+export function isRetryableError(policy: ResolvedRetryPolicy, message: string, tester?: RegexTester): boolean {
   if (policy.retryOnErrors.length === 0) return true;
   const text = String(message || '');
-  return policy.retryOnErrors.some((p) => matcher(p)(text));
+  return policy.retryOnErrors.some((p) => matcher(p, tester)(text));
+}
+
+/** The answer of the retry filter for one failure. */
+export interface RetryFilterResult {
+  retryable: boolean;
+  /**
+   * Set when the filter could not be evaluated within its limits (restricted
+   * definitions only): why, without the failure message. The failure is then
+   * not retried.
+   */
+  unevaluated?: string;
+}
+
+/**
+ * `isRetryableError` for the step body: never throws. A filter that cannot be
+ * evaluated within its limits answers "do not retry", with the reason.
+ */
+export function evaluateRetryFilter(policy: ResolvedRetryPolicy, message: string, tester?: RegexTester): RetryFilterResult {
+  try {
+    return { retryable: isRetryableError(policy, message, tester) };
+  } catch (error) {
+    return {
+      retryable: false,
+      unevaluated: error instanceof RegexBoundError ? error.message : 'the filter failed',
+    };
+  }
 }
 
 /** `attempt` is 1-based: the attempt that just failed. */

@@ -29,6 +29,7 @@
  * scheduler's entries.
  */
 import type { IWorkflowScheduleAccessResource } from '@reactory/server-modules/reactory-core/workflow/access/types';
+import { USER_WORKFLOW_NAMESPACE_PREFIX } from '@reactory/server-modules/reactory-core/workflow/definitions/userWorkflowEntry';
 import { findStartTarget, selectWorkflowByName, type IRegisteredWorkflowEntry } from './workflowAccess';
 
 /** Settings returned only to callers the schedule rule allows. */
@@ -66,7 +67,20 @@ export function scheduleAccessResource(entry: any): IWorkflowScheduleAccessResou
     ...(id ? { id } : {}),
     ownerId: text(holder.ownerId) ?? text(config.ownerId),
     clientId: text(holder.clientId) ?? text(holder.clientKey) ?? text(config.clientId),
+    ...(schedulesUserOwnedWorkflow(config) ? { userOwnedWorkflow: true } : {}),
   };
+}
+
+/**
+ * Whether a schedule starts a user-owned workflow: its workflow sits in a
+ * user namespace (`user-<ownerId>`, which only the definition store assigns).
+ * The per-client switch for user-owned workflows then covers the schedule too.
+ */
+export function schedulesUserOwnedWorkflow(entry: any): boolean {
+  const workflow = scheduleConfigOf(entry)?.workflow;
+  if (!workflow || typeof workflow !== 'object') return false;
+  const nameSpace = text(workflow.nameSpace) ?? text(workflow.id)?.split('.')[0] ?? null;
+  return !!nameSpace && nameSpace.startsWith(USER_WORKFLOW_NAMESPACE_PREFIX);
 }
 
 /** The workflow id a schedule starts, as the scheduler hands it to the runner. */
