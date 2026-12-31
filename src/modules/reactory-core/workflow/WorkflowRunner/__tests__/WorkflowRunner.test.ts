@@ -791,6 +791,87 @@ describe('WorkflowRunner', () => {
       await workflowRunner.initialize();
       expect(process.listenerCount('unhandledRejection')).toBeLessThanOrEqual(before);
     });
+
+    // WP-36: every activity event about a run carries who started it and its
+    // client, so the stream can check it against the run rule. The fields are
+    // removed before an event leaves the server (activity/index.ts).
+    describe('activity events carry the run\'s starter and client', () => {
+      const amq = require('../../../../../amq');
+      const STARTER = { _id: 'a00000000000000000000001', email: 'alice@example.test' };
+      const CLIENT = { _id: 'ca0000000000000000000000', key: 'client-a' };
+      const context: any = { user: STARTER, partner: CLIENT };
+      const facts = { startedBy: STARTER._id, startedByEmail: STARTER.email, client: CLIENT.key };
+
+      const raised = (eventId: string, instanceId: string) => (amq.raiseWorkFlowEvent as jest.Mock).mock.calls
+        .filter(([id, payload]: [string, any]) => id === eventId && payload?.instanceId === instanceId)
+        .map(([, payload]: [string, any]) => payload);
+
+      const startStamped = async (instanceId: string): Promise<void> => {
+        mockHost.startWorkflow.mockResolvedValue(instanceId);
+        await workflowRunner.startWorkflow('ai.ProcessAITicket@1.4.8', '1.4.8', { ticketRef: 'T-1' }, context);
+        // The engine persists what it was given: the stamped data and the tenant.
+        const [, , data, tenantId] = (mockHost.startWorkflow as jest.Mock).mock.calls.slice(-1)[0];
+        seedInstance(instanceId, { status: 1, data, tenantId });
+      };
+
+      beforeEach(() => (amq.raiseWorkFlowEvent as jest.Mock).mockClear());
+
+      it('on start, from the stamped start data', async () => {
+        await startStamped('inst-activity-start');
+        expect(raised('activity.run.started', 'inst-activity-start')).toEqual([
+          expect.objectContaining({ type: 'run.started', workflowId: 'ai.ProcessAITicket@1.4.8', ...facts }),
+        ]);
+      });
+
+      it('when the finalize sweep sees a run this process started finish', async () => {
+        await startStamped('inst-activity-sweep');
+        fakePersistence.store.get('inst-activity-sweep').status = 2;
+        await (workflowRunner as any).sweepYamlFinalize();
+        await awaitFlush();
+        expect(raised('activity.run.finished', 'inst-activity-sweep')).toEqual([
+          expect.objectContaining({ status: 'complete', ...facts }),
+        ]);
+      });
+
+      it('when the finalize sweep has only the persisted instance', async () => {
+        seedInstance('inst-activity-persisted', {
+          status: 3,
+          tenantId: CLIENT.key,
+          data: { __identity: { userId: STARTER._id, userEmail: STARTER.email, partnerKey: CLIENT.key } },
+        });
+        (workflowRunner as any).yamlFinalizeWatch.add('inst-activity-persisted');
+        await (workflowRunner as any).sweepYamlFinalize();
+        await awaitFlush();
+        expect(raised('activity.run.finished', 'inst-activity-persisted')).toEqual([
+          expect.objectContaining({ status: 'failed', ...facts }),
+        ]);
+      });
+
+      it('when the engine dead-letters a run, from the tracked record', async () => {
+        await startStamped('inst-activity-dead');
+        // The engine emits before it persists anything about the dead letter.
+        fakePersistence.store.delete('inst-activity-dead');
+        lifecycleHandlers[0]({ event: 'workflow.dead-lettered', workflowId: 'inst-activity-dead', reason: 'retries-exhausted' });
+        expect(raised('activity.run.finished', 'inst-activity-dead')).toEqual([
+          expect.objectContaining({ status: 'failed', workflowId: 'ai.ProcessAITicket@1.4.8', ...facts }),
+        ]);
+      });
+
+      it('when the engine dead-letters a run another process started, from the persisted instance', async () => {
+        seedInstance('inst-activity-dead-elsewhere', {
+          status: 1,
+          tenantId: CLIENT.key,
+          data: { __identity: { userId: STARTER._id, userEmail: STARTER.email, partnerKey: CLIENT.key } },
+        });
+        lifecycleHandlers[0]({ event: 'workflow.dead-lettered', workflowId: 'inst-activity-dead-elsewhere', reason: 'retries-exhausted' });
+        await awaitFlush();
+        // Still running in the store (the engine persists the dead letter later),
+        // but the event says how the run ended.
+        expect(raised('activity.run.finished', 'inst-activity-dead-elsewhere')[0]).toEqual(
+          expect.objectContaining({ status: 'failed', ...facts }),
+        );
+      });
+    });
   });
 
   // ── B5: the env-gated retention timer must never compete with the scheduled

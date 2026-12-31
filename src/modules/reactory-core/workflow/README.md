@@ -362,8 +362,9 @@ Each built YAML definition has a tier, passed as the optional second argument of
 | `invoke_workflow` | Started through `core.ReactoryWorkflowService` as the run identity | Same |
 | `delay` | Any duration | At most `REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS` (default 30 days) |
 | `validation` patterns | `RegExp` | Length limits and a time bound per test and per step (`YamlFlow/policy/BoundedRegex.ts`) |
+| `retryOnErrors` patterns (`/…/` entries of a step's or `metadata.retryPolicy`) | `RegExp` | The same bounds, per failed attempt. A pattern that reaches a bound makes the failure final (no retry), and the final error says the retry filter could not be evaluated within its limits. Plain-text entries stay a case-insensitive substring test |
 
-The tier is bound when the engine class is built and is never read from instance data. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".
+The tier is bound when the engine class is built and is never read from instance data; the step body reads it (`YamlStepBody.tier`) to choose how `retryOnErrors` patterns are tested. A retry policy otherwise works in a restricted definition exactly as in a trusted one (`maxAttempts`, backoff, delays). Saving a user-owned draft reports a `retryOnErrors` pattern longer than a restricted run allows (`validators/RetryPatternValidator.ts`, code `USER_WORKFLOW_RETRY_PATTERN_TOO_LONG`), and such a draft cannot be published. `validators/StepTrustValidator.ts` (`findStepTrustViolations`) lists the steps a restricted definition may not contain, at any nesting depth, for use when a definition is saved. The limits and the client setting are documented in `docs/ENVIRONMENT_CONFIGURATION.md`, "Restricted Workflow Runs".
 
 #### Expressions in restricted workflows
 
@@ -1134,6 +1135,14 @@ The `user-` namespace belongs to the definition store (`definitions/reservedUser
 
 The migration note for operators, with the steps before deploying, the roles, settings, secret keys, audit events and how to find out why someone cannot see or start a workflow, is `docs/USER_WORKFLOWS_ROLLOUT.md`. Who may do what is stated cell by cell in the access matrix, `services/Workflow/__tests__/support/accessMatrixTable.ts`.
 ## Monitoring and Observability
+
+### Live activity stream
+
+`GET /activity/stream` (`routes/activity/Activity.ts`) sends signed-in users server-sent events as runs start and finish (`run.started`, `run.finished`) and as support tickets change (`activity/index.ts`). A run event carries the instance id, the engine workflow id, the time and, when finished, `complete` or `failed`.
+
+A run event reaches a viewer only if that viewer could read the run through the workflow service: the user who started it, workflow administrators (`ADMIN`, `WORKFLOW_ADMIN`) and operators (`WORKFLOW_OPERATOR`) of the client the run belongs to, and holders of a platform role. This is the run rule of `services/Workflow/runAccess.ts`, decided by `core.WorkflowAccessService` (`activity/runReader.ts`); a person a workflow is shared with, and its owner, do not receive other people's runs of it. The client is a hard boundary. The runner puts the run's starter and client on each event (`activity/runFacts.ts`, read from the stamped `data.__identity` as the service reads it); those fields are removed before the event is written. An event without a client, or one whose check fails, is sent to no one.
+
+The viewer is the access service's principal for the request. It is resolved before the first frame and again every minute while the stream is open, with the user reloaded, so a change of roles or memberships takes effect within a minute; a deleted user receives no further run events. Between refreshes each event costs one decision in memory per open stream.
 
 ### Metrics Collection
 
