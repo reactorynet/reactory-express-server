@@ -99,14 +99,16 @@ const ReactoryFileSchema: Schema<Reactory.Models.IReactoryFileModel> = new Schem
    * `FileAccessControl.fileAclGrantsUser` evaluates this record, for the GraphQL
    * read path AND for the served-asset path, so the two cannot disagree.
    *
-   * Both `usersIncluded` and the DTO's original `usersIndcluded` spelling are
-   * honoured when the ACL is evaluated.
+   * `usersIncluded` is the ONLY spelling: the DTO's original typo
+   * (`usersIndcluded`) was removed after a repo-wide search found no query,
+   * resolver or client selecting it and the collection held no document carrying
+   * it. A single spelling means the GraphQL field, the stored document and the
+   * ACL evaluation cannot drift apart.
    */
   permissions: [
     {
       roles: [String],
       usersIncluded: [{ type: ObjectId, ref: 'User' }],
-      usersIndcluded: [{ type: ObjectId, ref: 'User' }],
       usersExcluded: [{ type: ObjectId, ref: 'User' }],
       partnersIncluded: [{ type: ObjectId, ref: 'ReactoryClient' }],
       partnersExcluded: [{ type: ObjectId, ref: 'ReactoryClient' }],

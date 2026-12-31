@@ -30,7 +30,7 @@ entry says so, and a share is scoped to a single file.
 
 1. no ACL / empty ACL / null file → **no grant** (owner-only default)
 2. `usersIncluded` contains the caller → grant; a third user → no grant
-3. the DTO's original `usersIndcluded` spelling is honoured
+3. the removed misspelling `usersIndcluded` grants nothing (`usersIncluded` is the only spelling)
 4. `usersExcluded` wins over `usersIncluded`
 5. a role grant matches a role the caller holds, and not one they do not
 6. a `USER` role grant behaves like `public: true`

@@ -685,7 +685,6 @@ class ReactoryFile {
       const sharedWith = (file.permissions ?? [])
         .reduce((ids: string[], entry: any) => {
           (entry?.usersIncluded ?? []).forEach((id: any) => ids.push(String(id)));
-          (entry?.usersIndcluded ?? []).forEach((id: any) => ids.push(String(id)));
           return ids;
         }, []);
 

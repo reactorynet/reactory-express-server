@@ -88,10 +88,14 @@ describe('FileAccessControl — per-file ACL', () => {
       expect(fileAclGrantsUser(file, { userId: THIRD_ID, roles: ['USER'] })).toBe(false);
     });
 
-    it('honours the DTO spelling `usersIndcluded` as well', () => {
+    it('does NOT honour the removed misspelling `usersIndcluded`', () => {
+      // The GraphQL DTO shipped with `usersIndcluded`. No query, resolver or
+      // client ever selected it and the collection held no document carrying it,
+      // so it was removed and `usersIncluded` is the only spelling. A record that
+      // still carried the typo must grant nothing — revoking it silently would be
+      // worse than ignoring it.
       const file = { permissions: [{ usersIndcluded: [new ObjectId(OTHER_ID)] }] };
-      expect(fileAclGrantsUser(file, { userId: OTHER_ID })).toBe(true);
-      expect(fileAclGrantsUser(file, { userId: THIRD_ID })).toBe(false);
+      expect(fileAclGrantsUser(file, { userId: OTHER_ID, roles: ['USER'] })).toBe(false);
     });
 
     it('lets an exclusion win over an inclusion', () => {
@@ -308,16 +312,15 @@ describe('FileAccessControl — per-file ACL', () => {
       await expect(stranger.shareFile(FILE_ID, { userIds: [THIRD_ID] })).rejects.toBeTruthy();
     });
 
-    it('keeps a legacy usersIndcluded grant when the file is shared again', async () => {
-      // ReactoryFilePermissions originally shipped with the misspelled
-      // `usersIndcluded`, and fileAclGrantsUser honours it. Writing a fresh ACL
-      // entry that only filled usersIncluded used to drop those grants silently.
+    it('keeps an existing grant when the file is shared again', async () => {
+      // A second share must ADD to the ACL entry, not replace the grantees that
+      // are already on it.
       const file: any = {
         _id: FILE_ID,
         owner: new ObjectId(OWNER_ID),
         public: false,
         published: false,
-        permissions: [{ usersIndcluded: [new ObjectId(THIRD_ID)], roles: [] }],
+        permissions: [{ usersIncluded: [new ObjectId(THIRD_ID)], roles: [] }],
         save: jest.fn().mockResolvedValue(undefined),
       };
       stubFindOneWith(file);
@@ -328,26 +331,30 @@ describe('FileAccessControl — per-file ACL', () => {
       const entry = file.permissions[0];
       const included = entry.usersIncluded.map(String);
       expect(included).toContain(OTHER_ID);
-      // The legacy grantee is carried across, not revoked.
       expect(included).toContain(THIRD_ID);
       expect(fileAclGrantsUser(file, { userId: THIRD_ID, roles: ['USER'] })).toBe(true);
       expect(fileAclGrantsUser(file, { userId: OTHER_ID, roles: ['USER'] })).toBe(true);
     });
 
-    it('revokes a legacy usersIndcluded grant too', async () => {
+    it('keeps the other grantees when one share is revoked', async () => {
       const file: any = {
         _id: FILE_ID,
         owner: new ObjectId(OWNER_ID),
-        permissions: [{ usersIndcluded: [new ObjectId(THIRD_ID)], roles: [] }],
+        permissions: [{
+          usersIncluded: [new ObjectId(OTHER_ID), new ObjectId(THIRD_ID)],
+          roles: [],
+        }],
         save: jest.fn().mockResolvedValue(undefined),
       };
       stubFindOneWith(file);
 
       const owner = new ReactoryFileService({}, makeCtx(OWNER_ID, ['USER']));
-      await owner.revokeFileShare(FILE_ID, { userIds: [THIRD_ID] });
+      await owner.revokeFileShare(FILE_ID, { userIds: [OTHER_ID] });
 
-      expect(fileAclGrantsUser(file, { userId: THIRD_ID, roles: ['USER'] })).toBe(false);
-      expect(file.permissions).toHaveLength(0);
+      expect(fileAclGrantsUser(file, { userId: OTHER_ID, roles: ['USER'] })).toBe(false);
+      // The other grantee is untouched and the entry survives.
+      expect(fileAclGrantsUser(file, { userId: THIRD_ID, roles: ['USER'] })).toBe(true);
+      expect(file.permissions).toHaveLength(1);
     });
 
     it('revoking with no users/roles clears every share', async () => {

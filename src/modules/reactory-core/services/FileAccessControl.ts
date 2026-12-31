@@ -70,9 +70,7 @@ function aclEntries(file: any): any[] {
 /**
  * True when an ACL entry on `file` explicitly grants this subject read access.
  *
- * `usersIndcluded` is the spelling the GraphQL DTO shipped with, so both it and
- * the corrected `usersIncluded` are honoured. An excluded user always wins over
- * an included one.
+ * An excluded user always wins over an included one.
  */
 export function fileAclGrantsUser(file: any, subject: IFileAclSubject): boolean {
   const entries = aclEntries(file);
@@ -82,7 +80,7 @@ export function fileAclGrantsUser(file: any, subject: IFileAclSubject): boolean 
   const callerRoles = toArray(subject.roles).map((role: any) => String(role).toLowerCase());
 
   return entries.some((entry: any) => {
-    const included = [...toArray(entry.usersIncluded), ...toArray(entry.usersIndcluded)]
+    const included = toArray(entry.usersIncluded)
       .map(idOf)
       .filter((id: string | undefined) => id !== undefined);
     const excluded = toArray(entry.usersExcluded)

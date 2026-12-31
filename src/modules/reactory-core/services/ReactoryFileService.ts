@@ -1355,15 +1355,7 @@ export class ReactoryFileService
       : [];
     const first: any = existing.length > 0 && existing[0] ? existing[0] : {};
 
-    // Carry the DTO's legacy `usersIndcluded` across as well: it is the spelling
-    // `ReactoryFilePermissions` originally shipped with and fileAclGrantsUser
-    // honours it, so writing a fresh entry that only filled `usersIncluded`
-    // would silently revoke every pre-existing legacy grant on the first share.
-    // Normalising it into `usersIncluded` on write keeps one truthful list.
-    const includedIds = [
-      ...(first.usersIncluded ?? []),
-      ...(first.usersIndcluded ?? []),
-    ].map((value: any) => String(value));
+    const includedIds = (first.usersIncluded ?? []).map((value: any) => String(value));
 
     userIds.forEach((value: string) => {
       if (!includedIds.includes(value)) includedIds.push(value);
@@ -1434,18 +1426,13 @@ export class ReactoryFileService
         if (revokeEverything) return null;
         const usersIncluded = (entry?.usersIncluded ?? [])
           .filter((value: any) => !revokeIds.has(String(value)));
-        // The legacy spelling is a grant too (fileAclGrantsUser honours it), so
-        // a revoke has to remove the user from it as well.
-        const usersIndcluded = (entry?.usersIndcluded ?? [])
-          .filter((value: any) => !revokeIds.has(String(value)));
         const roles = (entry?.roles ?? [])
           .filter((role: any) => !revokeRoles.has(String(role)));
         const stillHasGrant =
           usersIncluded.length > 0 || roles.length > 0
-          || usersIndcluded.length > 0
           || (entry?.partnersIncluded ?? []).length > 0;
         if (!stillHasGrant) return null;
-        return { ...entry, usersIncluded, usersIndcluded, roles };
+        return { ...entry, usersIncluded, roles };
       })
       .filter((entry: any) => entry !== null);
 
