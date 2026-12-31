@@ -6,6 +6,7 @@ import BusinessUnitResolver from './Organization/BusinessUnitResolver';
 import TeamResolver from './Organization/TeamResolver';
 import ReactoryContent from './ReactoryContent';
 import ReactoryArtifactResolver from './ReactoryArtifact';
+import ReactoryUserSecretResolver from './ReactoryUserSecret';
 import UserEmail from './Emails/UserEmails';
 import TemplateResolver from './Template/TemplateResolver';
 import { 
@@ -55,6 +56,7 @@ export default mergeGraphResolver([
   UserMembershipResolver,
   ReactoryContent,
   ReactoryArtifactResolver,
+  ReactoryUserSecretResolver,
   ProfileResolver,
   ReactorySQLResolver,
   ReactoryGraphQLResolver,

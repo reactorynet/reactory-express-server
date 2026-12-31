@@ -38,6 +38,7 @@ import GeneratorServices from './generators';
 import SecurityService from './SecurityService';
 import ReactorySQLService from './ReactorySQLService';
 import ReactoryFormSubmissionService from './FormSubmission';
+import { ReactoryUserSecretServiceDefinition } from './ReactoryUserSecretService';
 import ReactoryWorkspaceService from './ReactoryWorkspaceService';
 
 
@@ -75,6 +76,7 @@ const services = [
   RateLimiterService,
   ReactoryAuditServiceDefinition,
   ReactoryEnvironmentServiceDefinition,
+  ReactoryUserSecretServiceDefinition,
   ReactoryStatisticsService,
   ReactoryCalendarService,
   ReactoryCalendarEntryService,
