@@ -5,6 +5,10 @@ import { WORKSPACE_SERVICE_ID, WorkspaceError } from '../../services/ReactoryWor
 // Interfaces only, so imported as types: Bun cannot link a value import of one.
 import type {
   ICreateWorkspaceInput,
+  IGitCreateBranchInput,
+  IGitDeleteBranchInput,
+  IGitPullInput,
+  IGitPushInput,
   IWorkspaceFolderInput,
   ReactoryWorkspaceService,
 } from '../../services/ReactoryWorkspaceService';
@@ -152,6 +156,93 @@ export class ReactoryWorkspaceResolver {
     context: Reactory.Server.IReactoryContext,
   ) {
     return attempt(() => service(context).deleteWorkspace(args.workspace));
+  }
+
+  /* ------------------------------------------------------- git mutations */
+
+  /**
+   * The five git mutations (WP-07). Thin, like the rest: which repository may
+   * be touched, what the names may be, what the credential is and what is
+   * recorded are all decided in the service. None of them takes a token —
+   * `credentialRef` is a wallet key — and none of them names a repository the
+   * workspace does not list.
+   */
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceGitPull')
+  gitPull(
+    _obj: unknown,
+    args: { workspace: string; folder: string } & IGitPullInput,
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() =>
+      service(context).gitPull(args.workspace, args.folder, {
+        remote: args.remote,
+        branch: args.branch,
+        rebase: args.rebase,
+        credentialRef: args.credentialRef,
+      }),
+    );
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceGitPush')
+  gitPush(
+    _obj: unknown,
+    args: { workspace: string; folder: string } & IGitPushInput,
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() =>
+      service(context).gitPush(args.workspace, args.folder, {
+        remote: args.remote,
+        branch: args.branch,
+        setUpstream: args.setUpstream,
+        credentialRef: args.credentialRef,
+      }),
+    );
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceGitCreateBranch')
+  gitCreateBranch(
+    _obj: unknown,
+    args: { workspace: string; folder: string } & IGitCreateBranchInput,
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() =>
+      service(context).gitCreateBranch(args.workspace, args.folder, {
+        name: args.name,
+        checkout: args.checkout,
+        startPoint: args.startPoint,
+      }),
+    );
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceGitCheckout')
+  gitCheckout(
+    _obj: unknown,
+    args: { workspace: string; folder: string; name: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() => service(context).gitCheckout(args.workspace, args.folder, args.name));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceGitDeleteBranch')
+  gitDeleteBranch(
+    _obj: unknown,
+    args: { workspace: string; folder: string } & IGitDeleteBranchInput,
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attemptAsync(() =>
+      service(context).gitDeleteBranch(args.workspace, args.folder, {
+        name: args.name,
+        remote: args.remote,
+        deleteRemote: args.deleteRemote,
+        force: args.force,
+        credentialRef: args.credentialRef,
+      }),
+    );
   }
 
   /*

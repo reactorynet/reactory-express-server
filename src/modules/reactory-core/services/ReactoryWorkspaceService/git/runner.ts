@@ -10,11 +10,15 @@
  * (`SAFE_CONFIG`), the process is bounded in time and output, and it cannot
  * prompt for input.
  *
- * On top of that this runner is an allow-list. Only the read subcommands the
- * read model needs may run, and every argument is either one of a small set of
- * known flags or a name that obeys git's own ref-name rules. Anything else is
- * refused before a process is spawned. Nothing here can change a repository:
- * there is no `checkout`, no `branch -d`, no `fetch`, no `push`.
+ * On top of that this runner is an allow-list, and there are two of them. The
+ * read one (`assertReadArgs` / `runGit`) is only the subcommands the read model
+ * needs; it cannot change a repository. The write one (`assertWriteArgs` /
+ * `runGitWrite`, at the bottom of this file) is only the mutations WP-07
+ * promises — `fetch`, `pull`, `push`, `branch`, `checkout` — with the extra
+ * settings and the untouched environment a command that changes a repository
+ * needs. In both, every argument is either one of a small set of known flags or
+ * a name that obeys git's own ref-name rules, and anything else is refused
+ * before a process is spawned.
  */
 import { execFile } from 'child_process';
 import path from 'path';
@@ -174,6 +178,237 @@ export const runGit: GitRunner = (repoPath, args) =>
           GIT_OPTIONAL_LOCKS: '0',
           GIT_TERMINAL_PROMPT: '0',
           GIT_ASKPASS: '',
+        },
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolve(String(stdout));
+          return;
+        }
+        const code = (error as unknown as { code?: string | number }).code;
+        if (code === 'ENOENT') {
+          reject(
+            new WorkspaceError(
+              'GIT_UNAVAILABLE',
+              'git is not installed on this host',
+              `Could not run git in ${repoPath}`,
+            ),
+          );
+          return;
+        }
+        reject(
+          new GitCommandError(
+            args.join(' '),
+            typeof code === 'number' ? code : null,
+            String(stderr ?? ''),
+          ),
+        );
+      },
+    );
+  });
+
+/* ------------------------------------------------------------------ writing */
+
+/**
+ * Repository settings for a command that *changes* the repository: the read
+ * settings (`SAFE_CONFIG`) plus the two that stop a repository's own
+ * configuration from running a program this server did not choose.
+ *
+ * - `core.hooksPath=/dev/null` — a pre-commit, post-checkout or pre-push hook in
+ *   `.git/hooks` is a script, and a repository the user opened may have one. With
+ *   the hooks path pointed at a path that holds nothing, git finds no hook to run.
+ * - `credential.helper=` (empty) — an empty value resets the list of credential
+ *   helpers, and because a `-c` entry is read after the repository's config it
+ *   clears any `credential.helper = !command` the repository carries. A helper
+ *   is a program; a repository does not get to name one.
+ *
+ * `--no-verify` is still passed where git accepts it (push), because git checks
+ * the flag before the hook path.
+ */
+export const SAFE_WRITE_CONFIG = [
+  ...SAFE_CONFIG,
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'credential.helper=',
+];
+
+/** Pull and push wait on the network, so a write gets longer than a read. */
+export const GIT_WRITE_TIMEOUT_MS = 45_000;
+const GIT_WRITE_MAX_BUFFER = 2 * 1024 * 1024;
+
+/**
+ * The transports a write may use. `GIT_ALLOW_PROTOCOL` makes git refuse any
+ * other — `ssh`, `git://`, and above all a `ext::` style remote helper, which is
+ * a command line. `file` covers a repository on this host's disk.
+ */
+export const GIT_ALLOWED_PROTOCOLS = 'file:https:http';
+
+/**
+ * Pinned so ssh can never be interactive, never read `~/.ssh/config` (whose
+ * `ProxyCommand` is arbitrary command execution) and never offer a key: this
+ * server holds no SSH key by decision D2. A remote that needs ssh is refused
+ * before a process starts (see `write.ts`) — this is the second lock.
+ */
+export const GIT_SSH_COMMAND =
+  'ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes';
+
+export interface IGitWriteOptions {
+  /**
+   * Extra environment for this one child — the askpass shim's path, and the
+   * token inside the child's own environment. Never anything from a caller.
+   */
+  env?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+export type GitWriteRunner = (
+  repoPath: string,
+  args: string[],
+  options?: IGitWriteOptions,
+) => Promise<string>;
+
+/**
+ * The subcommands that may change a repository, the flags each accepts and how
+ * many names it may be given.
+ *
+ * `--force`, `--force-with-lease`, `--exec`, `--upload-pack`, `-c` and a refspec
+ * (`+main:main`, `:main`) are all absent on purpose: a refspec's `+` forces a
+ * push and a leading `:` deletes a ref without going through `--delete`, and the
+ * name pattern below has no `:` or `+` in it anyway, so a caller cannot reach
+ * one.
+ */
+interface IWriteCommand {
+  flags: RegExp[];
+  /** The most names the subcommand may be given. */
+  positionals: number;
+  /** A refusal that depends on the combination of the arguments. */
+  check?: (names: string[], flags: string[]) => string | null;
+}
+
+const WRITE_COMMANDS: Record<string, IWriteCommand> = {
+  fetch: { flags: [/^--no-tags$/, /^--prune$/], positionals: 1 },
+  pull: {
+    // --ff-only is the default this service asks for: a pull that would need a
+    // merge is refused by git rather than opening an editor or a conflict.
+    flags: [/^--ff-only$/, /^--rebase$/, /^--no-rebase$/],
+    positionals: 2,
+  },
+  push: {
+    flags: [/^-u$/, /^--set-upstream$/, /^--no-verify$/, /^--delete$/],
+    positionals: 2,
+    check: (names, flags) =>
+      flags.includes('--delete') && names.length < 2
+        ? '--delete needs a remote and a branch name'
+        : null,
+  },
+  branch: {
+    flags: [/^-d$/, /^-D$/, /^--delete$/],
+    positionals: 2,
+    check: (names, flags) => {
+      const deleting = flags.some((flag) => flag === '-d' || flag === '-D' || flag === '--delete');
+      if (deleting && names.length > 1) return 'a branch delete takes one name';
+      if (!deleting && names.length === 0) return 'a branch needs a name';
+      return null;
+    },
+  },
+  checkout: {
+    flags: [/^-b$/],
+    positionals: 2,
+    // `git checkout <tree-ish> <path>` rewrites files; only `-b` takes two names.
+    check: (names, flags) =>
+      names.length > 1 && !flags.includes('-b')
+        ? 'checkout takes one name unless it is creating a branch with -b'
+        : null,
+  },
+};
+
+/**
+ * Refuse a write command line before anything is spawned: an unknown
+ * subcommand, a flag the subcommand does not accept, too many names, or a name
+ * that is not a name.
+ */
+export function assertWriteArgs(args: string[]): void {
+  if (!Array.isArray(args) || args.length === 0) {
+    throw new GitArgumentError('a git subcommand is required');
+  }
+  const [subcommand, ...rest] = args;
+  const command = WRITE_COMMANDS[subcommand];
+  if (!command) {
+    throw new GitArgumentError(`git ${subcommand} is not a write command this service may run`);
+  }
+
+  const flags: string[] = [];
+  const names: string[] = [];
+  rest.forEach((arg) => {
+    if (typeof arg !== 'string' || arg.length === 0) {
+      throw new GitArgumentError(`git ${subcommand} was given an empty argument`);
+    }
+    if (arg.startsWith('-')) {
+      if (!command.flags.some((flag) => flag.test(arg))) {
+        throw new GitArgumentError(`git ${subcommand} may not be given ${arg}`);
+      }
+      flags.push(arg);
+      return;
+    }
+    if (!isSafeGitName(arg)) {
+      throw new GitArgumentError(`git ${subcommand} may not be given the name ${arg}`);
+    }
+    names.push(arg);
+  });
+
+  if (names.length > command.positionals) {
+    throw new GitArgumentError(
+      `git ${subcommand} takes at most ${command.positionals} name${command.positionals === 1 ? '' : 's'}`,
+    );
+  }
+  const refusal = command.check ? command.check(names, flags) : null;
+  if (refusal) throw new GitArgumentError(`git ${subcommand}: ${refusal}`);
+}
+
+/**
+ * Run one git command that changes `repoPath` — through the same allow-list, the
+ * same no-shell `execFile`, and the same bounded time and output as a read, but
+ * with the settings a write needs: no hooks, no credential helper, no system or
+ * global config, no transport this server has not allowed, no ssh key, and no
+ * prompt that could hang the request.
+ *
+ * The environment a caller may add (`options.env`) only ever comes from
+ * `credentials.ts`: the path of an askpass shim that exists for the length of
+ * this one call, and the token in this child's environment. Nothing a client
+ * sends reaches argv or env.
+ */
+export const runGitWrite: GitWriteRunner = (repoPath, args, options = {}) =>
+  new Promise((resolve, reject) => {
+    try {
+      assertWriteArgs(args);
+      if (typeof repoPath !== 'string' || !path.isAbsolute(repoPath)) {
+        throw new GitArgumentError('a git command needs an absolute working directory');
+      }
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    execFile(
+      'git',
+      [...SAFE_WRITE_CONFIG, '-C', repoPath, ...args],
+      {
+        timeout: options.timeoutMs ?? GIT_WRITE_TIMEOUT_MS,
+        maxBuffer: GIT_WRITE_MAX_BUFFER,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_ALLOW_PROTOCOL: GIT_ALLOWED_PROTOCOLS,
+          GIT_SSH_COMMAND,
+          // A write needs the index lock, so the read runner's GIT_OPTIONAL_LOCKS=0
+          // is deliberately not carried over.
+          GIT_OPTIONAL_LOCKS: '1',
+          GIT_ASKPASS: '',
+          ...(options.env ?? {}),
         },
       },
       (error, stdout, stderr) => {

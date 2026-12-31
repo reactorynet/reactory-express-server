@@ -27,8 +27,15 @@ import {
   workspaceHomeRoot,
   workspaceScopeRoots,
 } from './pathScope';
+import { isSafeGitName } from './git/runner';
 import { aggregateGit, workspaceGit } from './git/read';
 import type { IGitBranchList, IGitInfo, WorkspaceGitReader } from './git/read';
+import { workspaceGitWriter } from './git/write';
+import type { IGitWriteResult, WorkspaceGitWriter } from './git/write';
+import { USER_SECRET_SERVICE_ID, resolveGitToken } from './git/credentials';
+import type { IGitSecretReader } from './git/credentials';
+import { gitMutationLimiter } from './git/rateLimit';
+import type { GitMutationLimiter } from './git/rateLimit';
 import * as items from './workspaceItem';
 
 export * from './workspaceFile';
@@ -37,8 +44,18 @@ export * from './workspaceContent';
 export * from './workspaceItem';
 export * from './git/read';
 export * from './git/runner';
+export * from './git/write';
+export * from './git/credentials';
+export * from './git/rateLimit';
 
 export const WORKSPACE_SERVICE_ID = 'core.ReactoryWorkspaceService@1.0.0';
+
+/** The audit service, as this service needs it. */
+const AUDIT_SERVICE_ID = 'core.ReactoryAuditService@1.0.0';
+
+export interface IWorkspaceAuditService {
+  logAuditEvent(params: Record<string, any>): Promise<unknown>;
+}
 
 /* ------------------------------------------------------------------- views */
 
@@ -104,6 +121,76 @@ export interface ICreateWorkspaceInput {
   path?: string | null;
   folders?: IWorkspaceFolderInput[] | null;
 }
+
+/* ------------------------------------------------------------- git writes */
+
+/**
+ * What a git mutation answers with: what happened, and the repository as the
+ * operation left it. `git` is the same reading a folder carries, re-read after
+ * the command ran — a push answer that showed yesterday's ahead/behind count
+ * would be worse than no answer.
+ */
+export interface IGitOperationView {
+  __typename: 'ReactoryGitOperationSuccess';
+  ok: boolean;
+  message: string | null;
+  git: IGitInfo | null;
+}
+
+/** `credentialRef` is a *wallet key*, never a token: a token is not an argument. */
+export interface IGitPullInput {
+  remote?: string | null;
+  branch?: string | null;
+  rebase?: boolean | null;
+  credentialRef?: string | null;
+}
+
+export interface IGitPushInput {
+  remote?: string | null;
+  branch?: string | null;
+  setUpstream?: boolean | null;
+  credentialRef?: string | null;
+}
+
+export interface IGitCreateBranchInput {
+  name: string;
+  checkout?: boolean | null;
+  startPoint?: string | null;
+}
+
+export interface IGitDeleteBranchInput {
+  name: string;
+  remote?: string | null;
+  deleteRemote?: boolean | null;
+  force?: boolean | null;
+  credentialRef?: string | null;
+}
+
+/** What the audit record of one git mutation carries. Never a token, never a URL. */
+interface IGitAuditEntry {
+  subcommand: 'pull' | 'push' | 'branch-create' | 'checkout' | 'branch-delete';
+  userId: string;
+  partner: string | null;
+  workspace: string;
+  folder: string;
+  args: Record<string, unknown>;
+  credential: boolean;
+  outcome: 'success' | 'refused';
+  code: string | null;
+  durationMs: number;
+}
+
+/**
+ * A name as an audit record may carry it: a value that is not a git name (a URL,
+ * a token someone pasted into the wrong argument) is recorded as `<rejected>`
+ * and never verbatim — an audit log is not a place a credential may land.
+ */
+const auditName = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  return isSafeGitName(trimmed) ? trimmed : '<rejected>';
+};
 
 /* ------------------------------------------------------------- environment */
 
@@ -179,15 +266,23 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
   props: Reactory.Service.IReactoryServiceProps;
   /** The git reader. One shared cache by default; a test may hand in its own. */
   private readonly gitReader: WorkspaceGitReader;
+  /** The git writer. Shared by default so that its per-repository mutex is one mutex. */
+  private readonly gitWriter: WorkspaceGitWriter;
+  /** How often one user may ask for a git mutation. */
+  private readonly gitLimiter: GitMutationLimiter;
 
   constructor(
     props: Reactory.Service.IReactoryServiceProps,
     context: Reactory.Server.IReactoryContext,
     gitReader: WorkspaceGitReader = workspaceGit,
+    gitWriter: WorkspaceGitWriter = workspaceGitWriter,
+    gitLimiter: GitMutationLimiter = gitMutationLimiter,
   ) {
     this.props = props;
     this.context = context;
     this.gitReader = gitReader;
+    this.gitWriter = gitWriter;
+    this.gitLimiter = gitLimiter;
   }
 
   onStartup(): Promise<void> {
@@ -358,6 +453,286 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     return this.gitReader.branches(directory);
   }
 
+  /* -------------------------------------------------------- git mutations */
+
+  /**
+   * Fetch and fast-forward (or rebase) the current branch of a repository the
+   * workspace lists, then report the repository as the operation left it.
+   *
+   * Every mutation below is confined the same way a git read is: the workspace
+   * file, the folder named against it, and the repository root all have to be
+   * inside a folder the workspace lists *and* inside a root this user may reach.
+   * Nothing here takes a path, a URL or a token from the client: the credential
+   * is a wallet key, resolved server-side.
+   */
+  async gitPull(workspace: string, folder: string, input: IGitPullInput = {}): Promise<IGitOperationView> {
+    return this.gitMutation(
+      'pull',
+      {
+        workspace,
+        folder,
+        args: {
+          remote: auditName(input.remote),
+          branch: auditName(input.branch),
+          rebase: input.rebase === true,
+        },
+        credentialRef: input.credentialRef,
+      },
+      (root, token, within) =>
+        this.gitWriter.pull(root, {
+          remote: input.remote,
+          branch: input.branch,
+          rebase: input.rebase,
+          token,
+          within,
+        }),
+    );
+  }
+
+  /** Push the current (or the named) branch, with `-u` when asked. */
+  async gitPush(workspace: string, folder: string, input: IGitPushInput = {}): Promise<IGitOperationView> {
+    return this.gitMutation(
+      'push',
+      {
+        workspace,
+        folder,
+        args: {
+          remote: auditName(input.remote),
+          branch: auditName(input.branch),
+          setUpstream: input.setUpstream === true,
+        },
+        credentialRef: input.credentialRef,
+      },
+      (root, token, within) =>
+        this.gitWriter.push(root, {
+          remote: input.remote,
+          branch: input.branch,
+          setUpstream: input.setUpstream,
+          token,
+          within,
+        }),
+    );
+  }
+
+  /** Create a branch — checked out too when `checkout` is set — from `startPoint`. */
+  async gitCreateBranch(
+    workspace: string,
+    folder: string,
+    input: IGitCreateBranchInput,
+  ): Promise<IGitOperationView> {
+    return this.gitMutation(
+      'branch-create',
+      {
+        workspace,
+        folder,
+        args: {
+          name: auditName(input?.name),
+          checkout: input?.checkout === true,
+          startPoint: auditName(input?.startPoint),
+        },
+      },
+      (root, _token, within) =>
+        this.gitWriter.createBranch(root, {
+          name: input?.name,
+          checkout: input?.checkout,
+          startPoint: input?.startPoint,
+          within,
+        }),
+    );
+  }
+
+  /** Switch to an existing branch. */
+  async gitCheckout(workspace: string, folder: string, name: string): Promise<IGitOperationView> {
+    return this.gitMutation(
+      'checkout',
+      { workspace, folder, args: { name: auditName(name) } },
+      (root, _token, within) => this.gitWriter.checkout(root, name, { within }),
+    );
+  }
+
+  /** Delete a branch locally, and on the remote when `deleteRemote` is set. */
+  async gitDeleteBranch(
+    workspace: string,
+    folder: string,
+    input: IGitDeleteBranchInput,
+  ): Promise<IGitOperationView> {
+    return this.gitMutation(
+      'branch-delete',
+      {
+        workspace,
+        folder,
+        args: {
+          name: auditName(input?.name),
+          remote: auditName(input?.remote),
+          deleteRemote: input?.deleteRemote === true,
+          force: input?.force === true,
+        },
+        credentialRef: input?.credentialRef,
+      },
+      (root, token, within) =>
+        this.gitWriter.deleteBranch(root, {
+          name: input?.name,
+          remote: input?.remote,
+          deleteRemote: input?.deleteRemote,
+          force: input?.force,
+          token,
+          within,
+        }),
+    );
+  }
+
+  /**
+   * The one path every git mutation takes: rate limit, confine, resolve the
+   * credential, run, re-read the repository, audit.
+   *
+   * The audit record is written in a `finally` — a refused mutation is the one a
+   * security review most wants to see. It carries names, flags, an outcome, a
+   * code and a duration: no token, no remote address, and a `credential: true`
+   * rather than the wallet key, because a wallet key is user-chosen and a user
+   * may have used something token-shaped as one.
+   */
+  private async gitMutation(
+    subcommand: IGitAuditEntry['subcommand'],
+    request: {
+      workspace: string;
+      folder: string;
+      args: Record<string, unknown>;
+      credentialRef?: string | null;
+    },
+    run: (root: string, token: string | null, listed: string[]) => Promise<IGitWriteResult>,
+  ): Promise<IGitOperationView> {
+    const userId = this.userId();
+    const started = Date.now();
+    const partner = this.context?.partner?._id?.toString?.() ?? null;
+    let outcome: IGitAuditEntry['outcome'] = 'refused';
+    let code: string | null = null;
+
+    try {
+      this.gitLimiter.check(userId);
+
+      const roots = this.scopeRoots(userId);
+      const filePath = this.workspaceFile(request.workspace, userId, roots);
+      const listed = this.listedFolders(filePath, roots);
+      const directory = this.workspaceDirectory(filePath, request.folder, roots);
+
+      // A mutation must not act on a cached reading of the repository: the folder
+      // may have been initialised a moment ago, or just been changed by git.
+      this.gitReader.clear();
+      const reported = await this.gitReader.repositoryRoot(directory);
+      if (!reported) {
+        throw new WorkspaceError(
+          'NOT_A_GIT_REPO',
+          `${request.folder} is not inside a git repository`,
+          directory,
+        );
+      }
+
+      // The root git reported is an ancestor of the folder, so it is confined in
+      // its own right: inside a folder this workspace lists (and therefore
+      // inside a root this caller may reach), or no mutation happens at all.
+      const root = this.confineRepositoryRoot(reported, listed, request.folder);
+
+      const token = await resolveGitToken(userId, request.credentialRef, this.secretReader());
+      const result = await run(root, token, listed);
+
+      // The client gets the repository as the operation left it, not as it was
+      // when the explorer last looked. A reading that fails here does not turn a
+      // push that happened into an error: `git` is null and the message stands.
+      this.gitReader.clear();
+      let git: IGitInfo | null = null;
+      try {
+        git = await this.gitReader.info(root);
+      } catch (error) {
+        logger.warn(
+          `ReactoryWorkspaceService: the git state of ${root} could not be re-read after a ${subcommand}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+
+      outcome = 'success';
+      return { __typename: 'ReactoryGitOperationSuccess', ok: true, message: result.message, git };
+    } catch (error) {
+      code = error instanceof WorkspaceError ? error.code : null;
+      throw error;
+    } finally {
+      await this.auditGitMutation({
+        subcommand,
+        userId,
+        partner,
+        workspace: request.workspace,
+        folder: request.folder,
+        args: request.args,
+        credential: typeof request.credentialRef === 'string' && request.credentialRef.trim().length > 0,
+        outcome,
+        code,
+        durationMs: Date.now() - started,
+      });
+    }
+  }
+
+  /** The wallet service (WP-05), or null when this deployment does not register it. */
+  private secretReader(): IGitSecretReader | null {
+    try {
+      if (typeof this.context?.getService !== 'function') return null;
+      return (this.context.getService(USER_SECRET_SERVICE_ID) as unknown as IGitSecretReader) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private auditService(): IWorkspaceAuditService | null {
+    try {
+      if (typeof this.context?.getService !== 'function') return null;
+      return (this.context.getService(AUDIT_SERVICE_ID) as unknown as IWorkspaceAuditService) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Record one git mutation. A failure to audit is logged and does not undo the
+   * operation that already happened — the gap is visible instead.
+   */
+  private async auditGitMutation(entry: IGitAuditEntry): Promise<void> {
+    const audit = this.auditService();
+    if (!audit || typeof audit.logAuditEvent !== 'function') return;
+
+    try {
+      await audit.logAuditEvent({
+        action: `workspace.git.${entry.subcommand}`,
+        source: WORKSPACE_SERVICE_ID,
+        eventType: 'update',
+        resourceType: 'ReactoryWorkspace',
+        resourceId: entry.workspace,
+        user: entry.userId,
+        actorType: 'user',
+        success: entry.outcome === 'success',
+        errorMessage: entry.code ?? undefined,
+        metadata: {
+          partner: entry.partner,
+          workspace: entry.workspace,
+          folder: entry.folder,
+          subcommand: entry.subcommand,
+          args: entry.args,
+          credential: entry.credential,
+          outcome: entry.outcome,
+          code: entry.code,
+          durationMs: entry.durationMs,
+        },
+        moduleName: 'reactory-core',
+        moduleVersion: '1.0.0',
+      });
+    } catch (error) {
+      logger.warn(
+        `ReactoryWorkspaceService: could not record a git ${entry.subcommand} in the audit log: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+
   /**
    * Resolve one path named against a workspace (`path` or `folder` argument) to
    * a directory inside one of the folders the workspace lists.
@@ -368,6 +743,49 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    * this user may reach, so a hand-written entry pointing at `/etc` cannot be
    * used to run git on the host.
    */
+  /**
+   * The folders the workspace file lists that this caller may reach,
+   * canonicalised — the only places a repository a mutation acts on may live.
+   */
+  private listedFolders(filePath: string, roots: string[]): string[] {
+    const workspaceDir = path.dirname(filePath);
+    const { entries } = parseWorkspaceFile(fs.readFileSync(filePath, 'utf8'));
+    return entries
+      .map((entry) => canonicaliseExistingPrefix(resolveFolderPath(workspaceDir, entry.path)))
+      .filter((resolved) =>
+        roots.some((root) => isInsideOrEqual(resolved, canonicaliseExistingPrefix(root))),
+      );
+  }
+
+  /**
+   * The repository root a git mutation acts on, confined.
+   *
+   * `git rev-parse --show-toplevel` answers with an ANCESTOR of the folder it is
+   * asked about (Q1: a listed folder may be a plain directory that holds
+   * repositories), so the folder being inside the workspace says nothing about
+   * the repository. The root has to be inside a folder this workspace lists —
+   * and those folders were already required to be inside a root this caller may
+   * reach — or the mutation is refused before any write is attempted.
+   *
+   * Without this, a workspace listing a plain folder under the user's home would
+   * act on whatever repository holds it. On this platform that is
+   * `APP_DATA_ROOT`, which is a git repository and holds the hosted per-user
+   * home — a shared repository the caller may not otherwise touch.
+   */
+  private confineRepositoryRoot(root: string, listed: string[], folder: string): string {
+    const canonicalRoot = canonicaliseExistingPrefix(root);
+    const inside = listed.some((listedFolder) => isInsideOrEqual(canonicalRoot, listedFolder));
+    if (!inside) {
+      throw new WorkspaceError(
+        'NOT_A_GIT_REPO',
+        `${folder} is not inside a repository of its own`,
+        `git reported the repository root ${canonicalRoot}, which is not inside a folder ` +
+          `this workspace lists`,
+      );
+    }
+    return canonicalRoot;
+  }
+
   private workspaceDirectory(filePath: string, input: string, roots: string[]): string {
     const requested = (input ?? '').trim();
     if (requested.length === 0) {

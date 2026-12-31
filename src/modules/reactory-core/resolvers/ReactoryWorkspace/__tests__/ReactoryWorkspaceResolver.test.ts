@@ -39,6 +39,11 @@ describe('ReactoryWorkspaceResolver', () => {
       addFolder: jest.fn(),
       removeFolder: jest.fn(),
       deleteWorkspace: jest.fn(),
+      gitPull: jest.fn(),
+      gitPush: jest.fn(),
+      gitCreateBranch: jest.fn(),
+      gitCheckout: jest.fn(),
+      gitDeleteBranch: jest.fn(),
       createFolder: jest.fn(),
       createFile: jest.fn(),
       renameItem: jest.fn(),
@@ -74,6 +79,11 @@ describe('ReactoryWorkspaceResolver', () => {
       'ReactoryWorkspaceCreateFile',
       'ReactoryWorkspaceCreateFolder',
       'ReactoryWorkspaceDeleteItem',
+      'ReactoryWorkspaceGitCheckout',
+      'ReactoryWorkspaceGitCreateBranch',
+      'ReactoryWorkspaceGitDeleteBranch',
+      'ReactoryWorkspaceGitPull',
+      'ReactoryWorkspaceGitPush',
       'ReactoryWorkspaceRenameItem',
     ]);
 
@@ -265,6 +275,134 @@ describe('ReactoryWorkspaceResolver', () => {
 
     expect(harvest().Mutation.ReactoryDeleteWorkspace({}, { workspace: '/w/all.code-workspace' }, context)).toBe(deleted);
     expect(workspaceService.deleteWorkspace).toHaveBeenCalledWith('/w/all.code-workspace');
+  });
+
+  /* ---------------------------------------------------- git mutations */
+
+  const gitView = {
+    __typename: 'ReactoryGitOperationSuccess',
+    ok: true,
+    message: 'Pushed to the remote.',
+    git: { __typename: 'ReactoryWorkspaceGitInfo', isGitRepo: true, branch: 'main' },
+  };
+
+  it('passes a git pull through with its flags and its wallet key', async () => {
+    workspaceService.gitPull.mockResolvedValue(gitView);
+
+    const result = await harvest().Mutation.ReactoryWorkspaceGitPull(
+      {},
+      {
+        workspace: '/w/all.code-workspace',
+        folder: 'App',
+        remote: 'origin',
+        branch: 'main',
+        rebase: true,
+        credentialRef: 'github-pat',
+      },
+      context,
+    );
+
+    expect(workspaceService.gitPull).toHaveBeenCalledWith('/w/all.code-workspace', 'App', {
+      remote: 'origin',
+      branch: 'main',
+      rebase: true,
+      credentialRef: 'github-pat',
+    });
+    expect(result).toBe(gitView);
+  });
+
+  it('passes a git push through, including setUpstream', async () => {
+    workspaceService.gitPush.mockResolvedValue(gitView);
+
+    const result = await harvest().Mutation.ReactoryWorkspaceGitPush(
+      {},
+      { workspace: '/w/all.code-workspace', folder: 'App', setUpstream: true },
+      context,
+    );
+
+    expect(workspaceService.gitPush).toHaveBeenCalledWith('/w/all.code-workspace', 'App', {
+      remote: undefined,
+      branch: undefined,
+      setUpstream: true,
+      credentialRef: undefined,
+    });
+    expect(result).toBe(gitView);
+  });
+
+  it('passes branch create, checkout and delete through', async () => {
+    workspaceService.gitCreateBranch.mockResolvedValue(gitView);
+    workspaceService.gitCheckout.mockResolvedValue(gitView);
+    workspaceService.gitDeleteBranch.mockResolvedValue(gitView);
+    const map = harvest().Mutation;
+
+    await map.ReactoryWorkspaceGitCreateBranch(
+      {},
+      { workspace: '/w/all.code-workspace', folder: 'App', name: 'feature/x', checkout: true, startPoint: 'main' },
+      context,
+    );
+    await map.ReactoryWorkspaceGitCheckout(
+      {},
+      { workspace: '/w/all.code-workspace', folder: 'App', name: 'feature/x' },
+      context,
+    );
+    await map.ReactoryWorkspaceGitDeleteBranch(
+      {},
+      {
+        workspace: '/w/all.code-workspace',
+        folder: 'App',
+        name: 'feature/x',
+        remote: 'origin',
+        deleteRemote: true,
+        force: true,
+        credentialRef: 'github-pat',
+      },
+      context,
+    );
+
+    expect(workspaceService.gitCreateBranch).toHaveBeenCalledWith('/w/all.code-workspace', 'App', {
+      name: 'feature/x',
+      checkout: true,
+      startPoint: 'main',
+    });
+    expect(workspaceService.gitCheckout).toHaveBeenCalledWith('/w/all.code-workspace', 'App', 'feature/x');
+    expect(workspaceService.gitDeleteBranch).toHaveBeenCalledWith('/w/all.code-workspace', 'App', {
+      name: 'feature/x',
+      remote: 'origin',
+      deleteRemote: true,
+      force: true,
+      credentialRef: 'github-pat',
+    });
+  });
+
+  it('turns a refused git mutation into the union error arm, not a GraphQL error', async () => {
+    workspaceService.gitPush.mockRejectedValue(
+      new WorkspaceError('NON_FAST_FORWARD', 'The remote has commits this branch does not have — pull first', 'main'),
+    );
+
+    const result = await harvest().Mutation.ReactoryWorkspaceGitPush(
+      {},
+      { workspace: '/w/all.code-workspace', folder: 'App' },
+      context,
+    );
+
+    expect(result).toEqual({
+      __typename: 'ReactoryWorkspaceError',
+      code: 'NON_FAST_FORWARD',
+      message: 'The remote has commits this branch does not have — pull first',
+      details: 'main',
+    });
+  });
+
+  it('lets an unexpected git failure reject instead of becoming a refusal', async () => {
+    workspaceService.gitPull.mockRejectedValue(new TypeError('boom'));
+
+    await expect(
+      harvest().Mutation.ReactoryWorkspaceGitPull(
+        {},
+        { workspace: '/w/all.code-workspace', folder: 'App' },
+        context,
+      ),
+    ).rejects.toThrow(TypeError);
   });
 
   it('refuses a caller without USER or ADMIN before the service runs', () => {
