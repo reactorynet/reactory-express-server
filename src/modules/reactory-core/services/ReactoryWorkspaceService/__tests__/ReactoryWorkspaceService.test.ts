@@ -1,0 +1,613 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { ObjectId } from 'mongodb';
+import { ReactoryWorkspaceService, isUnderAppDataRoot, resolveWorkspaceRoot } from '../index';
+import { WorkspaceError, scanWorkspace } from '../workspaceFile';
+
+// Keep winston out of the temp tree these tests create and delete.
+jest.mock('@reactory/server-core/logging', () => ({
+  __esModule: true,
+  default: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), log: jest.fn() },
+}));
+
+const ENV_KEYS = [
+  'APP_DATA_ROOT',
+  'IS_DESKTOP_INSTALL',
+  'REACTOR_HOME_PATH',
+  'REACTOR_DESKTOP_ROOT',
+  'REACTOR_WORKSPACE_ROOT',
+] as const;
+
+/** Everything outside the `folders` array value, as one string to compare. */
+const outsideFolders = (text: string): string => {
+  const span = scanWorkspace(text).folders;
+  if (!span) throw new Error('no folders array in the document');
+  return `${text.slice(0, span.start)}⁞${text.slice(span.end)}`;
+};
+
+const rejection = (run: () => unknown): string => {
+  try {
+    run();
+  } catch (err) {
+    return err instanceof WorkspaceError ? err.code : `unexpected:${String(err)}`;
+  }
+  return 'no-error';
+};
+
+const makeContext = (roles: string[] = ['USER']): any => ({
+  user: { _id: new ObjectId() },
+  partner: { _id: new ObjectId(), key: 'reactory' },
+  hasRole: jest.fn((role: string) => roles.includes(role)),
+  log: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+  debug: jest.fn(),
+});
+
+/**
+ * A workspace in the shape the repo's own `reactory-*.code-workspace` files use:
+ * folders + settings + extensions, plus what a round trip would destroy — a `//`
+ * header, a `/* *​/` comment, a trailing comma and a non-alphabetical order.
+ */
+const FIXTURE = `{
+  // Reactory workspace — hand edited, keep the comments.
+  /* the client comes second on purpose */
+  "folders": [
+    {
+      "name": "🛠️ Server",
+      "path": "./server"
+    },
+    {
+      "name": "📱 Client",
+      "path": "./client"
+    },
+    {
+      "name": "📚 Docs",
+      "path": "/opt/docs"
+    },
+  ],
+  "settings": {
+    "git.autofetch": true, // keep this too
+    "editor.tabSize": 2,
+  },
+  "extensions": {
+    "recommendations": ["eamodio.gitlens"]
+  },
+}
+`;
+
+/**
+ * Removes a fixture tree depth-first. `fs.rmSync` post-dates this repository's
+ * `@types/node`, so using it would add a typecheck-baseline entry for a helper.
+ */
+const removeTree = (directory: string): void => {
+  fs.readdirSync(directory, { withFileTypes: true }).forEach((entry) => {
+    const entryPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) removeTree(entryPath);
+    else fs.unlinkSync(entryPath);
+  });
+  fs.rmdirSync(directory);
+};
+
+describe('ReactoryWorkspaceService', () => {
+  let tmp: string;
+  let home: string;
+  let outside: string;
+  let serverDir: string;
+  let clientDir: string;
+  let docsDir: string;
+  let workspaceFile: string;
+  let context: any;
+  let service: ReactoryWorkspaceService;
+  let savedEnv: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    savedEnv = {};
+    ENV_KEYS.forEach((key) => {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    });
+
+    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-service-')));
+    home = path.join(tmp, 'home');
+    outside = path.join(tmp, 'outside');
+    serverDir = path.join(home, 'server');
+    clientDir = path.join(home, 'client');
+    docsDir = path.join(home, 'docs');
+    [serverDir, clientDir, docsDir, outside].forEach((dir) => fs.mkdirSync(dir, { recursive: true }));
+
+    // Desktop layout: the home root is the user's own folder.
+    process.env.IS_DESKTOP_INSTALL = 'true';
+    process.env.REACTOR_HOME_PATH = home;
+    process.env.APP_DATA_ROOT = path.join(tmp, 'app-data');
+
+    workspaceFile = path.join(home, 'reactory.code-workspace');
+    fs.writeFileSync(workspaceFile, FIXTURE, 'utf8');
+
+    context = makeContext();
+    service = new ReactoryWorkspaceService({} as any, context);
+  });
+
+  afterEach(() => {
+    ENV_KEYS.forEach((key) => {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    });
+    removeTree(tmp);
+  });
+
+  /* -------------------------------------------------------------- reading */
+
+  describe('read', () => {
+    it('reads a commented workspace: name, folders in file order, resolved paths', () => {
+      const workspace = service.read(workspaceFile);
+
+      expect(workspace.__typename).toBe('ReactoryWorkspace');
+      expect(workspace.id).toBe(workspaceFile);
+      expect(workspace.path).toBe(workspaceFile);
+      expect(workspace.name).toBe('reactory');
+      expect(workspace.git).toBeNull();
+
+      expect(workspace.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', '📱 Client', '📚 Docs']);
+      expect(workspace.folders.map((folder) => folder.path)).toEqual([
+        serverDir,
+        clientDir,
+        '/opt/docs',
+      ]);
+      expect(workspace.folders[0].relativePath).toBe('server');
+      expect(workspace.folders[1].relativePath).toBe('client');
+      // /opt/docs is nowhere near the temp home, so its relative path walks up.
+      expect(workspace.folders[2].relativePath.startsWith('..')).toBe(true);
+      expect(workspace.folders[2].relativePath.endsWith('/opt/docs')).toBe(true);
+      expect(workspace.folders.map((folder) => folder.exists)).toEqual([true, true, false]);
+    });
+
+    it('falls back to the folder name when the entry has no name', () => {
+      fs.writeFileSync(workspaceFile, '{ "folders": [{ "path": "./server" }] }');
+
+      expect(service.read(workspaceFile).folders[0].name).toBe('server');
+    });
+
+    it('reads a workspace relative to the user home root', () => {
+      expect(service.read('reactory.code-workspace').path).toBe(workspaceFile);
+    });
+
+    it('refuses a path with no workspace file there', () => {
+      expect(rejection(() => service.read(path.join(home, 'nope.code-workspace')))).toBe('WORKSPACE_NOT_FOUND');
+    });
+
+    it('refuses a file that is not valid JSONC', () => {
+      fs.writeFileSync(workspaceFile, '{ "folders": [ ');
+
+      expect(rejection(() => service.read(workspaceFile))).toBe('WORKSPACE_INVALID');
+    });
+
+    it('needs a signed-in user', () => {
+      const anonymous = new ReactoryWorkspaceService({} as any, { ...context, user: undefined } as any);
+
+      expect(rejection(() => anonymous.read(workspaceFile))).toBe('INVALID_PATH');
+    });
+
+    it('reports a folder that is a symlink out of the roots as not usable', () => {
+      fs.symlinkSync(outside, path.join(home, 'linked'));
+      fs.writeFileSync(workspaceFile, '{ "folders": [{ "path": "./linked" }] }');
+
+      expect(service.read(workspaceFile).folders[0].exists).toBe(false);
+    });
+  });
+
+  /* ------------------------------------------- acceptance criterion 1 + 6 */
+
+  describe('round trip', () => {
+    it('round-trips create → read → add folder → remove folder → read, leaving everything outside folders identical', () => {
+      const created = service.create({
+        name: 'round-trip',
+        path: home,
+        folders: [
+          { name: 'Server', path: serverDir },
+          { name: 'Client', path: clientDir },
+        ],
+      });
+      expect(created.path).toBe(path.join(home, 'round-trip.code-workspace'));
+      expect(created.name).toBe('round-trip');
+      expect(created.folders.map((folder) => folder.name)).toEqual(['Server', 'Client']);
+
+      const read1 = service.read(created.path);
+      expect(read1.folders.map((folder) => folder.path)).toEqual([serverDir, clientDir]);
+
+      // The user opens the file in VS Code and adds a header, settings and
+      // extensions — the bytes an edit must not disturb.
+      const annotated = `{
+  // hand written header
+  "folders": [
+    {
+      "name": "Server",
+      "path": "./server"
+    },
+    {
+      "name": "Client",
+      "path": "./client"
+    }
+  ],
+  "settings": { "git.autofetch": true }, // and a trailing note
+  "extensions": { "recommendations": ["eamodio.gitlens"] }
+}
+`;
+      fs.writeFileSync(created.path, annotated, 'utf8');
+
+      const added = service.addFolder(created.path, { name: 'Docs', path: docsDir });
+      expect(added.folders.map((folder) => folder.name)).toEqual(['Server', 'Client', 'Docs']);
+      expect(outsideFolders(fs.readFileSync(created.path, 'utf8'))).toBe(outsideFolders(annotated));
+
+      const removed = service.removeFolder(created.path, docsDir);
+      expect(removed.folders.map((folder) => folder.name)).toEqual(['Server', 'Client']);
+      expect(outsideFolders(fs.readFileSync(created.path, 'utf8'))).toBe(outsideFolders(annotated));
+      // D5: the folder is still on disk.
+      expect(fs.existsSync(docsDir)).toBe(true);
+
+      const read2 = service.read(created.path);
+      expect(read2.folders.map((folder) => folder.path)).toEqual([serverDir, clientDir]);
+    });
+
+    it('keeps the comments, settings, extensions and folder order of a hand written file', () => {
+      const next = service.addFolder(workspaceFile, { name: 'Extra', path: docsDir });
+      const text = fs.readFileSync(workspaceFile, 'utf8');
+
+      expect(outsideFolders(text)).toBe(outsideFolders(FIXTURE));
+      expect(text).toContain('// Reactory workspace — hand edited, keep the comments.');
+      expect(text).toContain('/* the client comes second on purpose */');
+      expect(text).toContain('"git.autofetch": true, // keep this too');
+      expect(text).toContain('"recommendations": ["eamodio.gitlens"]');
+      expect(next.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', '📱 Client', '📚 Docs', 'Extra']);
+    });
+
+    it('removes a folder by the relative path the file stores as well as by its absolute path', () => {
+      const byRelative = service.removeFolder(workspaceFile, './client');
+
+      expect(byRelative.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', '📚 Docs']);
+      expect(fs.existsSync(clientDir)).toBe(true);
+
+      const byAbsolute = service.removeFolder(workspaceFile, serverDir);
+      expect(byAbsolute.folders.map((folder) => folder.name)).toEqual(['📚 Docs']);
+    });
+  });
+
+  /* ------------------------------------------------- acceptance criterion 2 */
+
+  it('gives a workspace with no folders key one, and keeps it valid JSONC', () => {
+    const text = `{
+  // settings only, no folders yet
+  "settings": { "git.autofetch": true }
+}
+`;
+    fs.writeFileSync(workspaceFile, text, 'utf8');
+
+    const added = service.addFolder(workspaceFile, { name: 'Server', path: serverDir });
+
+    expect(added.folders.map((folder) => folder.path)).toEqual([serverDir]);
+    const written = fs.readFileSync(workspaceFile, 'utf8');
+    expect(written).toContain('// settings only, no folders yet');
+    expect(written).toContain('"git.autofetch": true');
+    expect(service.read(workspaceFile).folders.map((folder) => folder.name)).toEqual(['Server']);
+  });
+
+  /* ------------------------------------------------- acceptance criterion 3 */
+
+  describe('refusal path', () => {
+    it('refuses a file whose folders key is ambiguous and leaves it untouched', () => {
+      const text = '{ "folders": [{ "path": "./server" }], "folders": [] }';
+      fs.writeFileSync(workspaceFile, text, 'utf8');
+
+      expect(rejection(() => service.addFolder(workspaceFile, { path: docsDir }))).toBe('WORKSPACE_INVALID');
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(text);
+    });
+
+    it('refuses a file with a folders value that is not an array and leaves it untouched', () => {
+      const text = '{ "folders": "server" }';
+      fs.writeFileSync(workspaceFile, text, 'utf8');
+
+      expect(rejection(() => service.addFolder(workspaceFile, { path: docsDir }))).toBe('WORKSPACE_INVALID');
+      expect(rejection(() => service.removeFolder(workspaceFile, serverDir))).toBe('WORKSPACE_INVALID');
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(text);
+    });
+
+    it('refuses a file that is not valid JSONC and leaves it untouched', () => {
+      const text = '{ "folders": [ { "path": "./server" }';
+      fs.writeFileSync(workspaceFile, text, 'utf8');
+
+      expect(rejection(() => service.addFolder(workspaceFile, { path: docsDir }))).toBe('WORKSPACE_INVALID');
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(text);
+    });
+  });
+
+  /* ------------------------------------------------- acceptance criterion 4 */
+
+  it('refuses a traversal or a symlink escape in every operation', () => {
+    fs.writeFileSync(path.join(outside, 'theirs.code-workspace'), '{ "folders": [] }', 'utf8');
+    fs.symlinkSync(outside, path.join(home, 'escape'));
+    fs.symlinkSync(path.join(outside, 'theirs.code-workspace'), path.join(home, 'link.code-workspace'));
+
+    // read
+    expect(rejection(() => service.read(path.join(outside, 'theirs.code-workspace')))).toBe('PATH_OUTSIDE_WORKSPACE');
+    expect(rejection(() => service.read(path.join(home, 'link.code-workspace')))).toBe('PATH_OUTSIDE_WORKSPACE');
+    expect(rejection(() => service.read('../outside/theirs.code-workspace'))).toBe('INVALID_PATH');
+
+    // create
+    expect(rejection(() => service.create({ name: 'x', path: outside }))).toBe('PATH_OUTSIDE_WORKSPACE');
+    expect(rejection(() => service.create({ name: 'x', path: '../outside' }))).toBe('INVALID_PATH');
+
+    // add folder
+    expect(rejection(() => service.addFolder(workspaceFile, { path: '../outside' }))).toBe('INVALID_PATH');
+    expect(rejection(() => service.addFolder(workspaceFile, { path: path.join(outside, 'elsewhere') }))).toBe(
+      'PATH_OUTSIDE_WORKSPACE',
+    );
+    expect(rejection(() => service.addFolder(workspaceFile, { path: path.join(home, 'escape') }))).toBe(
+      'PATH_OUTSIDE_WORKSPACE',
+    );
+
+    // remove folder
+    expect(rejection(() => service.removeFolder(workspaceFile, '../outside'))).toBe('INVALID_PATH');
+
+    // delete workspace
+    expect(rejection(() => service.deleteWorkspace(path.join(outside, 'theirs.code-workspace')))).toBe(
+      'PATH_OUTSIDE_WORKSPACE',
+    );
+    expect(rejection(() => service.deleteWorkspace(path.join(home, 'link.code-workspace')))).toBe(
+      'PATH_OUTSIDE_WORKSPACE',
+    );
+
+    // …and none of the escape attempts changed anything.
+    expect(fs.existsSync(path.join(outside, 'theirs.code-workspace'))).toBe(true);
+    expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(FIXTURE);
+  });
+
+  /* ------------------------------------------------------- creating a file */
+
+  describe('create', () => {
+    it('suggests the workspace root when no path is given and adds the extension', () => {
+      const created = service.create({ name: 'fresh' });
+
+      expect(created.path).toBe(path.join(home, '.reactor', 'workspaces', 'fresh.code-workspace'));
+      expect(created.folders).toEqual([]);
+      expect(fs.existsSync(created.path)).toBe(true);
+    });
+
+    it('accounts for a path that already ends in .code-workspace', () => {
+      const target = path.join(home, 'projects', 'team.code-workspace');
+      const created = service.create({ name: 'ignored', path: target, folders: [{ path: serverDir }] });
+
+      expect(created.path).toBe(target);
+      expect(created.name).toBe('team');
+      expect(created.folders.map((folder) => folder.path)).toEqual([serverDir]);
+    });
+
+    it('writes a standard workspace file: folders only, no Reactory keys (D1)', () => {
+      service.create({ name: 'standard', path: home, folders: [{ name: 'Server', path: serverDir }] });
+
+      const content = fs.readFileSync(path.join(home, 'standard.code-workspace'), 'utf8');
+      expect(JSON.parse(content)).toEqual({
+        folders: [{ name: 'Server', path: './server' }],
+      });
+    });
+
+    it('never overwrites an existing file', () => {
+      const target = path.join(home, 'taken.code-workspace');
+      fs.writeFileSync(target, '{ "folders": [] }', 'utf8');
+
+      expect(rejection(() => service.create({ name: 'taken', path: home }))).toBe('WORKSPACE_INVALID');
+      expect(fs.readFileSync(target, 'utf8')).toBe('{ "folders": [] }');
+    });
+
+    it('refuses an empty name and a name with a separator', () => {
+      expect(rejection(() => service.create({ name: '  ' }))).toBe('INVALID_PATH');
+      expect(rejection(() => service.create({ name: 'a/b' }))).toBe('INVALID_PATH');
+      expect(rejection(() => service.create({ name: 'a\\b' }))).toBe('INVALID_PATH');
+    });
+
+    it('refuses the same folder twice in one request', () => {
+      expect(
+        rejection(() =>
+          service.create({
+            name: 'dupes',
+            path: home,
+            folders: [{ path: serverDir }, { path: './server' }],
+          }),
+        ),
+      ).toBe('FOLDER_DUPLICATE');
+    });
+
+    it('refuses a folder that is not a folder on disk', () => {
+      expect(
+        rejection(() => service.create({ name: 'missing', path: home, folders: [{ path: path.join(home, 'nope') }] })),
+      ).toBe('FOLDER_MISSING');
+    });
+  });
+
+  /* ---------------------------------------------------------- adding folders */
+
+  describe('addFolder', () => {
+    it('stores a folder under the workspace folder as ./name and one outside it as an absolute path', () => {
+      const target = path.join(home, 'projects', 'x.code-workspace');
+      fs.mkdirSync(path.join(home, 'projects', 'nested'), { recursive: true });
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, '{ "folders": [] }', 'utf8');
+
+      service.addFolder(target, { name: 'Nested', path: path.join(home, 'projects', 'nested') });
+      expect(fs.readFileSync(target, 'utf8')).toContain('"path": "./nested"');
+
+      // `docs` is a sibling of `projects`, so it is stored as it is: a long
+      // `../..` chain reads worse than the path the user picked.
+      service.addFolder(target, { path: docsDir });
+      expect(fs.readFileSync(target, 'utf8')).toContain(`"path": "${docsDir}"`);
+    });
+
+    it('refuses a folder the workspace already lists', () => {
+      expect(rejection(() => service.addFolder(workspaceFile, { path: './server' }))).toBe('FOLDER_EXISTS');
+      expect(rejection(() => service.addFolder(workspaceFile, { path: serverDir }))).toBe('FOLDER_EXISTS');
+    });
+
+    it('refuses a folder that is not on disk', () => {
+      expect(rejection(() => service.addFolder(workspaceFile, { path: path.join(home, 'nope') }))).toBe('FOLDER_MISSING');
+    });
+
+    it('refuses a blank folder path', () => {
+      expect(rejection(() => service.addFolder(workspaceFile, { path: '  ' }))).toBe('INVALID_PATH');
+    });
+
+    it('refuses a missing workspace', () => {
+      expect(rejection(() => service.addFolder(path.join(home, 'nope.code-workspace'), { path: docsDir }))).toBe(
+        'WORKSPACE_NOT_FOUND',
+      );
+    });
+
+    it('leaves no temp file behind after a write', () => {
+      service.addFolder(workspaceFile, { name: 'Extra', path: docsDir });
+
+      expect(fs.readdirSync(home).filter((name) => name.includes('.tmp'))).toEqual([]);
+    });
+  });
+
+  /* -------------------------------------------------------- removing folders */
+
+  describe('removeFolder', () => {
+    it('leaves the folder on disk (D5)', () => {
+      service.removeFolder(workspaceFile, serverDir);
+
+      expect(fs.existsSync(serverDir)).toBe(true);
+      expect(fs.readdirSync(serverDir)).toEqual([]);
+    });
+
+    it('refuses a folder the workspace does not list', () => {
+      expect(rejection(() => service.removeFolder(workspaceFile, docsDir))).toBe('FOLDER_MISSING');
+    });
+
+    it('refuses a blank folder path', () => {
+      expect(rejection(() => service.removeFolder(workspaceFile, ' '))).toBe('INVALID_PATH');
+    });
+
+    it('removes the last folder and leaves an empty array', () => {
+      const removed = service.removeFolder(workspaceFile, './server');
+      const rest = service.removeFolder(workspaceFile, './client');
+      const empty = service.removeFolder(workspaceFile, '/opt/docs');
+
+      expect(removed.folders).toHaveLength(2);
+      expect(rest.folders).toHaveLength(1);
+      expect(empty.folders).toEqual([]);
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toContain('"folders": []');
+    });
+  });
+
+  /* ------------------------------------------------------- deleting a workspace */
+
+  describe('deleteWorkspace', () => {
+    it('deletes the .code-workspace file and nothing else', () => {
+      const result = service.deleteWorkspace(workspaceFile);
+
+      expect(result).toEqual({
+        __typename: 'ReactoryWorkspaceDeleteSuccess',
+        path: workspaceFile,
+        name: 'reactory',
+      });
+      expect(fs.existsSync(workspaceFile)).toBe(false);
+      // The folders it listed are untouched.
+      expect(fs.existsSync(serverDir)).toBe(true);
+      expect(fs.existsSync(clientDir)).toBe(true);
+      expect(fs.readdirSync(home).sort()).toEqual(['client', 'docs', 'server']);
+    });
+
+    it('refuses a file that is not a .code-workspace file', () => {
+      const notAWorkspace = path.join(home, 'notes.json');
+      fs.writeFileSync(notAWorkspace, '{ "folders": [] }', 'utf8');
+
+      expect(rejection(() => service.deleteWorkspace(notAWorkspace))).toBe('WORKSPACE_INVALID');
+      expect(fs.existsSync(notAWorkspace)).toBe(true);
+    });
+
+    it('refuses a .code-workspace file that is not a workspace, and keeps it', () => {
+      const broken = path.join(home, 'broken.code-workspace');
+      fs.writeFileSync(broken, 'release notes, not json', 'utf8');
+
+      expect(rejection(() => service.deleteWorkspace(broken))).toBe('WORKSPACE_INVALID');
+      expect(fs.existsSync(broken)).toBe(true);
+    });
+
+    it('refuses a missing workspace', () => {
+      expect(rejection(() => service.deleteWorkspace(path.join(home, 'nope.code-workspace')))).toBe(
+        'WORKSPACE_NOT_FOUND',
+      );
+    });
+  });
+
+  /* ------------------------------------------------- acceptance criterion 5 */
+
+  describe('defaultRoot', () => {
+    it('suggests ~/.reactor/workspaces on a desktop install', () => {
+      const root = service.defaultRoot();
+
+      expect(root.__typename).toBe('ReactoryWorkspaceDefaultRoot');
+      expect(root.path).toBe(path.join(home, '.reactor', 'workspaces'));
+      expect(root.root).toBe(root.path);
+      expect(root.source).toBe('desktop-home');
+      expect(root.writable).toBe(true);
+    });
+
+    it('suggests REACTOR_WORKSPACE_ROOT/<userId> when hosted, outside APP_DATA_ROOT', () => {
+      delete process.env.IS_DESKTOP_INSTALL;
+      process.env.REACTOR_WORKSPACE_ROOT = path.join(tmp, 'workspaces');
+
+      const root = service.defaultRoot();
+      const userId = context.user._id.toString();
+
+      expect(root.path).toBe(path.join(tmp, 'workspaces', userId));
+      expect(root.root).toBe(path.join(tmp, 'workspaces'));
+      expect(root.source).toBe('reactor-workspace-root');
+      expect(isUnderAppDataRoot(root.path)).toBe(false);
+      expect(resolveWorkspaceRoot(userId).path.startsWith(process.env.APP_DATA_ROOT)).toBe(false);
+    });
+
+    it('refuses a workspace root that is inside APP_DATA_ROOT, which the CDN publishes', () => {
+      delete process.env.IS_DESKTOP_INSTALL;
+      process.env.REACTOR_WORKSPACE_ROOT = path.join(process.env.APP_DATA_ROOT, 'workspaces');
+
+      expect(rejection(() => service.defaultRoot())).toBe('INVALID_PATH');
+      expect(rejection(() => service.create({ name: 'leak' }))).toBe('INVALID_PATH');
+
+      // …and the tree is not reachable for a workspace either.
+      const leaked = path.join(process.env.APP_DATA_ROOT, 'workspaces', context.user._id.toString());
+      fs.mkdirSync(leaked, { recursive: true });
+      expect(rejection(() => service.read(path.join(leaked, 'x.code-workspace')))).toBe('PATH_OUTSIDE_WORKSPACE');
+    });
+
+    it('falls back to the server home and still refuses a root inside APP_DATA_ROOT', () => {
+      delete process.env.IS_DESKTOP_INSTALL;
+      const root = service.defaultRoot();
+
+      expect(root.source).toBe('hosted-home');
+      expect(isUnderAppDataRoot(root.path)).toBe(false);
+    });
+
+    it('reports a root as not writable when its nearest existing folder is not', () => {
+      const blocked = path.join(tmp, 'blocked');
+      fs.mkdirSync(blocked);
+      fs.chmodSync(blocked, 0o500);
+      process.env.REACTOR_HOME_PATH = blocked;
+      try {
+        expect(service.defaultRoot().writable).toBe(false);
+      } finally {
+        fs.chmodSync(blocked, 0o700);
+      }
+    });
+
+    it('creates the suggested root when a workspace is created with no path', () => {
+      delete process.env.IS_DESKTOP_INSTALL;
+      process.env.REACTOR_WORKSPACE_ROOT = path.join(tmp, 'workspaces');
+
+      const created = service.create({ name: 'hosted' });
+
+      expect(created.path).toBe(path.join(tmp, 'workspaces', context.user._id.toString(), 'hosted.code-workspace'));
+      expect(service.read(created.path).name).toBe('hosted');
+    });
+  });
+});
