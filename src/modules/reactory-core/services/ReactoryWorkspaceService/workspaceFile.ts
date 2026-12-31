@@ -31,7 +31,21 @@ export type WorkspaceErrorCode =
   | 'FOLDER_EXISTS'
   | 'FOLDER_DUPLICATE'
   | 'NOT_A_GIT_REPO'
-  | 'GIT_UNAVAILABLE';
+  | 'GIT_UNAVAILABLE'
+  /* the git mutations (WP-07) */
+  | 'DIRTY_WORKING_TREE'
+  | 'BRANCH_EXISTS'
+  | 'BRANCH_NOT_FOUND'
+  | 'INVALID_BRANCH_NAME'
+  | 'NON_FAST_FORWARD'
+  | 'CONFLICT'
+  | 'OPERATION_IN_PROGRESS'
+  | 'AUTH_FAILED'
+  | 'REMOTE_UNREACHABLE'
+  | 'RATE_LIMITED'
+  | 'BRANCH_CHECKED_OUT'
+  | 'BRANCH_NOT_MERGED'
+  | 'NO_UPSTREAM';
 
 export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'WORKSPACE_NOT_FOUND',
@@ -43,6 +57,19 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'FOLDER_DUPLICATE',
   'NOT_A_GIT_REPO',
   'GIT_UNAVAILABLE',
+  'DIRTY_WORKING_TREE',
+  'BRANCH_EXISTS',
+  'BRANCH_NOT_FOUND',
+  'INVALID_BRANCH_NAME',
+  'NON_FAST_FORWARD',
+  'CONFLICT',
+  'OPERATION_IN_PROGRESS',
+  'AUTH_FAILED',
+  'REMOTE_UNREACHABLE',
+  'RATE_LIMITED',
+  'BRANCH_CHECKED_OUT',
+  'BRANCH_NOT_MERGED',
+  'NO_UPSTREAM',
 ];
 
 /** The one error type this feature throws. `code` is the contract. */

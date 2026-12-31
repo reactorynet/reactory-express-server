@@ -4,13 +4,19 @@ import os from 'os';
 import path from 'path';
 import { WorkspaceError } from '../../workspaceFile';
 import {
+  GIT_ALLOWED_PROTOCOLS,
+  GIT_SSH_COMMAND,
+  GIT_WRITE_TIMEOUT_MS,
   GitArgumentError,
   GitCommandError,
   SAFE_CONFIG,
   SAFE_GIT_NAME,
+  SAFE_WRITE_CONFIG,
   assertReadArgs,
+  assertWriteArgs,
   isSafeGitName,
   runGit,
+  runGitWrite,
 } from '../runner';
 
 /** `fs.rmSync` post-dates this repository's `@types/node`. */
@@ -161,5 +167,175 @@ describe('runGit', () => {
     } finally {
       process.env.PATH = saved;
     }
+  });
+});
+
+describe('assertWriteArgs — the write allow-list (WP-07, §6.2)', () => {
+  it('lets through the mutations the service offers, and only those shapes', () => {
+    expect(() => assertWriteArgs(['fetch', 'origin'])).not.toThrow();
+    expect(() => assertWriteArgs(['fetch'])).not.toThrow();
+    expect(() => assertWriteArgs(['pull', '--ff-only', 'origin', 'main'])).not.toThrow();
+    expect(() => assertWriteArgs(['pull', '--rebase', 'origin'])).not.toThrow();
+    expect(() => assertWriteArgs(['push', '--no-verify', '-u', 'origin', 'feature/x'])).not.toThrow();
+    expect(() => assertWriteArgs(['push', '--no-verify', 'origin', '--delete', 'feature/x'])).not.toThrow();
+    expect(() => assertWriteArgs(['branch', 'feature/x'])).not.toThrow();
+    expect(() => assertWriteArgs(['branch', 'feature/x', 'main'])).not.toThrow();
+    expect(() => assertWriteArgs(['branch', '-d', 'feature/x'])).not.toThrow();
+    expect(() => assertWriteArgs(['branch', '-D', 'feature/x'])).not.toThrow();
+    expect(() => assertWriteArgs(['checkout', 'feature/x'])).not.toThrow();
+    expect(() => assertWriteArgs(['checkout', '-b', 'feature/x', 'main'])).not.toThrow();
+  });
+
+  it('refuses every flag that could force, exec, re-point git or rewrite the config', () => {
+    [
+      ['push', '--force', 'origin', 'main'],
+      ['push', '--force-with-lease', 'origin', 'main'],
+      ['push', '-f', 'origin', 'main'],
+      ['push', '--exec=/bin/sh', 'origin', 'main'],
+      ['push', '--upload-pack=/bin/sh', 'origin', 'main'],
+      ['push', '--receive-pack=/bin/sh', 'origin', 'main'],
+      ['push', '-c', 'core.pager=less', 'origin', 'main'],
+      ['push', '--mirror', 'origin'],
+      ['push', '--all', 'origin'],
+      ['push', '--prune', 'origin'],
+      ['pull', '--strategy=ours', 'origin'],
+      ['pull', '--no-verify', 'origin'],
+      ['branch', '--move', 'a', 'b'],
+      ['branch', '-m', 'a', 'b'],
+      ['branch', '--set-upstream-to=origin/main'],
+      ['checkout', '--', 'file.txt'],
+      ['checkout', '-f', 'main'],
+      ['checkout', '--ours', 'file.txt'],
+      ['-c', 'core.pager=cat', 'push', 'origin', 'main'],
+    ].forEach((args) => {
+      expect(() => assertWriteArgs(args)).toThrow(GitArgumentError);
+    });
+  });
+
+  it('refuses a refspec: `+main` forces and `:main` deletes without --delete', () => {
+    expect(() => assertWriteArgs(['push', 'origin', '+main:main'])).toThrow(GitArgumentError);
+    expect(() => assertWriteArgs(['push', 'origin', ':main'])).toThrow(GitArgumentError);
+    expect(() => assertWriteArgs(['push', 'origin', 'HEAD~1:main'])).toThrow(GitArgumentError);
+  });
+
+  it('refuses a name that is not a name', () => {
+    ['-x', '--force', 'a..b', 'a@{b', 'a:(b', 'a b', 'a\\b', '/abs', 'a;rm -rf /'].forEach((name) => {
+      expect(() => assertWriteArgs(['branch', name])).toThrow(GitArgumentError);
+      expect(() => assertWriteArgs(['push', 'origin', name])).toThrow(GitArgumentError);
+    });
+  });
+
+  it('refuses an unknown subcommand, too many names, and the wrong shape', () => {
+    ['commit', 'reset', 'clean', 'config', 'remote', 'merge', 'rebase', 'gc', 'worktree', 'clone'].forEach(
+      (subcommand) => {
+        expect(() => assertWriteArgs([subcommand, 'x'])).toThrow(GitArgumentError);
+      },
+    );
+    expect(() => assertWriteArgs(['push', 'origin', 'main', 'extra'])).toThrow(GitArgumentError);
+    expect(() => assertWriteArgs(['push', 'origin', '--delete'])).toThrow(GitArgumentError);
+    // Two names on a checkout mean `<tree-ish> <path>` — which rewrites files.
+    expect(() => assertWriteArgs(['checkout', 'main', 'file.txt'])).toThrow(GitArgumentError);
+    expect(() => assertWriteArgs(['branch'])).toThrow(GitArgumentError);
+    expect(() => assertWriteArgs([])).toThrow(GitArgumentError);
+  });
+});
+
+describe('runGitWrite — the environment a mutation runs in (WP-07, §6.3-6.4)', () => {
+  let tmp: string;
+
+  beforeAll(() => {
+    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-git-write-runner-')));
+    git(tmp, ['init', '-q', '-b', 'main']);
+  });
+
+  afterAll(() => removeTree(tmp));
+
+  it('spawns git with the write config, no hooks, no credential helper and no interactive env', async () => {
+    const childProcess = require('child_process');
+    const spy = jest.spyOn(childProcess, 'execFile').mockImplementation(((
+      _file: string,
+      _args: string[],
+      _options: unknown,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      callback(null, 'ok\n', '');
+    }) as never);
+
+    let call: unknown[] = [];
+    try {
+      await expect(runGitWrite(tmp, ['push', '--no-verify', 'origin', 'main'])).resolves.toBe('ok\n');
+      call = spy.mock.calls[0] as unknown[];
+    } finally {
+      spy.mockRestore();
+    }
+
+    const [file, args, options] = call as [
+      string,
+      string[],
+      { env: Record<string, string>; timeout: number; maxBuffer: number; windowsHide: boolean },
+    ];
+    expect(file).toBe('git');
+    expect(args).toEqual([...SAFE_WRITE_CONFIG, '-C', tmp, 'push', '--no-verify', 'origin', 'main']);
+
+    // The repository cannot run a hook or name a credential helper.
+    expect(args).toContain('core.hooksPath=/dev/null');
+    expect(args).toContain('credential.helper=');
+    expect(args.filter((arg) => arg === '-c')).toHaveLength(5);
+
+    // No prompt, no system or global config, no transport this server has not
+    // allowed, no ssh config, and a lock (this is a write).
+    expect(options.env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(options.env.GIT_ASKPASS).toBe('');
+    expect(options.env.GIT_CONFIG_NOSYSTEM).toBe('1');
+    expect(options.env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    expect(options.env.GIT_ALLOW_PROTOCOL).toBe(GIT_ALLOWED_PROTOCOLS);
+    expect(options.env.GIT_ALLOW_PROTOCOL).toBe('file:https:http');
+    expect(options.env.GIT_SSH_COMMAND).toBe(GIT_SSH_COMMAND);
+    expect(options.env.GIT_SSH_COMMAND).toContain('-F /dev/null');
+    expect(options.env.GIT_OPTIONAL_LOCKS).toBe('1');
+    expect(options.timeout).toBe(GIT_WRITE_TIMEOUT_MS);
+    expect(options.maxBuffer).toBeGreaterThan(0);
+    expect(options.windowsHide).toBe(true);
+  });
+
+  it('lets the caller add to the child environment and nothing else', async () => {
+    const childProcess = require('child_process');
+    const spy = jest.spyOn(childProcess, 'execFile').mockImplementation(((
+      _file: string,
+      _args: string[],
+      _options: unknown,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      callback(null, 'ok\n', '');
+    }) as never);
+
+    let env: Record<string, string> = {};
+    try {
+      await runGitWrite(tmp, ['fetch', 'origin'], { env: { GIT_ASKPASS: '/tmp/shim.sh' } });
+      env = (spy.mock.calls[0] as unknown as [string, string[], { env: Record<string, string> }])[2].env;
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The askpass shim is the one thing a caller may point git at, and the
+    // rest of the hardening is still in place beside it.
+    expect(env.GIT_ASKPASS).toBe('/tmp/shim.sh');
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+  });
+
+  it('refuses a command line that is not on the write allow-list without spawning anything', async () => {
+    await expect(runGitWrite(tmp, ['push', '--force', 'origin', 'main'])).rejects.toBeInstanceOf(GitArgumentError);
+    await expect(runGitWrite(tmp, ['commit', '-m', 'x'])).rejects.toBeInstanceOf(GitArgumentError);
+    await expect(runGitWrite('relative/path', ['fetch'])).rejects.toBeInstanceOf(GitArgumentError);
+  });
+
+  it('runs a real write: a branch is created and the runner reports nothing', async () => {
+    // A branch needs a commit to point at.
+    git(tmp, ['commit', '-q', '--allow-empty', '-m', 'seed']);
+    await expect(runGitWrite(tmp, ['branch', 'feature/from-runner'])).resolves.toBe('');
+    expect(git(tmp, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']).split('\n')).toContain(
+      'feature/from-runner',
+    );
   });
 });

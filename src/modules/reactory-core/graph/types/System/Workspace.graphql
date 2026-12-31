@@ -116,6 +116,19 @@ type ReactoryGitBranchList {
 }
 
 """
+A git mutation that ran. `git` is the repository as the operation left it, so
+nobody has to ask for the workspace again to see the new branch or the count the
+push changed.
+"""
+type ReactoryGitOperationSuccess {
+  ok: Boolean!
+  """One sentence about what happened, e.g. `Pushed to the remote.`"""
+  message: String
+  """The repository after the operation, or null when it could not be re-read."""
+  git: ReactoryWorkspaceGitInfo
+}
+
+"""
 A refused workspace operation. The codes the client may rely on:
 
 - `WORKSPACE_NOT_FOUND` — there is no workspace file at that path
@@ -130,10 +143,37 @@ A refused workspace operation. The codes the client may rely on:
   folder is not part of this workspace; on a git read, the path is not a folder
 - `FOLDER_EXISTS` — the folder is already part of this workspace
 - `FOLDER_DUPLICATE` — the same folder is listed more than once in the request
-- `NOT_A_GIT_REPO` — the folder (or path) is not inside a git repository
+- `NOT_A_GIT_REPO` — the folder (or path) is not inside a git repository, or the
+  repository git reported for it is not inside a folder this workspace lists (a
+  listed folder that is not itself a repository root never reaches an ancestor
+  repository)
 - `GIT_UNAVAILABLE` — git is not installed on this host, or git could not read the
-  repository (a damaged index, a checkout too large to status); `details` carries
-  git's own message
+  repository (a damaged index, a checkout too large to status), or git refused a
+  mutation in a way this service does not recognise; `details` carries git's own
+  message, and the message says which of the three it was
+
+The codes a git mutation (WP-07) adds:
+
+- `INVALID_BRANCH_NAME` — a branch, remote or start-point name git would read as
+  syntax rather than a name (a leading `-`, `..`, `@{`, `:(`, a space or a path)
+- `DIRTY_WORKING_TREE` — git refused because local changes would be overwritten
+- `NON_FAST_FORWARD` — the remote has commits this branch does not; pull first
+- `BRANCH_EXISTS` — the branch to create is already there
+- `BRANCH_NOT_FOUND` — the branch to check out or delete does not exist, locally or
+  on the remote
+- `BRANCH_CHECKED_OUT` — the branch to delete is the one checked out
+- `BRANCH_NOT_MERGED` — `git branch -d` refused to delete a branch whose commits are
+  not merged; delete it with `force` to discard them
+- `NO_UPSTREAM` — the branch has no upstream branch yet; push it with `setUpstream`
+  to publish it and set one
+- `CONFLICT` — a merge, cherry-pick or revert is in progress and must be resolved
+- `OPERATION_IN_PROGRESS` — `index.lock`, a rebase, or a second mutation on the same
+  repository while the first is still running
+- `AUTH_FAILED` — the remote wants a credential, the credential was refused, the
+  wallet entry named by `credentialRef` cannot be read, or the remote needs ssh
+  (this server supports https tokens only)
+- `REMOTE_UNREACHABLE` — the remote could not be reached, or is not a repository
+- `RATE_LIMITED` — too many git mutations in the last minute for this user
 """
 type ReactoryWorkspaceError {
   code: String!
@@ -172,6 +212,7 @@ union ReactoryWorkspaceDefaultRootResult = ReactoryWorkspaceDefaultRoot | Reacto
 union ReactoryWorkspaceDeleteResult = ReactoryWorkspaceDeleteSuccess | ReactoryWorkspaceError
 union ReactoryWorkspaceGitInfoResult = ReactoryWorkspaceGitInfo | ReactoryWorkspaceError
 union ReactoryGitBranchResult = ReactoryGitBranchList | ReactoryWorkspaceError
+union ReactoryGitOpResult = ReactoryGitOperationSuccess | ReactoryWorkspaceError
 
 type Query {
   """
@@ -232,4 +273,45 @@ type Mutation {
   Refuses a path that is not a `.code-workspace` file.
   """
   ReactoryDeleteWorkspace(workspace: String!): ReactoryWorkspaceDeleteResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Fetch, then fast-forward the branch HEAD is on in `folder`'s repository.
+
+  `--ff-only` (or `--rebase` when `rebase` is set) means git refuses rather than
+  opening a merge editor: a diverged branch is `NON_FAST_FORWARD`, local changes
+  in the way are `DIRTY_WORKING_TREE`.
+
+  `credentialRef` names an entry in the caller's own secret wallet; a token is
+  never an argument. Left out, a remote that needs a credential answers
+  `AUTH_FAILED` at once rather than prompting.
+  """
+  ReactoryWorkspaceGitPull(workspace: String!, folder: String!, remote: String, branch: String, rebase: Boolean, credentialRef: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Push the current branch — or `branch` when named — of `folder`'s repository.
+  `setUpstream` sets the upstream on the first push (`-u`). Never forces: a push
+  that would overwrite a commit the remote has is `NON_FAST_FORWARD`.
+  """
+  ReactoryWorkspaceGitPush(workspace: String!, folder: String!, remote: String, branch: String, setUpstream: Boolean, credentialRef: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Create a branch. `checkout` switches to it as well; `startPoint` is the commit
+  or branch to start it from (HEAD when left out). A name that already exists is
+  `BRANCH_EXISTS`.
+  """
+  ReactoryWorkspaceGitCreateBranch(workspace: String!, folder: String!, name: String!, checkout: Boolean, startPoint: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """Switch `folder`'s repository to an existing branch. A missing branch is `BRANCH_NOT_FOUND`."""
+  ReactoryWorkspaceGitCheckout(workspace: String!, folder: String!, name: String!): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Delete the branch `name` — locally, and on `remote` when `deleteRemote` is set.
+
+  `-d` refuses to delete a branch whose commits are not merged
+  (`BRANCH_NOT_MERGED`); `force` asks for `-D`. `deleteRemote` deletes the remote
+  branch first, so a branch the remote does not have is `BRANCH_NOT_FOUND` and
+  leaves both sides as they were. The branch that is checked out cannot be
+  deleted (`BRANCH_CHECKED_OUT`).
+  """
+  ReactoryWorkspaceGitDeleteBranch(workspace: String!, folder: String!, name: String!, remote: String, deleteRemote: Boolean, force: Boolean, credentialRef: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
 }
