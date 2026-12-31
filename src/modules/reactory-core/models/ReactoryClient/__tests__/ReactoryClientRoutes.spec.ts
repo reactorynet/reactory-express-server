@@ -21,6 +21,25 @@ describe('route synchronisation at startup', () => {
     expect(result.removed).toBe(0);
   });
 
+  it('adds a route the configuration declares and the stored client does not have', async () => {
+    // REACTORY-302016408: course-outline and course-player were added to the
+    // booktutor config but never reached reactory_clients.booktutor.routes, so
+    // the PWA answered "No route matched".
+    const existing = [route('home', '/'), route('my-courses', '/courses')];
+    const configured = [
+      ...existing,
+      route('course-outline', '/courses/:courseId/outline'),
+      route('course-player', '/courses/:courseId/player'),
+    ];
+
+    const { keys, result } = await synchronize(existing, configured);
+
+    expect(keys).toEqual(['home', 'my-courses', 'course-outline', 'course-player']);
+    expect(result.added).toBe(2);
+    expect(result.removed).toBe(0);
+    expect(result.errors).toEqual([]);
+  });
+
   it('still removes a route that left the configuration', async () => {
     const { keys, result } = await synchronize([route('home', '/'), route('old', '/old')], [route('home', '/')]);
     expect(keys).toEqual(['home']);
