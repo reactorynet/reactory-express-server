@@ -18,6 +18,7 @@ import ReactorySQLResolver from './SQL/ReactorySQLResolver';
 import ReactoryGraphQLResolver from './GraphQL/ReactoryGraphQLResolver';
 import ReactoryCacheResolver from './Cache/CacheResolver';
 import ReactoryFileResolver from './ReactoryFile/ReactoryFile';
+import ReactoryWorkspaceResolver from './ReactoryWorkspace';
 import SupportResolver from './Support/SupportResolver';
 import CommentResolver from './Comment/Comment';
 import Resources from './System/Resources';
@@ -59,6 +60,7 @@ export default mergeGraphResolver([
   ReactoryGraphQLResolver,
   ReactoryCacheResolver,
   ReactoryFileResolver,
+  ReactoryWorkspaceResolver,
   TemplateResolver,
   SupportResolver,
   CommentResolver,

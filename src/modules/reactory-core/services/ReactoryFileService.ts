@@ -14,6 +14,7 @@ import logger from "@reactory/server-core/logging";
 import { template } from "lodash";
 import { roles } from "@reactory/server-core/authentication/decorators";
 import safeUrl, { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
+import { parseWorkspaceFile, resolveFolderPath } from './ReactoryWorkspaceService/workspaceFile';
 import { appendCdnAssetToken } from '@reactory/server-core/utils/url/assetTokenUrl';
 import { fileAclGrantsUser } from './FileAccessControl';
 const { APP_DATA_ROOT, CDN_ROOT } = process.env;
@@ -56,66 +57,6 @@ function isPathInsideOrEqual(candidate: string, parent: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function stripJsonComments(jsonString: string): string {
-  let insideString = false;
-  let insideSingleComment = false;
-  let insideMultiComment = false;
-  let result = '';
-
-  for (let i = 0; i < jsonString.length; i++) {
-    const char = jsonString[i];
-    const nextChar = jsonString[i + 1];
-
-    if (insideSingleComment) {
-      if (char === '\n' || char === '\r') {
-        insideSingleComment = false;
-        result += char;
-      }
-      continue;
-    }
-
-    if (insideMultiComment) {
-      if (char === '*' && nextChar === '/') {
-        insideMultiComment = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (insideString) {
-      result += char;
-      if (char === '\\') {
-        result += nextChar;
-        i++;
-      } else if (char === '"') {
-        insideString = false;
-      }
-      continue;
-    }
-
-    if (char === '"') {
-      insideString = true;
-      result += char;
-      continue;
-    }
-
-    if (char === '/' && nextChar === '/') {
-      insideSingleComment = true;
-      i++;
-      continue;
-    }
-
-    if (char === '/' && nextChar === '*') {
-      insideMultiComment = true;
-      i++;
-      continue;
-    }
-
-    result += char;
-  }
-
-  return result.replace(/,(\s*[}\]])/g, '$1');
-}
 
 export class ReactoryFileService
   implements Reactory.Service.IReactoryFileService
@@ -217,28 +158,20 @@ export class ReactoryFileService
       let workspaceFolders: { name: string; path: string }[] = [];
 
       try {
-        const fileContent = fs.readFileSync(workspaceFilePath, "utf8");
-        const cleanContent = stripJsonComments(fileContent);
-        const workspaceJson = JSON.parse(cleanContent);
+        // One JSONC reader for the whole feature (ReactoryWorkspaceService owns
+        // it): comments, trailing commas and a BOM, the dialect VS Code writes.
+        const { entries } = parseWorkspaceFile(fs.readFileSync(workspaceFilePath, "utf8"));
 
-        if (Array.isArray(workspaceJson.folders)) {
-          workspaceJson.folders.forEach((f: { name?: string; path: string }) => {
-            if (!f || !f.path) return;
-            let resolvedFolderPath: string;
-            if (path.isAbsolute(f.path)) {
-              resolvedFolderPath = f.path;
-            } else {
-              resolvedFolderPath = path.resolve(workspaceDir, f.path);
-            }
-            const folderName = f.name || path.basename(resolvedFolderPath);
-            if (fs.existsSync(resolvedFolderPath)) {
-              workspaceFolders.push({
-                name: folderName,
-                path: resolvedFolderPath,
-              });
-            }
-          });
-        }
+        entries.forEach((f) => {
+          const resolvedFolderPath = resolveFolderPath(workspaceDir, f.path);
+          const folderName = f.name || path.basename(resolvedFolderPath);
+          if (fs.existsSync(resolvedFolderPath)) {
+            workspaceFolders.push({
+              name: folderName,
+              path: resolvedFolderPath,
+            });
+          }
+        });
       } catch (err) {
         logger.error(`ReactoryFileService.getUserFiles: Failed to parse workspace file ${workspaceFilePath}`, err);
         return emptyWorkspaceListing();
