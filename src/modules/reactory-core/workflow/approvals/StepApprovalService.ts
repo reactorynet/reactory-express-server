@@ -341,6 +341,13 @@ export class StepApprovalService {
       details: { kind: `workflow_step_approval.${answered.status}`, requestId: answered.id, workflowId: label, stepId: answered.step.id },
     }, now);
     await this.wake(answered);
+    if (answer.scope === 'run') {
+      try {
+        await this.coverOpenRequests(answered);
+      } catch (error) {
+        this.log('warn', `Step approval ${answered.id}: the run's other open requests could not be covered`, error);
+      }
+    }
     return answered;
   }
 
@@ -372,14 +379,16 @@ export class StepApprovalService {
 
   /**
    * Stop using a request (pending or approved) because what the step would
-   * run changed or the approver may no longer approve. The caller asks a new
-   * one; the run is not woken.
+   * run changed, the approver may no longer approve, or an approval for the
+   * rest of the run now covers it. The caller asks a new one, or uses the
+   * run's approval; the run is woken only when `wake` says so.
    */
-  async supersede(request: IStepApprovalRequest, reason: string): Promise<IStepApprovalRequest | null> {
+  async supersede(request: IStepApprovalRequest, reason: string, options: { wake?: boolean } = {}): Promise<IStepApprovalRequest | null> {
     const now = this.now();
     const superseded = await this.deps.store.transition(request.id, ['pending', 'approved'], {
       status: 'superseded',
       closed: { reason, at: now },
+      wake: options.wake === true,
       at: now,
     });
     if (!superseded) return null;
@@ -390,7 +399,26 @@ export class StepApprovalService {
       extra: { reason },
     });
     await this.closeTaskQuietly(superseded, now);
+    if (options.wake) await this.wake(superseded);
     return superseded;
+  }
+
+  /**
+   * An approval for the rest of a run covers the run's requests that are
+   * still open for a step it lists: each is superseded, naming the approval,
+   * and its execution is woken to run under it (the step checks the
+   * approver's standing and the promotion there, as for any covered step).
+   */
+  async coverOpenRequests(approval: IStepApprovalRequest): Promise<number> {
+    if (approval.status !== 'approved' || approval.answer?.scope !== 'run') return 0;
+    let covered = 0;
+    for (const open of await this.deps.store.listPendingForInstance(approval.instanceId, STEP_APPROVAL_LIST_LIMIT * 10)) {
+      if (open.id === approval.id || open.clientKey !== approval.clientKey) continue;
+      if (!approval.privilegedSteps.some((step) => step.id === open.step.id && step.type === open.step.type)) continue;
+      const done = await this.supersede(open, `Covered by approval ${approval.id} for the rest of the run.`, { wake: true });
+      if (done) covered += 1;
+    }
+    return covered;
   }
 
   /** Close a request that can no longer be answered, and wake the run so that it ends. */

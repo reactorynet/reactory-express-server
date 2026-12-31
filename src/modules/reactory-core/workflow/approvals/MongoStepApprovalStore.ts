@@ -153,6 +153,12 @@ export class MongoStepApprovalStore implements IStepApprovalStore {
     return doc ? toStepApprovalRequest(doc) : null;
   }
 
+  async listPendingForInstance(instanceId: string, limit: number): Promise<IStepApprovalRequest[]> {
+    const docs = await this.model.find({ status: 'pending', instanceId: String(instanceId) })
+      .sort({ requestedAt: 1, _id: 1 }).limit(limit).lean().exec();
+    return (docs || []).map(toStepApprovalRequest);
+  }
+
   async listPending(clientKey: string, limit: number): Promise<IStepApprovalRequest[]> {
     const docs = await this.model.find({ status: 'pending', clientKey: String(clientKey) })
       .sort({ requestedAt: -1, _id: -1 }).limit(limit).lean().exec();

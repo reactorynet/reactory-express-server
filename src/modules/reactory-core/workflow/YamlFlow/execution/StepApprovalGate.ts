@@ -19,7 +19,9 @@
  *   a new request is made.
  * - an approval "for the rest of this run" in force on the same run covers
  *   the version's listed privileged steps the same way, without a
- *   fingerprint of its own, its approver's standing checked at each one.
+ *   fingerprint of its own, its approver's standing checked at each one. It
+ *   also covers an execution whose own request is still open: that request
+ *   is superseded, naming the run's approval.
  *
  * One execution is one engine execution pointer: a loop iteration is its own
  * pointer, and so its own request; a retry or a resume of the same pointer is
@@ -150,7 +152,29 @@ export async function gateStepApproval(args: {
     return { kind: 'run', request, approverContext };
   };
 
+  /** The approval for the rest of this run that covers this step, if one is in force. */
+  const coveringRunApproval = async (excludeId?: string): Promise<IStepApprovalRequest | null> => {
+    const forRun = await service.store.runScopeApproval(instanceId);
+    return forRun && forRun.id !== excludeId && forRun.clientKey === clientKey && covers(forRun, step) ? forRun : null;
+  };
+  /** Run this execution under the run's approval, superseding its own open request. Null when the approval no longer holds. */
+  const underRunApproval = async (forRun: IStepApprovalRequest, open: IStepApprovalRequest | null): Promise<StepApprovalGateResult | null> => {
+    const used = await useApproval(forRun, false);
+    if (used && open) {
+      if (used.kind === 'run') await service.supersede(open, `Covered by approval ${forRun.id} for the rest of the run.`);
+      else if (used.kind === 'end') await service.close(open, used.reason);
+    }
+    return used;
+  };
+
   let latest = await service.store.latestForExecution(instanceId, executionId);
+  if (latest && latest.status === 'pending') {
+    const forRun = await coveringRunApproval(latest.id);
+    if (forRun) {
+      const used = await underRunApproval(forRun, latest);
+      if (used) return used;
+    }
+  }
   if (latest && latest.status === 'pending' && latest.expiresAt.getTime() <= service.now().getTime()) {
     // Overdue: expire it here as the sweep would. Another server may have
     // answered, or expired it, first; one conditional write decided which.
@@ -176,8 +200,8 @@ export async function gateStepApproval(args: {
     }
   }
 
-  const forRun = await service.store.runScopeApproval(instanceId);
-  if (forRun && forRun.id !== latest?.id && forRun.clientKey === clientKey && covers(forRun, step)) {
+  const forRun = await coveringRunApproval(latest?.id);
+  if (forRun) {
     const used = await useApproval(forRun, false);
     if (used) return used;
   }
@@ -196,6 +220,13 @@ export async function gateStepApproval(args: {
     view: { configuration: view.configuration, truncated: view.truncated },
     privilegedSteps: privilegedStepsOf(bound.steps, args.registry),
   });
+  // An approval for the rest of the run written while this request was made
+  // did not see it among the run's open requests: look once more.
+  const lateForRun = await coveringRunApproval(request.id);
+  if (lateForRun) {
+    const used = await underRunApproval(lateForRun, request);
+    if (used) return used;
+  }
   return { kind: 'wait', request };
 }
 

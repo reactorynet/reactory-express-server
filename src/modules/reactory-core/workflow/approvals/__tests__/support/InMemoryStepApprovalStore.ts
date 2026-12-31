@@ -83,6 +83,14 @@ export class InMemoryStepApprovalStore implements IStepApprovalStore {
     return clone(Array.from(this.records.values()).find((record) => record.taskId === String(taskId)) ?? null);
   }
 
+  async listPendingForInstance(instanceId: string, limit: number): Promise<IStepApprovalRequest[]> {
+    return Array.from(this.records.values())
+      .filter((record) => record.status === 'pending' && record.instanceId === String(instanceId))
+      .sort((a, b) => -newest(a, b))
+      .slice(0, limit)
+      .map(clone);
+  }
+
   async listPending(clientKey: string, limit: number): Promise<IStepApprovalRequest[]> {
     return Array.from(this.records.values())
       .filter((record) => record.status === 'pending' && record.clientKey === String(clientKey))

@@ -107,6 +107,16 @@ export function describeStepApprovalStore(label: string, storeFor: () => IStepAp
       expect((await store.findUnwoken(now, 100)).map((request) => request.id)).not.toContain(due.id);
     });
 
+    it('lists the pending requests of one run, oldest first', async () => {
+      const a = await store.create(newRequest({ instanceId: 'run-p', executionId: 'a', requestedAt: new Date(Date.UTC(2026, 11, 31, 10)) }));
+      const b = await store.create(newRequest({ instanceId: 'run-p', executionId: 'b', requestedAt: new Date(Date.UTC(2026, 11, 31, 11)) }));
+      const done = await store.create(newRequest({ instanceId: 'run-p', executionId: 'c' }));
+      await store.create(newRequest({ instanceId: 'run-q', executionId: 'a' }));
+      await store.transition(done.id, ['pending'], { status: 'expired', closed: { reason: 'late', at: new Date() }, at: new Date() });
+      expect((await store.listPendingForInstance('run-p', 10)).map((request) => request.id)).toEqual([a.id, b.id]);
+      expect((await store.listPendingForInstance('run-p', 1)).map((request) => request.id)).toEqual([a.id]);
+    });
+
     it('counts the executions that ran under a request', async () => {
       const created = await store.create(newRequest());
       const at = new Date();

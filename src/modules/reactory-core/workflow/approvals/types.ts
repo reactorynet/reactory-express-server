@@ -148,6 +148,8 @@ export interface IStepApprovalStore {
   /** The newest approval for the rest of the run that is still in force. */
   runScopeApproval(instanceId: string): Promise<IStepApprovalRequest | null>;
   findByTaskId(taskId: string): Promise<IStepApprovalRequest | null>;
+  /** The pending requests of one run, oldest first. */
+  listPendingForInstance(instanceId: string, limit: number): Promise<IStepApprovalRequest[]>;
   /** Pending requests of a client, newest first. */
   listPending(clientKey: string, limit: number): Promise<IStepApprovalRequest[]>;
   transition(id: string, from: StepApprovalStatus[], change: IStepApprovalTransition): Promise<IStepApprovalRequest | null>;

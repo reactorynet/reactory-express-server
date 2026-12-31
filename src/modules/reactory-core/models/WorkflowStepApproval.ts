@@ -115,7 +115,7 @@ const WorkflowStepApprovalSchema = new mongoose.Schema<IWorkflowStepApprovalDocu
 
 // One execution's requests, newest first.
 WorkflowStepApprovalSchema.index({ instanceId: 1, executionId: 1, requestedAt: -1 });
-// Approvals for the rest of a run.
+// Approvals for the rest of a run, and a run's open requests.
 WorkflowStepApprovalSchema.index({ instanceId: 1, status: 1, 'answer.scope': 1 });
 // Open requests of a client, and the expiry sweep.
 WorkflowStepApprovalSchema.index({ status: 1, clientKey: 1, requestedAt: -1 });

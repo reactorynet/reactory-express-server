@@ -763,6 +763,46 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
       expect(requestsOf(runId)).toHaveLength(2);
     });
 
+    const twoOpen = async (runId: string): Promise<IStepApprovalRequest[]> => {
+      let pending: IStepApprovalRequest[] = [];
+      await waitFor(async () => {
+        pending = requestsOf(runId).filter((request) => request.status === 'pending');
+        return pending.length === 2 && (await Promise.all(pending.map(async (request) => {
+          const run = await instance(runId);
+          return (run.executionPointers || []).some((pointer: any) => pointer.eventKey === request.id && !pointer.eventPublished);
+        }))).every(Boolean);
+      }, 30000, 'both iterations to wait');
+      return pending;
+    };
+
+    it('for the rest of the run, it also covers the run\'s requests already open: both iterations run as the approver', async () => {
+      const runId = await start(member(), 'Loop', { items: [1, 2] });
+      const [first, second] = await twoOpen(runId);
+      await admin().answerStepApproval(first.id, 'APPROVE_FOR_RUN');
+      expect(await finished(runId)).toMatchObject({ status: COMPLETE });
+      expect(runsOf(runId, 'each')).toEqual([expect.objectContaining({ userId: ADMIN._id }), expect.objectContaining({ userId: ADMIN._id })]);
+      expect(await store.getById(second.id)).toMatchObject({
+        status: 'superseded', closed: { reason: `Covered by approval ${first.id} for the rest of the run.` },
+      });
+      expect(auditsOf(first.id, 'workflow_step_approval.execute')).toHaveLength(2);
+      expect(requestsOf(runId)).toHaveLength(2);
+    });
+
+    it('an open request for a step the approval does not list stays pending', async () => {
+      const runId = await start(member(), 'Loop', { items: [1, 2] });
+      const [first, second] = await twoOpen(runId);
+      // As if the step were not among the version's privileged steps.
+      store.poke(first.id, { privilegedSteps: [{ id: 'other', type: 'custom' }] });
+      await admin().answerStepApproval(first.id, 'APPROVE_FOR_RUN');
+      await waitFor(async () => runsOf(runId, 'each').length === 1, 30000, 'the answered iteration to run');
+      await sleep(400);
+      expect(runsOf(runId, 'each')).toHaveLength(1);
+      expect((await store.getById(second.id))?.status).toBe('pending');
+      expect((await instance(runId)).status).toBe(RUNNABLE);
+      await owner().answerStepApproval(second.id, 'REJECT', 'Only one of them');
+      expect(await finished(runId)).toMatchObject({ status: TERMINATED });
+    });
+
     it('for the rest of the run: a later privileged step runs without a new request, each execution audited', async () => {
       const runId = await start(member(), 'Multi');
       const first = await waiting(runId, 'p1');
