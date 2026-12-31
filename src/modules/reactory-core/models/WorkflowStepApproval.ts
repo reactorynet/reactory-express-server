@@ -25,6 +25,7 @@ export interface IWorkflowStepApprovalDocument extends mongoose.Document {
   expiresAt: Date;
   fingerprint: string;
   view: { configuration?: unknown; truncated: boolean };
+  privilegedSteps: Array<{ id: string; type: string }>;
   status: string;
   answer?: {
     by: string;
@@ -74,6 +75,7 @@ const WorkflowStepApprovalSchema = new mongoose.Schema<IWorkflowStepApprovalDocu
       configuration: { type: Mixed, default: null },
       truncated: { type: Boolean, default: false },
     },
+    privilegedSteps: { type: [StepRefSchema], default: [] },
     status: {
       type: String,
       required: true,
@@ -87,7 +89,7 @@ const WorkflowStepApprovalSchema = new mongoose.Schema<IWorkflowStepApprovalDocu
           byEmail: { type: String, default: null },
           at: { type: Date, required: true },
           decision: { type: String, required: true, enum: ['approve', 'reject'] },
-          scope: { type: String, default: null, enum: ['once', null] },
+          scope: { type: String, default: null, enum: ['once', 'run', null] },
           reason: { type: String, default: null },
           samePerson: { type: Boolean, default: false },
           grant: { type: String, required: true, enum: ['owner', 'client_admin'] },
@@ -113,6 +115,8 @@ const WorkflowStepApprovalSchema = new mongoose.Schema<IWorkflowStepApprovalDocu
 
 // One execution's requests, newest first.
 WorkflowStepApprovalSchema.index({ instanceId: 1, executionId: 1, requestedAt: -1 });
+// Approvals for the rest of a run.
+WorkflowStepApprovalSchema.index({ instanceId: 1, status: 1, 'answer.scope': 1 });
 // Open requests of a client, and the expiry sweep.
 WorkflowStepApprovalSchema.index({ status: 1, clientKey: 1, requestedAt: -1 });
 WorkflowStepApprovalSchema.index({ status: 1, expiresAt: 1 });

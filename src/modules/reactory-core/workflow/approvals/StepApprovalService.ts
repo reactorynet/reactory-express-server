@@ -130,6 +130,7 @@ export interface IStepApprovalExecution {
   step: IStepRef;
   fingerprint: string;
   view: { configuration: unknown; truncated: boolean };
+  privilegedSteps: IStepRef[];
 }
 
 const text = (value: unknown): string | null => {
@@ -191,6 +192,7 @@ export class StepApprovalService {
       expiresAt: new Date(now.getTime() + expiry),
       fingerprint: execution.fingerprint,
       view: { configuration: execution.view.configuration, truncated: execution.view.truncated },
+      privilegedSteps: execution.privilegedSteps.map((step) => ({ ...step })),
     };
     const request = await this.deps.store.create(fresh);
 
@@ -268,7 +270,7 @@ export class StepApprovalService {
     if (!request || !right.allowed) throw new StepApprovalNotFoundError();
 
     const decision = args.decision;
-    if (decision !== 'approve_once' && decision !== 'reject') {
+    if (decision !== 'approve_once' && decision !== 'approve_for_run' && decision !== 'reject') {
       throw new BadRequestError(`Unknown answer "${String(decision)}"`);
     }
     const reason = text(args.reason);
@@ -304,7 +306,7 @@ export class StepApprovalService {
       byEmail: text(args.callerEmail),
       at: now,
       decision: decision === 'reject' ? 'reject' : 'approve',
-      scope: decision === 'reject' ? null : 'once',
+      scope: decision === 'reject' ? null : decision === 'approve_for_run' ? 'run' : 'once',
       reason: reason ? clip(reason, STEP_APPROVAL_REASON_LIMIT) : null,
       samePerson: right.samePerson,
       grant: right.grant,
@@ -334,7 +336,7 @@ export class StepApprovalService {
         : `Step "${answered.step.id}" of ${label} was approved`,
       text: decision === 'reject'
         ? `Your run of ${label} ends: step "${answered.step.id}" was rejected. Reason: ${answer.reason}`
-        : `Your run of ${label} continues: step "${answered.step.id}" was approved.`,
+        : `Your run of ${label} continues: step "${answered.step.id}" was approved${answer.scope === 'run' ? ' for the rest of the run' : ''}.`,
       link: STEP_APPROVAL_LINK,
       details: { kind: `workflow_step_approval.${answered.status}`, requestId: answered.id, workflowId: label, stepId: answered.step.id },
     }, now);

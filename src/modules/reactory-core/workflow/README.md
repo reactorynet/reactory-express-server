@@ -1142,7 +1142,7 @@ each acting from the run's client, with an enabled membership there. Not the sta
 
 **Exactly that runs.** An approval is bound to the fingerprint: a SHA-256 over the version's content hash, the step id and type, and the resolved configuration (secrets by name and place, never by value). When the step is about to run it is resolved again; if the fingerprint differs, because something the step refers to changed while the request waited, the approval is not used: the request is closed as superseded and a new one is made. References to the environment are not part of the fingerprint, and a step that reads run data by some other means than `${…}` in its configuration (for example `user_activity`'s `propsMap` paths) is bound only by what its configuration says.
 
-**How far one approval goes.** One execution of one step. An execution is one engine execution pointer: each iteration of a loop asks for itself (the iterations of a `for_each` run side by side, so their requests are open at once), while a retry of the same execution under its retry policy, or its resume after a wait of its own, is still covered. Standing approvals for a version do not exist.
+**How far one approval goes.** One execution of one step. An execution is one engine execution pointer: each iteration of a loop asks for itself (the iterations of a `for_each` run side by side, so their requests are open at once), while a retry of the same execution under its retry policy, or its resume after a wait of its own, is still covered. The approver may instead answer `APPROVE_FOR_RUN`: this execution, and every privileged step of the version listed on the request (`privilegedSteps`, by id and type), for the rest of **that run instance** only, never a run it starts through `invoke_workflow`. The approver's standing is checked at each covered execution, each one is audited, and when it no longer holds, the approval is superseded and a new request is made. Standing approvals for a version do not exist.
 
 **Rejection and expiry.** A rejection needs a reason. The run ends as Terminated, recorded the way a refusal is (instance log, `__errors`, termination reason with the approver and their reason); it is not retried and `continueOnError` does not skip it. A request nobody answers expires after the client's period (`workflow.approvals.expiry`, default 7 days, from 1 hour to 30 days; `docs/ENVIRONMENT_CONFIGURATION.md` section 11) and ends the run the same way. Expiry survives a restart: every server sweeps for expired requests at start and every minute. On several servers exactly one outcome wins: an answer and an expiry change the request's state with one conditional write each, and only the one that applied it wakes the run. A wake that a crash left unpublished is published again by the next sweep. A request whose run was cancelled, finished or deleted, or whose version's promotion was withdrawn, cannot be approved: an attempt closes it, and a run that still waits on it ends.
 
@@ -1152,7 +1152,7 @@ each acting from the run's client, with an enabled membership there. Not the sta
 
 **What readers of the run see.** Those who can read the run (its starter, workflow administrators and operators of its client, platform roles) see that it waits, and for which step: the run's data has `__approval: { status: "waiting", stepId, stepType, requestedAt, expiresAt }`, and its waiting pointer names the event. There is no new event on the live activity stream.
 
-**Audit** (resource type `workflow_step_approval`, in the workflow audit log under `APPROVAL`): `workflow_step_approval.request`, `.approve` (with `samePerson`), `.reject`, `.expire`, `.supersede`, `.close`, and `.execute` for every execution under an approval. Each carries the request, workflow, version, content hash, run, step, fingerprint, owner, starter and approver; never a secret value, the resolved configuration or the approver's reason.
+**Audit** (resource type `workflow_step_approval`, in the workflow audit log under `APPROVAL`): `workflow_step_approval.request`, `.approve` (with `scope` `once` or `run` and `samePerson`), `.reject`, `.expire`, `.supersede`, `.close`, and `.execute` for every execution under an approval. Each carries the request, workflow, version, content hash, run, step, fingerprint, owner, starter and approver; never a secret value, the resolved configuration or the approver's reason.
 
 **The calls**, for the client's card:
 
@@ -1170,13 +1170,14 @@ query Approval($id: String!) {
     id status nameSpace name version contentHash
     startedBy { id email name } step { id type }
     configuration configurationTruncated fingerprint
+    privilegedSteps { id type }
     requestedAt expiresAt callerStartedRun
     answeredAt answeredById decision scope reason
   }
 }
 
 mutation Answer($id: String!, $decision: WorkflowStepApprovalDecision!, $reason: String) {
-  # decision: APPROVE_ONCE, or REJECT (reason required)
+  # decision: APPROVE_ONCE, APPROVE_FOR_RUN, or REJECT (reason required)
   answerWorkflowStepApproval(id: $id, decision: $decision, reason: $reason) {
     request { id status decision scope answeredAt }
   }

@@ -3061,7 +3061,7 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
     return getStepApproval(this.context, await this.getWorkflowAccess().getPrincipal(), id);
   }
 
-  /** Answer a step approval request: APPROVE_ONCE or REJECT (with a reason). */
+  /** Answer a step approval request: APPROVE_ONCE, APPROVE_FOR_RUN or REJECT (with a reason). */
   async answerStepApproval(id: string, decision: string, reason?: string | null): Promise<{ request: IStepApprovalView }> {
     return answerStepApproval(this.context, await this.getWorkflowAccess().getPrincipal(), id, decision, reason);
   }

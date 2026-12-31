@@ -464,6 +464,7 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
     step: { id: 'probe', type: 'custom' },
     fingerprint: 'f'.repeat(64),
     view: { configuration: { said: 'hello' }, truncated: false },
+    privilegedSteps: [{ id: 'probe', type: 'custom' }],
   });
   approvalRun.executionPointers.push({
     id: 'run-approval-probe', stepName: 'probe', eventName: STEP_APPROVAL_EVENT, eventKey: approvalRequest.id, eventPublished: false, active: false, status: 5,

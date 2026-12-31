@@ -72,6 +72,13 @@ export class InMemoryStepApprovalStore implements IStepApprovalStore {
     return clone(found[0] ?? null);
   }
 
+  async runScopeApproval(instanceId: string): Promise<IStepApprovalRequest | null> {
+    const found = Array.from(this.records.values())
+      .filter((record) => record.instanceId === String(instanceId) && record.status === 'approved' && record.answer?.scope === 'run')
+      .sort(newest);
+    return clone(found[0] ?? null);
+  }
+
   async findByTaskId(taskId: string): Promise<IStepApprovalRequest | null> {
     return clone(Array.from(this.records.values()).find((record) => record.taskId === String(taskId)) ?? null);
   }

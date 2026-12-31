@@ -12,7 +12,7 @@
  *   it does not exist, the same as for a request that does not exist.
  * - What a request shows: the workflow and version, who started the run, the
  *   step id and type, the step's resolved configuration with every secret by
- *   name only, and the request's own state.
+ *   name only, the version's privileged steps, and the request's own state.
  *   Not the run id, and nothing else of the run.
  */
 import type Reactory from '@reactorynet/reactory-core';
@@ -39,18 +39,20 @@ export interface IStepApprovalView {
   configuration: unknown;
   configurationTruncated: boolean;
   fingerprint: string;
+  privilegedSteps: Array<{ id: string; type: string }>;
   requestedAt: Date;
   expiresAt: Date;
   callerStartedRun: boolean;
   answeredAt: Date | null;
   answeredById: string | null;
-  decision: 'APPROVE_ONCE' | 'REJECT' | null;
-  scope: 'ONCE' | null;
+  decision: 'APPROVE_ONCE' | 'APPROVE_FOR_RUN' | 'REJECT' | null;
+  scope: 'ONCE' | 'RUN' | null;
   reason: string | null;
 }
 
 const DECISIONS: Readonly<Record<string, StepApprovalDecision>> = Object.freeze({
   APPROVE_ONCE: 'approve_once',
+  APPROVE_FOR_RUN: 'approve_for_run',
   REJECT: 'reject',
 });
 
@@ -58,7 +60,7 @@ export function presentStepApproval(request: IStepApprovalRequest, principal: IW
   const answer = request.answer;
   let decision: IStepApprovalView['decision'] = null;
   if (answer?.decision === 'reject') decision = 'REJECT';
-  else if (answer?.decision === 'approve') decision = 'APPROVE_ONCE';
+  else if (answer?.decision === 'approve') decision = answer.scope === 'run' ? 'APPROVE_FOR_RUN' : 'APPROVE_ONCE';
   return {
     id: request.id,
     status: request.status.toUpperCase(),
@@ -71,13 +73,14 @@ export function presentStepApproval(request: IStepApprovalRequest, principal: IW
     configuration: request.view.configuration,
     configurationTruncated: request.view.truncated,
     fingerprint: request.fingerprint,
+    privilegedSteps: request.privilegedSteps.map((step) => ({ id: step.id, type: step.type })),
     requestedAt: request.requestedAt,
     expiresAt: request.expiresAt,
     callerStartedRun: !!principal?.userId && String(principal.userId).toLowerCase() === request.starter.id.toLowerCase(),
     answeredAt: answer?.at ?? null,
     answeredById: answer?.by ?? null,
     decision,
-    scope: answer?.scope === 'once' ? 'ONCE' : null,
+    scope: answer?.scope === 'run' ? 'RUN' : answer?.scope === 'once' ? 'ONCE' : null,
     reason: answer?.reason ?? null,
   };
 }

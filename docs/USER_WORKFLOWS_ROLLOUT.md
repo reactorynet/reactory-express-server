@@ -174,7 +174,7 @@ Written through `core.ReactoryAuditService`. The first four groups are in the wo
 | `workflow_settings.user_workflows` | `workflow_settings` | The switch is turned on or off through the admin API. | |
 | `workflow_run.delete` | `workflow_run` | Run history is deleted: one run, a batch, or a workflow's history cleared. | The caller, the client, the run ids or workflow, and how many were deleted. Only when something was deleted. |
 | `workflow_step_approval.request` | `workflow_step_approval` | A run of a promoted version by someone other than its owner reaches a privileged step. | The request, workflow, version, content hash, run, step, fingerprint, owner and starter. Never a secret value or the step's resolved configuration. |
-| `workflow_step_approval.approve`, `.reject` | `workflow_step_approval` | A request is answered. | The approver and `samePerson` (the approver started the run). Not the approver's reason. |
+| `workflow_step_approval.approve`, `.reject` | `workflow_step_approval` | A request is answered. | The approver, `scope` (`once` or `run`) and `samePerson` (the approver started the run). Not the approver's reason. |
 | `workflow_step_approval.expire`, `.supersede`, `.close` | `workflow_step_approval` | A request expires, is replaced by a new one (what the step would run changed, or the approver may no longer approve), or can no longer be answered (the run stopped waiting, or the promotion was withdrawn). | |
 | `workflow_step_approval.execute` | `workflow_step_approval` | A step runs under an approval. | One per execution, with the step that ran. |
 | `user_secret.set`, `.remove` | `user_secret` | A user sets or removes a secret. | Never the value. |

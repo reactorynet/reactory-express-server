@@ -16,7 +16,7 @@ export const STEP_APPROVAL_EVENT = 'workflow.step_approval.answered';
 
 /**
  * - `pending`: waiting for an answer;
- * - `approved`: approved for one execution;
+ * - `approved`: approved, once or for the rest of the run (`answer.scope`);
  * - `rejected`: rejected with a reason; the run ends;
  * - `expired`: not answered in time; the run ends;
  * - `superseded`: no longer used, because what the step would run changed,
@@ -30,11 +30,11 @@ export const STEP_APPROVAL_STATUSES: readonly StepApprovalStatus[] = Object.free
   'pending', 'approved', 'rejected', 'expired', 'superseded', 'closed',
 ]);
 
-/** One execution of the step. */
-export type StepApprovalScope = 'once';
+/** One execution of the step, or every listed privileged step for the rest of the run. */
+export type StepApprovalScope = 'once' | 'run';
 
 /** What an approver answers. */
-export type StepApprovalDecision = 'approve_once' | 'reject';
+export type StepApprovalDecision = 'approve_once' | 'approve_for_run' | 'reject';
 
 /** Why an approver may answer: they own the workflow, or administer the run's client. */
 export type StepApprovalGrant = 'owner' | 'client_admin';
@@ -102,6 +102,8 @@ export interface IStepApprovalRequest {
   /** Hash of the content hash, the step id and type, and the resolved configuration (`StepApprovalPreview.ts`). */
   fingerprint: string;
   view: IStepApprovalView;
+  /** Every privileged step of the version: what "for the rest of this run" covers. */
+  privilegedSteps: IStepRef[];
   status: StepApprovalStatus;
   answer: IStepApprovalAnswer | null;
   /** Why the request ended without an answer that is still in force, and when. */
@@ -143,6 +145,8 @@ export interface IStepApprovalStore {
   getById(id: string): Promise<IStepApprovalRequest | null>;
   /** The newest request for one execution of a step. */
   latestForExecution(instanceId: string, executionId: string): Promise<IStepApprovalRequest | null>;
+  /** The newest approval for the rest of the run that is still in force. */
+  runScopeApproval(instanceId: string): Promise<IStepApprovalRequest | null>;
   findByTaskId(taskId: string): Promise<IStepApprovalRequest | null>;
   /** Pending requests of a client, newest first. */
   listPending(clientKey: string, limit: number): Promise<IStepApprovalRequest[]>;

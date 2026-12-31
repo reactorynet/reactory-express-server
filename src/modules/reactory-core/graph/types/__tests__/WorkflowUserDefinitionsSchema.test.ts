@@ -142,13 +142,13 @@ describe('the workflow definition contract', () => {
     expect(String(schema.getQueryType()!.getFields().workflowStepApproval.type)).toBe('WorkflowStepApproval');
     expect(args('Mutation', 'answerWorkflowStepApproval')).toEqual({ id: 'String!', decision: 'WorkflowStepApprovalDecision!', reason: 'String' });
     expect(String(schema.getMutationType()!.getFields().answerWorkflowStepApproval.type)).toBe('WorkflowStepApprovalAnswer!');
-    expect(enumValues('WorkflowStepApprovalDecision')).toEqual(['APPROVE_ONCE', 'REJECT']);
+    expect(enumValues('WorkflowStepApprovalDecision')).toEqual(['APPROVE_ONCE', 'APPROVE_FOR_RUN', 'REJECT']);
     expect(enumValues('WorkflowStepApprovalStatus')).toEqual(['PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'SUPERSEDED', 'CLOSED']);
     expect(fieldTypes('WorkflowStepApproval')).toEqual({
       id: 'String!', status: 'WorkflowStepApprovalStatus!', nameSpace: 'String!', name: 'String!', version: 'String!',
       contentHash: 'String!', startedBy: 'WorkflowStepApprovalPerson!', step: 'WorkflowStepApprovalStep!',
       configuration: 'JSON', configurationTruncated: 'Boolean!', fingerprint: 'String!',
-      requestedAt: 'DateTime!', expiresAt: 'DateTime!',
+      privilegedSteps: '[WorkflowStepApprovalStep!]!', requestedAt: 'DateTime!', expiresAt: 'DateTime!',
       callerStartedRun: 'Boolean!', answeredAt: 'DateTime', answeredById: 'String',
       decision: 'WorkflowStepApprovalDecision', scope: 'WorkflowStepApprovalScope', reason: 'String',
     });

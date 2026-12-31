@@ -39,7 +39,7 @@ export function toStepApprovalRequest(doc: any): IStepApprovalRequest {
       byEmail: text(doc.answer.byEmail),
       at: date(doc.answer.at) as Date,
       decision: doc.answer.decision === 'approve' ? 'approve' as const : 'reject' as const,
-      scope: doc.answer.scope === 'once' ? 'once' as const : null,
+      scope: doc.answer.scope === 'run' ? 'run' as const : doc.answer.scope === 'once' ? 'once' as const : null,
       reason: text(doc.answer.reason),
       samePerson: doc.answer.samePerson === true,
       grant: doc.answer.grant === 'owner' ? 'owner' as const : 'client_admin' as const,
@@ -65,6 +65,8 @@ export function toStepApprovalRequest(doc: any): IStepApprovalRequest {
     expiresAt: date(doc.expiresAt) as Date,
     fingerprint: String(doc.fingerprint),
     view: { configuration: doc.view?.configuration ?? null, truncated: doc.view?.truncated === true },
+    privilegedSteps: (Array.isArray(doc.privilegedSteps) ? doc.privilegedSteps : [])
+      .map((step: any) => ({ id: String(step.id), type: String(step.type) })),
     status: doc.status as StepApprovalStatus,
     answer,
     closed: doc.closed && doc.closed.reason ? { reason: String(doc.closed.reason), at: date(doc.closed.at) as Date } : null,
@@ -134,6 +136,12 @@ export class MongoStepApprovalStore implements IStepApprovalStore {
 
   async latestForExecution(instanceId: string, executionId: string): Promise<IStepApprovalRequest | null> {
     const docs = await this.model.find({ instanceId: String(instanceId), executionId: String(executionId) })
+      .sort({ requestedAt: -1, _id: -1 }).limit(1).lean().exec();
+    return docs && docs[0] ? toStepApprovalRequest(docs[0]) : null;
+  }
+
+  async runScopeApproval(instanceId: string): Promise<IStepApprovalRequest | null> {
+    const docs = await this.model.find({ instanceId: String(instanceId), status: 'approved', 'answer.scope': 'run' })
       .sort({ requestedAt: -1, _id: -1 }).limit(1).lean().exec();
     return docs && docs[0] ? toStepApprovalRequest(docs[0]) : null;
   }

@@ -17,6 +17,9 @@
  *   built from the approver's identity in the run's client (`run`). If the
  *   fingerprint differs or the standing fails, the approval is superseded and
  *   a new request is made.
+ * - an approval "for the rest of this run" in force on the same run covers
+ *   the version's listed privileged steps the same way, without a
+ *   fingerprint of its own, its approver's standing checked at each one.
  *
  * One execution is one engine execution pointer: a loop iteration is its own
  * pointer, and so its own request; a retry or a resume of the same pointer is
@@ -26,6 +29,7 @@ import type { IStepApprovalRequest, IStepRef } from '../../approvals/types';
 import { STEP_APPROVAL_EVENT } from '../../approvals/types';
 import { getStepApprovals } from '../../approvals/runtime';
 import { previewStepForApproval, type IStepApprovalPreview } from '../../approvals/StepApprovalPreview';
+import { findStepTrustViolations } from '../validators/StepTrustValidator';
 import type { IStepTrustLookup } from '../types/StepTrust';
 import { createWorkflowContext } from './YamlFlowRuntime';
 import type { IDefinitionOwner } from './RunAuthority';
@@ -57,6 +61,23 @@ export function endReasonOf(request: IStepApprovalRequest): string {
       return `its approval request is ${request.status}`;
   }
 }
+
+/** The privileged steps of a bound definition, by id and type. */
+export function privilegedStepsOf(steps: ReadonlyArray<unknown>, registry: IStepTrustLookup & { hasStep?(type: string): boolean }): IStepRef[] {
+  const seen = new Set<string>();
+  return findStepTrustViolations({ steps: steps as unknown[] }, 'restricted', registry)
+    .filter((violation) => violation.reason === 'privileged')
+    .map((violation) => ({ id: violation.stepId, type: violation.stepType }))
+    .filter((step) => {
+      const key = `${step.id}\u0000${step.type}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+const covers = (request: IStepApprovalRequest, step: IStepRef): boolean =>
+  request.privilegedSteps.some((listed) => listed.id === step.id && listed.type === step.type);
 
 export async function gateStepApproval(args: {
   /** The engine instance (`StepExecutionContext.workflow`). */
@@ -99,8 +120,8 @@ export async function gateStepApproval(args: {
   };
 
   /** Use an approval for this execution, or answer null when it no longer holds (superseded; ask again). */
-  const useApproval = async (request: IStepApprovalRequest): Promise<StepApprovalGateResult | null> => {
-    if (previewNow().fingerprint !== request.fingerprint) {
+  const useApproval = async (request: IStepApprovalRequest, exact: boolean): Promise<StepApprovalGateResult | null> => {
+    if (exact && previewNow().fingerprint !== request.fingerprint) {
       await service.supersede(request, 'What the step would run changed while the request waited; a new request was made.');
       return null;
     }
@@ -145,13 +166,19 @@ export async function gateStepApproval(args: {
       case 'closed':
         return { kind: 'end', reason: endReasonOf(latest) };
       case 'approved': {
-        const used = await useApproval(latest);
+        const used = await useApproval(latest, true);
         if (used) return used;
         break;
       }
       default:
         break;
     }
+  }
+
+  const forRun = await service.store.runScopeApproval(instanceId);
+  if (forRun && forRun.id !== latest?.id && forRun.clientKey === clientKey && covers(forRun, step)) {
+    const used = await useApproval(forRun, false);
+    if (used) return used;
   }
 
   const view = previewNow();
@@ -166,6 +193,7 @@ export async function gateStepApproval(args: {
     step,
     fingerprint: view.fingerprint,
     view: { configuration: view.configuration, truncated: view.truncated },
+    privilegedSteps: privilegedStepsOf(bound.steps, args.registry),
   });
   return { kind: 'wait', request };
 }

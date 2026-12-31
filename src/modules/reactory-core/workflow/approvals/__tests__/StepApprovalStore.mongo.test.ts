@@ -61,7 +61,7 @@ describe('MongoDB: many servers answering at once', () => {
       workflow: { nameSpace: 'user-x', name: 'Race', version: '1.0.0', contentHash: 'b'.repeat(64) },
       ownerId: 'o', starter: { id: 's', email: null, name: null }, step: { id: 'probe', type: 'custom' },
       requestedAt: new Date(), expiresAt: new Date(Date.now() + 3_600_000), fingerprint: 'e'.repeat(64),
-      view: { configuration: {}, truncated: false },
+      view: { configuration: {}, truncated: false }, privilegedSteps: [],
     });
     const at = new Date();
     const results = await Promise.all(Array.from({ length: 10 }, (_v, index) => store.transition(created.id, ['pending'], index % 2

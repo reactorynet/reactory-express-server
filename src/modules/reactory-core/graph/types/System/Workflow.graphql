@@ -301,7 +301,7 @@ type UserWorkflowVersion {
 enum WorkflowStepApprovalStatus {
   "Waiting for an answer."
   PENDING
-  "Approved for one execution of the step."
+  "Approved, once or for the rest of the run (see scope)."
   APPROVED
   "Rejected; the run ended with the reason."
   REJECTED
@@ -317,6 +317,8 @@ enum WorkflowStepApprovalStatus {
 enum WorkflowStepApprovalDecision {
   "Run this one execution of the step."
   APPROVE_ONCE
+  "Run this execution, and every listed privileged step of this run, without asking again."
+  APPROVE_FOR_RUN
   "End the run. Needs a reason."
   REJECT
 }
@@ -324,6 +326,7 @@ enum WorkflowStepApprovalDecision {
 """How far an approval reaches."""
 enum WorkflowStepApprovalScope {
   ONCE
+  RUN
 }
 
 """A step, by id and type."""
@@ -366,6 +369,8 @@ type WorkflowStepApproval {
   configurationTruncated: Boolean!
   "What an approval is bound to; if it differs when the step is about to run, a new request is made."
   fingerprint: String!
+  "Every privileged step of the version: what APPROVE_FOR_RUN covers."
+  privilegedSteps: [WorkflowStepApprovalStep!]!
   requestedAt: DateTime!
   expiresAt: DateTime!
   "True when the caller would answer their own run (allowed only for a workflow administrator)."
@@ -2120,8 +2125,9 @@ extend type Mutation {
   withdrawUserWorkflowPromotion(nameSpace: String!, name: String!, version: String!, reason: String!): UserWorkflow @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
 
   """
-  Answer a step approval request: approve this execution, or reject (a
-  reason is required). Only the workflow's owner, and ADMIN or WORKFLOW_ADMIN of the
+  Answer a step approval request: approve this execution, approve every
+  listed privileged step for the rest of the run, or reject (a reason is
+  required). Only the workflow's owner, and ADMIN or WORKFLOW_ADMIN of the
   run's client acting from that client. Anyone else is told the request does
   not exist. The approved step runs with the approver's rights.
   """

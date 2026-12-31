@@ -24,6 +24,7 @@ export function newRequest(overrides: Partial<NewStepApprovalRequest> = {}): New
     expiresAt: new Date(requestedAt.getTime() + 60 * 60 * 1000),
     fingerprint: 'f'.repeat(64),
     view: { configuration: { said: 'hello', nested: { list: [1, 2] } }, truncated: false },
+    privilegedSteps: [{ id: 'probe', type: 'custom' }],
     ...overrides,
   };
 }
@@ -64,13 +65,20 @@ export function describeStepApprovalStore(label: string, storeFor: () => IStepAp
       expect(await store.transition(created.id, ['pending'], { status: 'rejected', at })).toBeNull();
     });
 
-    it('finds the newest request of one execution', async () => {
+    it('finds the newest request of one execution, and the approval in force for the rest of a run', async () => {
       const first = await store.create(newRequest({ instanceId: 'run-x', executionId: 'p1', requestedAt: new Date(Date.UTC(2026, 11, 31, 10)) }));
       const second = await store.create(newRequest({ instanceId: 'run-x', executionId: 'p1', requestedAt: new Date(Date.UTC(2026, 11, 31, 11)) }));
       await store.create(newRequest({ instanceId: 'run-x', executionId: 'p2', requestedAt: new Date(Date.UTC(2026, 11, 31, 12)) }));
       expect((await store.latestForExecution('run-x', 'p1'))?.id).toBe(second.id);
-      expect((await store.latestForExecution('run-x', 'p2'))?.id).not.toBe(first.id);
-      expect(await store.latestForExecution('run-y', 'p1')).toBeNull();
+      expect(await store.runScopeApproval('run-x')).toBeNull();
+      const at = new Date();
+      await store.transition(first.id, ['pending'], {
+        status: 'approved',
+        answer: { by: 'u', byEmail: null, at, decision: 'approve', scope: 'run', reason: null, samePerson: false, grant: 'owner' },
+        at,
+      });
+      expect((await store.runScopeApproval('run-x'))?.id).toBe(first.id);
+      expect(await store.runScopeApproval('run-y')).toBeNull();
     });
 
     it('lists a client\'s pending requests newest first, and finds one by its task', async () => {

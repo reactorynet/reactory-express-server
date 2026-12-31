@@ -37,6 +37,7 @@ const execution = (overrides: Partial<IStepApprovalExecution> = {}): IStepApprov
   step: { id: 'probe', type: 'custom' },
   fingerprint: 'f'.repeat(64),
   view: { configuration: { said: 'a resolved input' }, truncated: false },
+  privilegedSteps: [{ id: 'probe', type: 'custom' }],
   ...overrides,
 });
 

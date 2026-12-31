@@ -182,6 +182,27 @@ steps:
     config: {}
 `;
 
+const MULTI_YAML = `nameSpace: ignored
+name: ignored
+version: 1.0.0
+steps:
+  - id: p1
+    type: custom
+    config:
+      said: one
+  - id: pause
+    type: delay
+    config:
+      duration: 1200
+  - id: p2
+    type: custom
+    config:
+      said: two
+  - id: after
+    type: todo
+    config: {}
+`;
+
 const LOOP_YAML = `nameSpace: ignored
 name: ignored
 version: 1.0.0
@@ -220,6 +241,20 @@ steps:
     continueOnError: true
     config:
       token: "\${secrets.API_TOKEN}"
+`;
+
+const PARENT_YAML = (target: string) => `nameSpace: ignored
+name: ignored
+version: 1.0.0
+steps:
+  - id: p1
+    type: custom
+    config:
+      said: parent
+  - id: call
+    type: invoke_workflow
+    config:
+      workflowId: ${target}
 `;
 
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs: number, label: string): Promise<void> {
@@ -420,6 +455,7 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
         status: 'pending',
         fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
         view: { configuration: { greeting: 'hello', target: 'first' }, truncated: false },
+        privilegedSteps: [{ id: 'probe', type: 'custom' }],
       });
       expect(request.expiresAt.getTime() - request.requestedAt.getTime()).toBe(HOUR);
     });
@@ -703,7 +739,9 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
 
   describe('how far one approval goes (rule 10)', () => {
     beforeAll(async () => {
+      await publishPromoted('Multi', MULTI_YAML);
       await publishPromoted('Loop', LOOP_YAML);
+      await publishPromoted('Parent', PARENT_YAML(id('Probe')));
     });
 
     it('one iteration of a loop is one execution: each iteration asks for itself, and one approval runs one', async () => {
@@ -725,6 +763,53 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
       expect(requestsOf(runId)).toHaveLength(2);
     });
 
+    it('for the rest of the run: a later privileged step runs without a new request, each execution audited', async () => {
+      const runId = await start(member(), 'Multi');
+      const first = await waiting(runId, 'p1');
+      expect(first.privilegedSteps).toEqual([{ id: 'p1', type: 'custom' }, { id: 'p2', type: 'custom' }]);
+      await admin().answerStepApproval(first.id, 'APPROVE_FOR_RUN');
+      const run = await finished(runId);
+      expect(run.status).toBe(COMPLETE);
+      expect(requestsOf(runId)).toHaveLength(1);
+      expect(runsOf(runId, 'p1')).toEqual([expect.objectContaining({ userId: ADMIN._id })]);
+      expect(runsOf(runId, 'p2')).toEqual([expect.objectContaining({ userId: ADMIN._id })]);
+      expect(runsOf(runId, 'after')).toEqual([expect.objectContaining({ userId: MEMBER._id })]);
+      expect(auditsOf(first.id, 'workflow_step_approval.execute').map((event) => event.metadata.executedStepId)).toEqual(['p1', 'p2']);
+    });
+
+    it('a run it starts through invoke_workflow does not inherit it', async () => {
+      const parentId = await start(member(), 'Parent');
+      const first = await waiting(parentId, 'p1');
+      await owner().answerStepApproval(first.id, 'APPROVE_FOR_RUN');
+      const parent = await finished(parentId);
+      expect(parent.status).toBe(COMPLETE);
+      const childId = resultsOf(parent).call?.outputs?.instanceId;
+      expect(childId).toBeTruthy();
+      const childRequest = await waiting(childId, 'probe');
+      expect(childRequest.id).not.toBe(first.id);
+      expect(runsOf(childId)).toEqual([]);
+      await owner().answerStepApproval(childRequest.id, 'REJECT', 'Only the parent was meant');
+      expect(await finished(childId)).toMatchObject({ status: TERMINATED });
+    });
+
+    it('after the approver loses the role, a new request is asked', async () => {
+      const runId = await start(member(), 'Multi');
+      const first = await waiting(runId, 'p1');
+      await as(ADMIN2).answerStepApproval(first.id, 'APPROVE_FOR_RUN');
+      await waitFor(async () => runsOf(runId, 'p1').length === 1, 30000, 'p1 to run');
+      ADMIN2.memberships[0].roles = ['USER'];
+      try {
+        const second = await waiting(runId, 'p2');
+        expect(second.id).not.toBe(first.id);
+        expect((await store.getById(first.id))?.status).toBe('superseded');
+        expect(runsOf(runId, 'p2')).toEqual([]);
+        await owner().answerStepApproval(second.id, 'APPROVE_ONCE');
+      } finally {
+        ADMIN2.memberships[0].roles = ['USER', 'ADMIN'];
+      }
+      expect(await finished(runId)).toMatchObject({ status: COMPLETE });
+      expect(runsOf(runId, 'p2')).toEqual([expect.objectContaining({ userId: OWNER._id })]);
+    });
   });
 
   describe('answers, expiry and restarts (rule 11)', () => {
