@@ -16,8 +16,13 @@
  * REST routes, `invoke_workflow`, server code.
  */
 import { isUserOwnedWorkflowEntry, looksUserOwnedWorkflowEntry } from './userWorkflowEntry';
+import { isUserWorkflowsEnabled } from './userWorkflowsSwitch';
 
-export type UserWorkflowStartErrorCode = 'USER_WORKFLOW_NEEDS_USER' | 'USER_WORKFLOW_OTHER_CLIENT' | 'USER_WORKFLOW_MALFORMED';
+export type UserWorkflowStartErrorCode =
+  | 'USER_WORKFLOW_NEEDS_USER'
+  | 'USER_WORKFLOW_OTHER_CLIENT'
+  | 'USER_WORKFLOW_MALFORMED'
+  | 'USER_WORKFLOWS_NOT_ENABLED';
 
 export class UserWorkflowStartError extends Error {
   readonly code: UserWorkflowStartErrorCode;
@@ -61,6 +66,33 @@ export function assertUserWorkflowRunIdentity(
     throw new UserWorkflowStartError(
       'USER_WORKFLOW_OTHER_CLIENT',
       `Workflow ${id} belongs to another client and cannot run in '${text(identity?.partnerKey) || 'no client'}'`,
+    );
+  }
+}
+
+/**
+ * Throws unless the client of a user-owned entry has turned user-owned
+ * workflows on (`userWorkflowsSwitch.ts`). Platform entries pass. The runner
+ * calls it on every start, so a start that did not come through the workflow
+ * service (the scheduler, or code that calls the runner directly) is refused
+ * as well. Runs already in flight are not affected.
+ */
+export async function assertUserWorkflowClientEnabled(
+  entry: { nameSpace: string; name: string; version: string; origin?: unknown; clientKey?: unknown } & Record<string, any>,
+  isEnabled: (client: string) => Promise<boolean> = isUserWorkflowsEnabled,
+): Promise<void> {
+  if (!looksUserOwnedWorkflowEntry(entry)) return;
+  const clientKey = text(entry.clientKey);
+  let enabled = false;
+  try {
+    enabled = !!clientKey && (await isEnabled(clientKey)) === true;
+  } catch {
+    enabled = false;
+  }
+  if (!enabled) {
+    throw new UserWorkflowStartError(
+      'USER_WORKFLOWS_NOT_ENABLED',
+      `Workflow ${entry.nameSpace}.${entry.name}@${entry.version} cannot start: user-owned workflows are not enabled for this client`,
     );
   }
 }

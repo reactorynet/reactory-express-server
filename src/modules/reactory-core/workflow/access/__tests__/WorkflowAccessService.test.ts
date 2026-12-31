@@ -23,7 +23,7 @@ import {
 import {
   allLocksAtOneScope,
   businessUnitsNeedingOrganization,
-  evaluateAccess,
+  evaluateAccess as evaluatePolicy,
   hasAnyLock,
   resolvePlatformDefault,
   WORKFLOW_PLATFORM_DEFAULT_ENV,
@@ -55,6 +55,17 @@ import type {
 const CLIENT_A = { _id: 'a00000000000000000000001', key: 'tenant-a' };
 const CLIENT_B = { _id: 'b00000000000000000000002', key: 'tenant-b' };
 const CLIENT_C = { _id: 'c00000000000000000000003', key: 'tenant-c' };
+
+/**
+ * The per-client switch for user-owned workflows (WP-62) is on in every
+ * client of these fixtures, so the rows below exercise the access rules. The
+ * switch has its own rows in `userWorkflowsSwitch.test.ts`.
+ */
+const SWITCH_ON: Record<string, boolean> = Object.fromEntries(
+  [CLIENT_A, CLIENT_B, CLIENT_C].flatMap((client) => [[client.key, true], [client._id, true]]),
+);
+const evaluateAccess: typeof evaluatePolicy = (principal, permission, resource, options = {}) =>
+  evaluatePolicy(principal, permission, resource, { userWorkflowClients: SWITCH_ON, ...options });
 
 const ORG_1 = '0e0000000000000000000001';
 const ORG_2 = '0e0000000000000000000002';
@@ -460,7 +471,8 @@ describe('workflow evaluation order (section 3.2)', () => {
       principal: USER_IN_A(),
       permission: 'view',
       resource: workflow(undefined, 'user'),
-      allowed: false, rule: 'no-grant',
+      // Without a client, no client can have user-owned workflows on (WP-62).
+      allowed: false, rule: 'feature-disabled',
     },
   ];
 
@@ -704,7 +716,9 @@ describe('memberships, client boundary and teams', () => {
       name: 'a matching membership in another client is ignored',
       principal: principalFor({ memberships: [member(CLIENT_B, ['USER'], ORG_1, BU_1)] }),
       permission: 'view',
-      resource: owned({ businessUnits: [BU_1], clients: [] }),
+      // A platform workflow, so neither a client list nor the switch for
+      // user-owned workflows (WP-62) decides before the membership rule.
+      resource: workflow({ visibility: 'shared', businessUnits: [BU_1] }, 'module'),
       allowed: false, rule: 'no-grant',
     },
     {
@@ -1513,6 +1527,7 @@ describe('WorkflowAccessService', () => {
   const alice = { _id: ALICE, memberships: [member(CLIENT_A, ['USER'], ORG_1, BU_1)] };
   const create = (props: Record<string, unknown> = {}, context = contextFor(alice)) =>
     new WorkflowAccessService({
+      isUserWorkflowsEnabled: async () => true,
       findTeamIds: jest.fn().mockResolvedValue([TEAM_1]),
       findBusinessUnits: jest.fn().mockResolvedValue([]),
       findBusinessUnitOrganizations: jest.fn().mockResolvedValue({}),

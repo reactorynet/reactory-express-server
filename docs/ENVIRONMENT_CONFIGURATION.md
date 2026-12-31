@@ -244,6 +244,17 @@ REACTORY_WORKFLOW_RESTRICTED_MAX_FOREACH_ITEMS=1000
 - The values are read when a loop is evaluated, so a change applies to runs already in progress after a restart.
 - Trusted workflows (those shipped with the platform and modules, and those a workflow administrator saved or promoted) are not bounded by these settings.
 
+### Who a running workflow acts as (`WORKFLOW_CONTEXT_CACHE_TTL_MS`)
+
+Each step of a YAML workflow acts as the user and client recorded when the run started. The server reads that user and client again when its copy is older than this many milliseconds, so a role change, a membership change or a deleted user reaches running workflows within that time. A run whose user was deleted, or whose client no longer exists, stops at its next step with a recorded reason.
+
+```bash
+# Default 300000 (five minutes). 0 reads them for every step.
+WORKFLOW_CONTEXT_CACHE_TTL_MS=300000
+```
+
+A missing, non-numeric or negative value means the default. A failure to read them is never cached.
+
 ---
 
 ## 8. Restricted Workflow Runs
@@ -387,13 +398,25 @@ The limits belong to the owner: a schedule whose owner is a workflow administrat
 
 ## 11. User-owned Workflow Definitions
 
-Users can author their own workflows through GraphQL (`createUserWorkflow`, `saveUserWorkflowDraft`, `publishUserWorkflow`, `disableUserWorkflow`, `enableUserWorkflow`, `deleteUserWorkflow`, `setUserWorkflowAccess`; the queries `userWorkflows` and `userWorkflow`). The definitions are documents in the `reactory_workflow_definitions` collection. `src/modules/reactory-core/workflow/README.md` describes the operations and the sharing rules; `src/modules/reactory-core/workflow/definitions/README.md` describes the store and the runner's side.
+Users can author their own workflows through GraphQL (`createUserWorkflow`, `saveUserWorkflowDraft`, `publishUserWorkflow`, `disableUserWorkflow`, `enableUserWorkflow`, `deleteUserWorkflow`, `setUserWorkflowAccess`; the queries `userWorkflows` and `userWorkflow`). The definitions are documents in the `reactory_workflow_definitions` collection. `src/modules/reactory-core/workflow/README.md` describes the operations and the sharing rules; `src/modules/reactory-core/workflow/definitions/README.md` describes the store and the runner's side. `docs/USER_WORKFLOWS_ROLLOUT.md` is the migration note for operators.
+
+### Client setting `workflow.definitions.enabled`
+
+User-owned workflows are **off** in a client until this setting turns them on:
+
+```json
+{ "name": "workflow.definitions.enabled", "data": { "enabled": true } }
+```
+
+A client without the setting, with any other value, or whose settings cannot be read, has them off. While they are off, the authoring operations and the `userWorkflow` and `userWorkflows` queries refuse with "User-owned workflows are not enabled for this client"; the client's user-owned workflows cannot be listed, read or started by anyone, platform roles included; a personal schedule on one skips its slots and stays enabled; runs in flight finish; nothing is deleted. The setting does not cover the keychain or personal schedules on platform workflows. Each server keeps a client's value for at most 60 seconds; a change saved through the admin API applies at once on the server that saved it and is audited as `workflow_settings.user_workflows`. A client created from a configuration file gets its settings from that file at every start, so set it there. Read by `src/modules/reactory-core/workflow/definitions/userWorkflowsSwitch.ts`.
 
 ### Who may author: the `WORKFLOW_AUTHOR` role
 
 Creating, saving and publishing a definition needs the per-client role `WORKFLOW_AUTHOR`, or a workflow administrator role (ADMIN or WORKFLOW_ADMIN of the client, or a platform role), in the client the user is signed in to. Nobody holds it by default: grant it per user, in each client that should allow authoring. The role is declared by the core module and offered by the `reactory` client (`src/data/clientConfigs/reactory/authentication/roles.ts`). An owner who loses the role keeps their definitions and can still read, disable, enable, share and delete them, but cannot save or publish.
 
 Every user-owned definition runs in the restricted tier (section 8): there is no setting that makes one trusted.
+
+The namespace `user-<ownerId>` belongs to the definition store. The platform catalog operations (`saveWorkflowDefinition`, `saveWorkflowYaml`, `deleteWorkflowDefinition`) refuse any namespace that starts with `user-`, and the catalog scan at start skips a catalog folder with such a name, with a warning.
 
 ### Runs by someone other than the owner
 
@@ -453,6 +476,8 @@ The limits apply to the caller: a workflow administrator of the client is not li
 ### Audit
 
 Create, publish, disable, enable, delete and every sharing change write `workflow_definition.create`, `.publish`, `.disable`, `.enable`, `.delete` and `.share` to the audit log, with the acting user and the owner; a sharing change records the settings before and after. A workflow administrator reading a private definition that is not theirs (its draft through `userWorkflow` or `userWorkflows`, or its published source through `workflowYamlDefinition`) writes `workflow_definition.admin_read`.
+
+A caller refused a start, a read by id, a change or a schedule on a workflow, or a change to a schedule, writes `workflow_access.denied` with the permission and the rule that refused; not when the item belongs to another client. The workflow audit log (`workflowAuditLog`, `GET /workflow/audit`) shows these events, the definition, schedule and switch events of the caller's client, to its workflow administrators and to platform roles acting in it. `docs/USER_WORKFLOWS_ROLLOUT.md` lists every event.
 
 ---
 

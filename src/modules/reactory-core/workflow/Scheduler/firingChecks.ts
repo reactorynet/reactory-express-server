@@ -32,6 +32,12 @@
  * scheduler notifies the owner (`scheduleNotices.ts`). A lookup that fails
  * (the database is unreachable), a workflow that is not registered on this
  * server yet, and a limit only skip this firing.
+ *
+ * Before all of these, a schedule (owned or not) that starts a user-owned
+ * workflow skips its slot while the schedule's client has not turned
+ * user-owned workflows on (`definitions/userWorkflowsSwitch.ts`). It stays
+ * enabled, is not disabled by the checks above, and fires again once the
+ * switch is on.
  */
 import logger from '../../../../logging';
 import type { ScheduleSource } from './ScheduleStore';
@@ -39,7 +45,8 @@ import { loadScheduleOwner, ScheduleOwnerError, type IScheduleOwner } from './sc
 import { readClientScheduleLimits } from './scheduleLimits';
 import { WorkflowAccessService } from '../access/WorkflowAccessService';
 import type { IWorkflowAccessResource, IWorkflowPrincipal } from '../access/types';
-import { isRetiredWorkflowEntry } from '../definitions/userWorkflowEntry';
+import { isRetiredWorkflowEntry, USER_WORKFLOW_NAMESPACE_PREFIX } from '../definitions/userWorkflowEntry';
+import { isUserWorkflowsEnabled } from '../definitions/userWorkflowsSwitch';
 import { isSharedFor } from '../YamlFlow/execution/RunAuthority';
 import {
   isHiddenWorkflow,
@@ -93,12 +100,35 @@ export interface IScheduleFiringCheckDependencies {
    * still usable.
    */
   findRetiredWorkflow?: (nameSpace: string, name: string, version?: string) => IRegisteredWorkflowEntry | undefined;
+  /** Whether a client (key or id) has turned user-owned workflows on. Default: the client setting. */
+  isUserWorkflowsEnabled?: (client: string) => Promise<boolean>;
 }
 
 const ALLOW: ScheduleFiringDecision = { allow: true };
 
 const skip = (reason: string): ScheduleFiringDecision => ({ allow: false, reason, disable: false });
 const disable = (reason: string): ScheduleFiringDecision => ({ allow: false, reason, disable: true });
+
+/**
+ * A skip when the schedule starts a user-owned workflow (one in a `user-`
+ * namespace) and its client has not turned user-owned workflows on; else null.
+ */
+async function userWorkflowSwitchSkip(
+  input: IScheduleFiringCheckInput,
+  dependencies: IScheduleFiringCheckDependencies,
+): Promise<ScheduleFiringDecision | null> {
+  const nameSpace = String(input.workflow?.nameSpace || '');
+  if (!nameSpace.startsWith(USER_WORKFLOW_NAMESPACE_PREFIX)) return null;
+  const client = input.clientKey || input.clientId;
+  const read = dependencies.isUserWorkflowsEnabled ?? isUserWorkflowsEnabled;
+  let enabled = false;
+  try {
+    enabled = !!client && (await read(client)) === true;
+  } catch {
+    enabled = false;
+  }
+  return enabled ? null : skip('User-owned workflows are not enabled for this client; the schedule stays enabled and fires again once they are');
+}
 
 const minuteOf = (date: Date): number => {
   const copy = new Date(date.getTime());
@@ -111,6 +141,8 @@ export async function checkScheduleMayFire(
   input: IScheduleFiringCheckInput,
   dependencies: IScheduleFiringCheckDependencies,
 ): Promise<ScheduleFiringDecision> {
+  const switchedOff = await userWorkflowSwitchSkip(input, dependencies);
+  if (switchedOff) return switchedOff;
   if (input.source !== 'database' || !input.ownerId) return ALLOW;
   const ownerId = input.ownerId;
 
@@ -134,7 +166,12 @@ export async function checkScheduleMayFire(
   }
   const mayExecute = !isHiddenWorkflow(workflow)
     && await dependencies.mayExecute(workflowAccessResource(workflow), owner.principal);
-  if (!mayExecute) return disable(`The owner may no longer run workflow ${workflowLabel}`);
+  if (!mayExecute) {
+    // The switch may have been turned off since the first check: skip, never disable for it.
+    const offSince = await userWorkflowSwitchSkip(input, dependencies);
+    if (offSince) return offSince;
+    return disable(`The owner may no longer run workflow ${workflowLabel}`);
+  }
   if (!input.workflow.version && isSharedFor(workflow, ownerId)) {
     return disable(
       `Workflow ${workflowLabel} belongs to someone else and this schedule names no version of it; ` +

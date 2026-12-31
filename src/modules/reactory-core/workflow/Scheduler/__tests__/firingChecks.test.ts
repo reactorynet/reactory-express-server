@@ -32,6 +32,12 @@ import { resetWorkflowIdentityLoaders, setWorkflowIdentityLoaders } from '../../
 import { selectWorkflowByName } from '../../../services/Workflow/workflowAccess';
 import { createClock, FakeFileScheduleStore, isLive } from './support/fakes';
 import { createInMemorySchedulerLockModel, createInMemoryWorkflowScheduleModel } from './support/inMemoryScheduleModels';
+import { setUserWorkflowsSwitchLookup } from '../../definitions/userWorkflowsSwitch';
+
+// User-owned workflows are on in every client of this suite (WP-62); the
+// switch has its own tests in definitions/__tests__/userWorkflowsSwitch.test.ts.
+beforeAll(() => setUserWorkflowsSwitchLookup(async () => true));
+afterAll(() => setUserWorkflowsSwitchLookup(null));
 
 const CLIENT = {
   _id: 'ca2000000000000000000000',

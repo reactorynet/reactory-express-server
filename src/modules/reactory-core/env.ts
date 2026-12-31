@@ -898,6 +898,79 @@ const env = [
     key: 'REACTORY_WORKFLOW_ARCHIVE_ROOT',
     description: 'Folder that holds archived workflow runs.',
   },
+
+  // Secrets, access and limits for workflows users define themselves.
+  // docs/ENVIRONMENT_CONFIGURATION.md sections 6 to 11 describe them;
+  // docs/USER_WORKFLOWS_ROLLOUT.md says what to set before an upgrade.
+  {
+    key: 'REACTORY_SECRET_KEYS',
+    description: 'Keyring for secrets stored for users, such as keychain entries: comma-separated kid:key pairs, the first one active. Losing it makes every stored secret unrecoverable.',
+    secret: true,
+  },
+  {
+    key: 'REACTORY_CREDENTIAL_KEY',
+    description: 'Key used to encrypt stored credentials. Used as the only secret key (id default) when REACTORY_SECRET_KEYS is not set. Credentials stored with the previous key cannot be read after a change.',
+    secret: true,
+  },
+  {
+    key: 'REACTORY_DEV_WORKFLOWS',
+    description: 'Whether the development workflows (namespace reactory-dev) are registered: enabled or disabled. When not set they are registered unless NODE_ENV is production. An unrecognised value means disabled.',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_PLATFORM_ACCESS',
+    description: 'Who may view and start a platform workflow that sets no roles: legacy-open (any signed-in user) or restricted (workflow administrators only). An unrecognised value means restricted.',
+    defaultValue: 'legacy-open',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_RESTRICTED_MAX_WHILE_ITERATIONS',
+    description: 'Most iterations a while loop may run in a workflow a user wrote. A longer loop stops the run.',
+    defaultValue: '1000',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_RESTRICTED_MAX_FOREACH_ITEMS',
+    description: 'Most items a for_each loop may take in a workflow a user wrote. A longer list stops the run.',
+    defaultValue: '1000',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_OUTBOUND_TIMEOUT_MS',
+    description: 'Default and longest time in milliseconds for one api_call in a workflow a user wrote, DNS and redirects included.',
+    defaultValue: '30000',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_OUTBOUND_MAX_RESPONSE_BYTES',
+    description: 'Largest response body in bytes an api_call accepts in a workflow a user wrote.',
+    defaultValue: '5242880',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_RESTRICTED_MAX_DELAY_MS',
+    description: 'Longest wait in milliseconds a delay step may ask for in a workflow a user wrote. A longer one fails the step.',
+    defaultValue: '2592000000',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_RESTRICTED_REGEX_TIMEOUT_MS',
+    description: 'Longest time in milliseconds one pattern test may run in a workflow a user wrote.',
+    defaultValue: '100',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_DELAY_DURABLE_THRESHOLD_MS',
+    description: 'Delays longer than this many milliseconds sleep in the workflow engine instead of in memory, so they survive a restart. 0 makes every delay durable.',
+    defaultValue: '60000',
+  },
+  {
+    key: 'REACTORY_SCHEDULE_SYNC_INTERVAL_MS',
+    description: 'Time in milliseconds between two passes that load workflow schedules changed on other servers. 0 turns the periodic pass off.',
+    defaultValue: '30000',
+  },
+  {
+    key: 'REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS',
+    description: 'Time in milliseconds between two passes that load workflow definitions users published on other servers. 0 turns the periodic pass off.',
+    defaultValue: '30000',
+  },
+  {
+    key: 'WORKFLOW_CONTEXT_CACHE_TTL_MS',
+    description: 'Time in milliseconds a running workflow reuses the user and client it acts as before reading them again, so role, membership and deletion changes reach running workflows within this time. 0 reads them for every step.',
+    defaultValue: '300000',
+  },
   {
     key: 'API_BASE_URL',
     description: 'Base URL of the API that the user onboarding workflow calls.',

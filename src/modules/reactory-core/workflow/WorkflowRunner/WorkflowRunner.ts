@@ -66,10 +66,12 @@ import {
 } from '../definitions/UserWorkflowDefinitions';
 import {
   isRetiredWorkflowEntry,
+  isUserOwnedWorkflowEntry,
   workflowBuildTier,
   type IUserOwnedWorkflowFields,
 } from '../definitions/userWorkflowEntry';
-import { assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
+import { assertUserWorkflowClientEnabled, assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
+import { isUserWorkflowNamespace, userNamespaceReservedMessage } from '../definitions/reservedUserNamespace';
 import {
   WorkflowInstanceLifecycleRecorder,
   type ISalvageRecordInput,
@@ -737,6 +739,12 @@ export class WorkflowRunner {
    * Register workflow
    */
   public registerWorkflow(workflow: IWorkflow): void {
+    // The user namespace belongs to the definition store: an entry there that
+    // did not come from it is never registered.
+    if (isUserWorkflowNamespace(workflow?.nameSpace) && !isUserOwnedWorkflowEntry(workflow as any)) {
+      logger.warn(`Not registering ${workflow.nameSpace}.${workflow.name}@${workflow.version}: ${userNamespaceReservedMessage(workflow.nameSpace)}`);
+      return;
+    }
     try {
       if (!this.validateWorkflow(workflow)) {
         throw new Error('Invalid workflow');
@@ -1471,6 +1479,8 @@ export class WorkflowRunner {
     tdata[RUN_ORIGIN_KEY] = resolveRunOrigin(origin, { context, data });
     // A user-owned definition runs as a user, in its own client.
     assertUserWorkflowRunIdentity(workflow, tdata.__identity);
+    // ...and only while its client has user-owned workflows turned on (WP-62).
+    await assertUserWorkflowClientEnabled(workflow);
     // Whether this is a shared run, whose authority bounds it, and which secret
     // markers the starter passed (from their payload, before any default the
     // definition adds). Written by the server only; see RunAuthority.ts.
@@ -1965,6 +1975,10 @@ export class WorkflowRunner {
       for (const nsDir of namespaceDirs) {
         const nameSpace = nsDir.name;
         const nsPath = path.join(catalogRoot, nameSpace);
+        if (isUserWorkflowNamespace(nameSpace)) {
+          logger.warn(`Catalog folder ${nsPath} is skipped: ${userNamespaceReservedMessage(nameSpace)}`);
+          continue;
+        }
 
         // Level 2: workflow name directories
         const nameDirs = fs.readdirSync(nsPath, { withFileTypes: true })

@@ -31,7 +31,6 @@ import {
 } from '../../UserWorkflowDefinitions';
 import { workflowBuildTier } from '../../userWorkflowEntry';
 import { USER_WORKFLOW_PROBLEM_CODES } from '../../userWorkflowValidation';
-import { WorkflowDefinitionStoreError } from '../../WorkflowDefinitionStore';
 import type { StoreHarness, StoreScope } from './storeScenarios';
 
 const hex = () => new mongoose.Types.ObjectId().toHexString();
@@ -372,9 +371,11 @@ export const describeUserWorkflowDefinitions = (label: string, getHarness: () =>
       expect(loader.getRejection(`user-${ownerId}`, 'Bad', '1.0.0')).toBeNull();
     });
 
-    it('reserves the namespaces of platform workflows and catalog folders, never a user\'s own', async () => {
+    it('reserves the namespaces of platform workflows and catalog folders, never a user namespace', async () => {
       const catalog = fs.mkdtempSync(path.join(os.tmpdir(), 'wp31-catalog-'));
       try {
+        fs.mkdirSync(path.join(catalog, 'team'));
+        // A user namespace belongs to the definition store, even as a catalog folder.
         fs.mkdirSync(path.join(catalog, `user-${otherOwnerId}`));
         fs.writeFileSync(path.join(catalog, 'not-a-folder.yaml'), '');
         const runner = new FakeDefinitionRunner();
@@ -388,16 +389,16 @@ export const describeUserWorkflowDefinitions = (label: string, getHarness: () =>
         expect(runner.entry(idOf('Mine', '1.0.0'))).toBeDefined();
 
         const reserved = loader.reservedNamespaces();
-        expect(reserved).toEqual(expect.arrayContaining(['core', `user-${otherOwnerId}`]));
+        expect(reserved).toEqual(expect.arrayContaining(['core', 'team']));
         expect(reserved).not.toContain(`user-${ownerId}`);
+        expect(reserved).not.toContain(`user-${otherOwnerId}`);
         expect(reserved).not.toContain('not-a-folder.yaml');
 
-        // The owner keeps writing to their namespace after it is registered;
-        // a namespace held by the catalog is refused.
+        // The owner keeps writing to their namespace after it is registered,
+        // and so does the other owner, whatever the catalog folder says.
         await expect(publish(loader, 'Mine', safeYaml('again'))).resolves.toMatchObject({ version: '1.0.1' });
-        const refused = loader.getStore().createDraft({ ownerId: otherOwnerId, clientId, clientKey, name: 'X', yaml: safeYaml() });
-        await expect(refused).rejects.toBeInstanceOf(WorkflowDefinitionStoreError);
-        await expect(refused).rejects.toMatchObject({ code: 'RESERVED_NAMESPACE' });
+        await expect(loader.getStore().createDraft({ ownerId: otherOwnerId, clientId, clientKey, name: 'X', yaml: safeYaml() }))
+          .resolves.toMatchObject({ nameSpace: `user-${otherOwnerId}`, name: 'X' });
       } finally {
         // `rmSync` is missing from the @types/node this repository pins.
         (fs as any).rmSync(catalog, { recursive: true, force: true });

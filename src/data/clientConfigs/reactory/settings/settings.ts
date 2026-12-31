@@ -181,6 +181,24 @@ export default [
     data: { maxDefinitionsPerUser: 20, maxVersionsPerWorkflow: 10, maxSourceBytes: 262144, maxSteps: 50 },
     roles: ['ADMIN'],
   },
+  // Turns user-owned workflows on for this client. Off unless `enabled` is
+  // true. Read by workflow/definitions/userWorkflowsSwitch.ts; see
+  // docs/USER_WORKFLOWS_ROLLOUT.md. This file's settings are applied at every
+  // start, so change the value here, not only in the admin screens.
+  {
+    title: 'User-owned workflows',
+    name: 'workflow.definitions.enabled',
+    componentFqn: 'core.Setting@1.0.0',
+    formSchema: {
+      type: 'object',
+      title: 'User-owned workflows',
+      properties: {
+        enabled: { type: 'boolean', title: 'Let users of this client author, share and schedule their own workflows' },
+      },
+    },
+    data: { enabled: false },
+    roles: ['ADMIN'],
+  },
   // Route exemptions and per-route IP allow-lists. Consumed by the tenant-auth
   // and CORS middleware via src/express/routeAccess.ts.
   RouteAccessSetting,

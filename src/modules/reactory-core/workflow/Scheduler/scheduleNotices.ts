@@ -97,6 +97,8 @@ export function createScheduleDisabledHandler(dependencies: IScheduleNoticeDepen
           resourceId: event.scheduleId,
           ...(event.ownerId ? { user: event.ownerId } : {}),
           ...(event.clientId ? { organizationId: event.clientId } : {}),
+          // The scheduler has no client of its own; the row belongs to the schedule's.
+          ...(event.clientKey ? { clientKey: event.clientKey } : {}),
           success: true,
           metadata: {
             reason: event.reason,

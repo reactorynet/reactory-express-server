@@ -55,6 +55,7 @@ import {
   type IUserWorkflowProblem,
   type UserWorkflowStepLookup,
 } from './userWorkflowValidation';
+import { isUserWorkflowNamespace } from './reservedUserNamespace';
 
 /* ------------------------------------------------------------------------- */
 /* Settings                                                                  */
@@ -364,7 +365,8 @@ export class UserWorkflowDefinitions {
     if (this.catalogRoot) {
       try {
         for (const dirent of fs.readdirSync(this.catalogRoot, { withFileTypes: true })) {
-          if (dirent.isDirectory()) reserved.add(dirent.name);
+          // A user namespace belongs to the store, never to the catalog.
+          if (dirent.isDirectory() && !isUserWorkflowNamespace(dirent.name)) reserved.add(dirent.name);
         }
       } catch {
         // No catalog folder: nothing more is reserved.
