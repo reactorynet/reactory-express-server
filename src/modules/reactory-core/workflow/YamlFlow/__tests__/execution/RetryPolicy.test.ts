@@ -26,9 +26,13 @@ import { StepExecutionContext, StepExecutionResult } from '../../steps/interface
 import {
   computeRetryDelay,
   describeRetryPolicy,
+  evaluateRetryFilter,
   isRetryableError,
+  parseRetryPattern,
   resolveRetryPolicy,
+  retryOnErrorsOf,
 } from '../../execution/RetryPolicy';
+import { createBoundedRegexTester, RegexBoundError } from '../../policy/BoundedRegex';
 
 const COMPLETE = 2;
 const TERMINATED = 3;
@@ -284,6 +288,45 @@ describe('RetryPolicy resolution', () => {
     expect(isRetryableError(p, 'HTTP 503 upstream')).toBe(true);
     expect(isRetryableError(p, 'HTTP 404')).toBe(false);
     expect(isRetryableError(resolveRetryPolicy({}), 'anything')).toBe(true);
+  });
+
+  it('tests /regex/ entries through a bounded tester when one is given (restricted definitions)', () => {
+    const p = resolveRetryPolicy({ retryOnErrors: ['econnreset', '/^HTTP 5\\d\\d/'] });
+    const tester = createBoundedRegexTester();
+    expect(isRetryableError(p, 'read ECONNRESET', tester)).toBe(true);
+    expect(isRetryableError(p, 'HTTP 503 upstream', tester)).toBe(true);
+    expect(isRetryableError(p, 'HTTP 404', tester)).toBe(false);
+    // An invalid pattern is matched literally, with or without the tester.
+    const invalid = resolveRetryPolicy({ retryOnErrors: ['/(unclosed/'] });
+    expect(isRetryableError(invalid, 'saw /(unclosed/ here')).toBe(true);
+    expect(isRetryableError(invalid, 'saw /(unclosed/ here', tester)).toBe(true);
+    expect(isRetryableError(invalid, 'something else', tester)).toBe(false);
+  });
+
+  it('answers "do not retry", with the reason, when a bound is reached', () => {
+    const slow = resolveRetryPolicy({ retryOnErrors: ['/^(a+)+$/'] });
+    const message = `${'a'.repeat(32)}!`;
+    const tester = createBoundedRegexTester({ timeoutMs: 20, budgetMs: 100 });
+    expect(() => isRetryableError(slow, message, tester)).toThrow(RegexBoundError);
+    const answer = evaluateRetryFilter(slow, message, createBoundedRegexTester({ timeoutMs: 20, budgetMs: 100 }));
+    expect(answer.retryable).toBe(false);
+    expect(answer.unevaluated).toMatch(/did not finish within 20ms and was stopped/);
+    // The reason names the pattern's limits, never the failure message.
+    expect(answer.unevaluated).not.toContain(message);
+
+    const long = resolveRetryPolicy({ retryOnErrors: [`/${'x'.repeat(1001)}/`] });
+    expect(evaluateRetryFilter(long, 'x', createBoundedRegexTester()).unevaluated).toMatch(/at most 1000/);
+    // Without a tester (trusted definitions) the same policy is evaluated natively.
+    expect(evaluateRetryFilter(long, 'x'.repeat(1001))).toEqual({ retryable: true });
+    expect(evaluateRetryFilter(resolveRetryPolicy({ retryOnErrors: ['/x/'] }), 'y')).toEqual({ retryable: false });
+  });
+
+  it('splits a /regex/ entry and reads the entries of a policy value', () => {
+    expect(parseRetryPattern('/^a$/gi')).toEqual({ source: '^a$', flags: 'gi' });
+    expect(parseRetryPattern('timeout')).toBeNull();
+    expect(retryOnErrorsOf({ retryOnErrors: ['a', '', 3, '/b/'] })).toEqual(['a', '/b/']);
+    expect(retryOnErrorsOf('{"retryOnErrors":["c"]}')).toEqual(['c']);
+    expect(retryOnErrorsOf(undefined)).toEqual([]);
   });
 
   it('describes a policy for the instance log', () => {

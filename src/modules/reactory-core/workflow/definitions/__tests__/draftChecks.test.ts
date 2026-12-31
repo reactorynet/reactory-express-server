@@ -5,6 +5,7 @@
 jest.mock('../../../../../logging', () => ({ debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
 
 import { YamlStepRegistry } from '../../YamlFlow/steps/registry/YamlStepRegistry';
+import { RESTRICTED_REGEX_MAX_PATTERN_LENGTH } from '../../YamlFlow/policy/RestrictedLimits';
 import { STEP_NOT_ALLOWED_CODE } from '../../YamlFlow/validators/StepTrustValidator';
 import { EXPRESSION_NOT_ALLOWED_IN_RESTRICTED_CODE } from '../../YamlFlow/validators/ExpressionSafetyValidator';
 import { SECRET_REFERENCE_INVALID_CODE } from '../../YamlFlow/validators/SecretReferenceValidator';
@@ -174,6 +175,45 @@ describe('checkWorkflowDraft', () => {
       expect(lookup.mock.calls.map((call) => call[0])).toEqual(['test.Open@1.0.0', 'test.Marked@1.0.0']);
       // Without a lookup there is no such warning.
       expect(check(yaml).warnings.filter((w) => w.code === 'INVOKE_TARGET_OWNER_ONLY')).toEqual([]);
+    });
+  });
+
+  describe('retryOnErrors patterns (WP-36)', () => {
+    const header = 'nameSpace: x\nname: x\nversion: 1.0.0\n';
+    const long = `/${'a'.repeat(RESTRICTED_REGEX_MAX_PATTERN_LENGTH + 1)}/`;
+    const atLimit = `/${'a'.repeat(RESTRICTED_REGEX_MAX_PATTERN_LENGTH)}/`;
+    const logStep = (id: string, extra = '') => `  - id: ${id}\n    type: log\n    config:\n      message: hi\n${extra}`;
+    const policy = (indent: string, entries: string[]) =>
+      `${indent}retryPolicy:\n${indent}  maxAttempts: 2\n${indent}  retryOnErrors:\n${entries.map((e) => `${indent}    - '${e}'\n`).join('')}`;
+
+    it('stops a publish when a step\'s pattern is over the restricted length limit', () => {
+      const yaml = `${header}steps:\n${logStep('first', policy('    ', ['timeout', atLimit, long]))}`;
+      const result = check(yaml);
+      expect(result.ok).toBe(false);
+      expect(result.problems).toEqual([expect.objectContaining({
+        code: DRAFT_PROBLEM_CODES.RETRY_PATTERN_TOO_LONG,
+        path: 'steps[first].retryPolicy.retryOnErrors[2]',
+        stepId: 'first',
+        message: expect.stringMatching(new RegExp(`${RESTRICTED_REGEX_MAX_PATTERN_LENGTH + 1} characters long; restricted workflows allow at most ${RESTRICTED_REGEX_MAX_PATTERN_LENGTH}`)),
+      })]);
+    });
+
+    it('stops a publish when metadata.retryPolicy has one, and finds nested steps', () => {
+      const yaml = `${header}metadata:\n${policy('  ', [long])}steps:\n`
+        + '  - id: loop\n    type: for_each\n    config:\n      items: ${input.list}\n      steps:\n'
+        + '        - id: inner\n          type: log\n          config:\n            message: hi\n'
+        + policy('          ', [long]);
+      const result = check(yaml);
+      expect(result.problems.filter((p) => p.code === DRAFT_PROBLEM_CODES.RETRY_PATTERN_TOO_LONG).map((p) => p.path)).toEqual([
+        'metadata.retryPolicy.retryOnErrors[0]',
+        'steps[loop].config.steps[inner].retryPolicy.retryOnErrors[0]',
+      ]);
+    });
+
+    it('accepts patterns within the limit and plain text of any length', () => {
+      const plain = 'b'.repeat(RESTRICTED_REGEX_MAX_PATTERN_LENGTH + 5);
+      const yaml = `${header}metadata:\n${policy('  ', [atLimit, plain])}steps:\n${logStep('first', policy('    ', ['/time(d )?out/i']))}`;
+      expect(check(yaml)).toMatchObject({ ok: true, problems: [] });
     });
   });
 

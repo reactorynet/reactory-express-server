@@ -18,6 +18,11 @@
  * whose literal target a shared run will not be allowed to start, when the
  * caller passes `invokeTargetStartsInSharedRuns`.
  *
+ * A `retryOnErrors` pattern (`/…/`) longer than a restricted run allows, on a
+ * step or on `metadata.retryPolicy`, is a problem: at run time it can never be
+ * evaluated, so the failure it filters would never be retried
+ * (`YamlFlow/validators/RetryPatternValidator.ts`).
+ *
  * A draft that names `startFromSharedRuns` (an operator's mark for platform
  * workflows, `YamlFlow/policy/SharedRunStartPolicy.ts`) has a problem: no
  * user-owned definition may carry it.
@@ -41,6 +46,7 @@ import {
   invokeTargetOwnerOnlyMessage,
   sharedRunStartMarkPaths,
 } from '../YamlFlow/policy/SharedRunStartPolicy';
+import { RETRY_PATTERN_TOO_LONG_CODE, findOverlongRetryPatterns } from '../YamlFlow/validators/RetryPatternValidator';
 import type { IWorkflowSecretRequirement } from '../../models/WorkflowDefinition';
 import type { WorkflowDefinitionRecord } from './WorkflowDefinitionStore';
 import {
@@ -56,6 +62,7 @@ export const DRAFT_PROBLEM_CODES = {
   NOT_A_WORKFLOW: 'NOT_A_WORKFLOW',
   TOO_MANY_STEPS: 'USER_WORKFLOW_TOO_MANY_STEPS',
   SHARED_RUN_START_MARK_IN_DEFINITION: SHARED_RUN_START_MARK_IN_DEFINITION_CODE,
+  RETRY_PATTERN_TOO_LONG: RETRY_PATTERN_TOO_LONG_CODE,
 } as const;
 
 /** The version a draft is stamped with for checking when nothing is published yet. */
@@ -212,6 +219,13 @@ export function checkWorkflowDraft(input: IDraftCheckInput): IDraftCheckResult {
     message: `${path}: ${SHARED_RUN_START_FIELD} is an operator's mark for platform workflows and cannot be set ` +
       'on a workflow you own',
     path,
+  }));
+
+  findOverlongRetryPatterns(data).forEach((finding) => problems.push({
+    code: DRAFT_PROBLEM_CODES.RETRY_PATTERN_TOO_LONG,
+    message: finding.message,
+    path: finding.path,
+    ...(finding.stepId ? { stepId: finding.stepId } : {}),
   }));
 
   if (input.maxSteps !== undefined && input.maxSteps !== null && stepCount > input.maxSteps) {
