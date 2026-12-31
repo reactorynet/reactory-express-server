@@ -1193,6 +1193,40 @@ class WorkflowResolver {
     return getWorkflowService(context).setUserWorkflowAccess(params.nameSpace, params.name, params.access);
   }
 
+  // Step approval in shared runs of promoted workflows (WP-37). Any signed-in
+  // user may ask; the workflow service decides who may see and answer each
+  // request, and tells anyone else it does not exist.
+
+  @roles(["USER"], 'args.context')
+  @query("workflowStepApprovals")
+  async workflowStepApprovals(
+    obj: any,
+    params: Record<string, never>,
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).getStepApprovals();
+  }
+
+  @roles(["USER"], 'args.context')
+  @query("workflowStepApproval")
+  async workflowStepApproval(
+    obj: any,
+    params: { id: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).getStepApproval(params.id);
+  }
+
+  @roles(["USER"], 'args.context')
+  @mutation("answerWorkflowStepApproval")
+  async answerWorkflowStepApproval(
+    obj: any,
+    params: { id: string; decision: string; reason?: string | null },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).answerStepApproval(params.id, params.decision, params.reason);
+  }
+
   // Promotion to the trusted tier (WP-34). Workflow administrators only; the
   // workflow service checks the client and answers "not found" to anyone who
   // may not manage the workflow.

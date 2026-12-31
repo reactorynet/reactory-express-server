@@ -51,16 +51,28 @@ export class StepTrustRefusedError extends Error {
 }
 
 /**
- * What the step body does with a step before it runs (WP-20, WP-34):
+ * What the step body does with a step before it runs (WP-20, WP-34, WP-37):
  *
  * - `run`: the step may run;
  * - `refuse`: the step may not run here; the caller records the refusal
- *   (`recordStepTrustRefusal`), which terminates the run, and throws.
+ *   (`recordStepTrustRefusal`), which terminates the run, and throws;
+ * - `approval`: a privileged step of a promoted user-owned version in a run
+ *   that is not its owner's (decision D12). The step runs only under an
+ *   approval the server recorded for this execution; until one exists the
+ *   run waits, and a rejected or expired request ends it
+ *   (`StepApprovalGate.ts`). Nothing of the step is created, no context is
+ *   built and no secret is resolved before then.
  *
  * Decided by `decideStepTrust`, the one place that answers it.
  */
 export type StepTrustDecision =
   | { outcome: 'run' }
+  | {
+    outcome: 'approval';
+    stepType: string;
+    /** The tier the step was checked against (`restricted` in a shared run). */
+    tier: WorkflowTrustTier;
+  }
   | {
     outcome: 'refuse';
     stepType: string;
@@ -79,8 +91,9 @@ export type StepTrustDecision =
  * definition may run only steps registered `safe`. A user-owned definition
  * built trusted (a promoted version) is checked the same way in a run by
  * anyone but its owner, that is a shared run as the builder-bound owner and
- * the run's authority say (`PromotedSharedRunGuard.ts`). Every other step of
- * a trusted definition runs.
+ * the run's authority say (`PromotedSharedRunGuard.ts`), except that a
+ * registered privileged step there needs an approval (`approval`) rather
+ * than being refused. Every other step of a trusted definition runs.
  */
 export function decideStepTrust(args: {
   /** Tier bound by the builder; undefined means trusted (legacy, test harnesses). */
@@ -102,6 +115,11 @@ export function decideStepTrust(args: {
   if (isStepAllowedInTier(tier, registry.getStepTrust(stepType))) return { outcome: 'run' };
 
   const registered = typeof registry.hasStep === 'function' ? registry.hasStep(stepType) : true;
+  // A registered privileged step of a promoted version, in a run that is not
+  // its owner's, waits for an approval instead of ending the run (WP-37). A
+  // restricted definition's privileged step, and a step type that is not
+  // registered, are still refused.
+  if (guard.sharedRunOfPromoted && registered) return { outcome: 'approval', stepType, tier };
   const reason = guard.sharedRunOfPromoted
     ? sharedRunOfPromotedMessage(stepType, registered)
     : stepNotAllowedMessage(stepType, registered);

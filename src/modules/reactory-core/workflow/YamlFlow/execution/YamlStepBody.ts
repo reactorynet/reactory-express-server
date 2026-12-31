@@ -34,6 +34,7 @@ import { InstanceResourceManager } from '@reactory/server-modules/reactory-core/
 import { getYamlStepRegistry, createWorkflowContext, WorkflowIdentity } from './YamlFlowRuntime';
 import { failStepForIdentity } from './WorkflowIdentity';
 import { decideStepTrust, recordStepTrustRefusal } from './StepTrustGuard';
+import { gateStepApproval, STEP_APPROVAL_EVENT } from './StepApprovalGate';
 import { keepTerminatedByStep } from './TerminatedByStep';
 import { resolveStepSecrets } from './StepSecretResolution';
 import { effectiveRunAuthority, type IDefinitionOwner } from './RunAuthority';
@@ -585,9 +586,10 @@ export class YamlStepBody extends StepBody {
     // Build the logger up front so setup failures (config validation, etc.) are
     // also captured in the instance log, not just step-execution failures.
     const logger = makeLogger(context, data);
-    // A privileged step in a restricted definition is refused before anything runs,
-    // and so is one of a promoted user-owned definition in a run that is not its
-    // owner's (WP-34). One decision, acted on here.
+    // A privileged step in a restricted definition is refused before anything runs.
+    // One of a promoted user-owned definition in a run that is not its owner's
+    // needs an approval for this execution (WP-34, WP-37). One decision, acted on here.
+    const pointer: any = (context as any).pointer;
     const trust = decideStepTrust({
       tier: this.tier, definitionOwner: this.definitionOwner, data, step: def, registry: getYamlStepRegistry(),
     });
@@ -596,12 +598,83 @@ export class YamlStepBody extends StepBody {
       : null;
     if (refused) {
       // The refusal terminated the run; the engine must not dead-letter the throw.
-      keepTerminatedByStep(context.workflow, (context as any).pointer);
+      keepTerminatedByStep(context.workflow, pointer);
       stampLastActivity(context.workflow);
       throw refused;
     }
+
+    // The approver, for an execution that runs under an approval. Only the
+    // server's approval record names one; the step then acts as that person.
+    let approverContext: any = null;
+    if (trust.outcome === 'approval') {
+      let gate: Awaited<ReturnType<typeof gateStepApproval>>;
+      try {
+        gate = await gateStepApproval({
+          instance: context.workflow, pointer, def, data, owner: this.definitionOwner, tier: this.tier, registry: getYamlStepRegistry(),
+        });
+      } catch (err) {
+        // The approval records could not be read or written. The step does not run;
+        // the attempt is retried under the step's retry policy, then dead-letters.
+        // continueOnError does not apply: a step never runs, or is skipped, without
+        // its approval.
+        stampLastActivity(context.workflow);
+        const message = `Step "${def.id}" (${def.type}) could not check its approval: ${err instanceof Error ? err.message : String(err)}`;
+        return this.handleFailure(context, def, message, logger, `[${def.id}] `);
+      }
+      if (gate.kind === 'end') {
+        delete (data as any).__approval;
+        const ended = recordStepTrustRefusal({
+          decision: { outcome: 'refuse', stepType: trust.stepType, tier: trust.tier, reason: gate.reason, sharedRunOfPromoted: true },
+          step: def,
+          instance: context.workflow,
+          data,
+          logger,
+        });
+        keepTerminatedByStep(context.workflow, pointer);
+        stampLastActivity(context.workflow);
+        throw ended;
+      }
+      if (gate.kind === 'wait') {
+        // What readers of the run see: which step waits, since when, until when.
+        (data as any).__approval = {
+          status: 'waiting',
+          stepId: def.id,
+          stepType: trust.stepType,
+          requestedAt: gate.request.requestedAt.toISOString(),
+          expiresAt: gate.request.expiresAt.toISOString(),
+        };
+        logger.info(
+          `Step "${def.id}" (${def.type}) waits for approval (request ${gate.request.id}, expires ${gate.request.expiresAt.toISOString()})`,
+        );
+        // Subscribe again even after a wake: the event only wakes the step, and a
+        // woken pointer is subscribed only once it is marked unpublished.
+        if (pointer) {
+          pointer.eventPublished = false;
+          pointer.eventData = undefined;
+        }
+        stampLastActivity(context.workflow);
+        return ExecutionResult.waitForEvent(STEP_APPROVAL_EVENT, gate.request.id, new Date());
+      }
+      delete (data as any).__approval;
+      approverContext = gate.approverContext;
+      logger.info(
+        `Step "${def.id}" (${def.type}) runs under approval ${gate.request.id}, as its approver`,
+        { approverId: gate.request.answer?.by, scope: gate.request.answer?.scope },
+      );
+      // The wake that brought the step here was the approval's, not the step's own:
+      // the step starts fresh, as if it had never waited.
+      if (pointer && pointer.eventName === STEP_APPROVAL_EVENT) {
+        pointer.eventPublished = false;
+        pointer.eventData = undefined;
+        pointer.eventName = undefined;
+        pointer.eventKey = undefined;
+      }
+    }
+
     // An identity that cannot be resolved fails the step (and, unless the lookup
     // itself failed, terminates the run). It never falls back to the system context.
+    // For an approved step this is still the run's own identity: secrets resolve
+    // under it, never under the approver's (rule D10 holds for the approver too).
     let reactoryContext: Awaited<ReturnType<typeof createWorkflowContext>>;
     try {
       reactoryContext = await createWorkflowContext(data.__identity);
@@ -661,6 +734,9 @@ export class YamlStepBody extends StepBody {
 
         const step = registry.createStep(params);
 
+        // The step's own context: the approver's for an approved execution
+        // (WP-37), the run's otherwise. Only this execution gets it.
+        const stepReactoryContext = approverContext ?? reactoryContext;
         const stepCtx: any = {
           inputs: data.inputs,
           // legacy field name still read by BaseYamlStep.resolveTemplate
@@ -684,8 +760,8 @@ export class YamlStepBody extends StepBody {
             instanceId: (context as any).workflow?.id || data.__workflow?.instanceId || '',
             tenantId: (context as any).workflow?.tenantId,
           },
-          reactoryContext,
-          utils: reactoryContext?.utils,
+          reactoryContext: stepReactoryContext,
+          utils: stepReactoryContext?.utils,
           // Restricted runs resolve ${env.X} from the instance env only.
           trustTier: this.tier,
           // Durable control channel. `eventPublished`/`eventData` are set by the
@@ -693,8 +769,8 @@ export class YamlStepBody extends StepBody {
           // re-runs); `persistenceData` carries state across a sleep directive.
           control: {
             supportsSuspend: true,
-            eventPublished: !!(context as any).pointer?.eventPublished,
-            eventData: (context as any).pointer?.eventData,
+            eventPublished: !!pointer?.eventPublished,
+            eventData: pointer?.eventData,
             persistenceData: (context as any).persistenceData,
           },
         };

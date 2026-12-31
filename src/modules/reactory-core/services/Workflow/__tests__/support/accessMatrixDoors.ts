@@ -264,6 +264,17 @@ export async function openGraphQLDoor(
       const withdrawn = !!after?.promotion?.withdrawnAt;
       return allowedIf(withdrawn, withdrawn);
     }
+    // Step approval (WP-37): a list or a read allows when it holds the request;
+    // an answer when the stored request is approved.
+    case 'workflowStepApprovals':
+      return lists(door, {}, (v) => Array.isArray(v) && v.some((request: any) => request?.id === world.ids.approvalRequestId));
+    case 'workflowStepApproval':
+      return lists(door, { id: world.ids.approvalRequestId }, (v) => v?.id === world.ids.approvalRequestId);
+    case 'answerWorkflowStepApproval': {
+      await settles(() => call(door, { id: world.ids.approvalRequestId, decision: 'APPROVE_ONCE', reason: `by ${principal}` }));
+      const approved = (await world.approvals.getById(world.ids.approvalRequestId))?.status === 'approved';
+      return allowedIf(approved, approved);
+    }
     // Runs: reads
     case 'workflowInstances':
       return lists('workflowInstances', { filter: {}, pagination: { page: 1, limit: 100 } }, (v) => holdsId(v, ref.runId));

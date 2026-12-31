@@ -65,12 +65,18 @@ import {
   type UserWorkflowDefinitionsOptions,
 } from '../definitions/UserWorkflowDefinitions';
 import {
+  isPromotedUserWorkflowEntry,
   isRetiredWorkflowEntry,
   isUserOwnedWorkflowEntry,
   workflowBuildTier,
   type IUserOwnedWorkflowFields,
 } from '../definitions/userWorkflowEntry';
 import { assertUserWorkflowClientEnabled, assertUserWorkflowRunIdentity } from '../definitions/userWorkflowStart';
+import { verifiedPromotionOf } from '../definitions/promotion';
+import { ReactoryAuditService } from '@reactory/server-modules/reactory-core/services/ReactoryAuditService';
+import { createStepApprovalService } from '../approvals/defaultDependencies';
+import { configureStepApprovals, getStepApprovals } from '../approvals/runtime';
+import type { IStepApprovalServiceDependencies, StepApprovalService } from '../approvals/StepApprovalService';
 import { isUserWorkflowNamespace, userNamespaceReservedMessage } from '../definitions/reservedUserNamespace';
 import {
   WorkflowInstanceLifecycleRecorder,
@@ -228,7 +234,17 @@ export interface IWorkflowRunnerProps {
    * `UserWorkflowDefinitions`; `null` turns them off.
    */
   userDefinitions?: UserWorkflowDefinitionsOptions | null;
+  /**
+   * Step approval in shared runs of promoted workflows (WP-37). Overrides of
+   * the service's dependencies (tests pass a store and a clock), and how often
+   * the expiry sweep runs (default 60 s; 0 turns the timer off). `null`
+   * leaves approvals off on this runner.
+   */
+  stepApprovals?: (Partial<IStepApprovalServiceDependencies> & { sweepIntervalMs?: number }) | null;
 }
+
+/** How often the step approval sweep expires requests and re-publishes lost wakes. */
+export const STEP_APPROVAL_SWEEP_INTERVAL_MS = 60_000;
 
 export interface IWorkflowStartResult {
   host: WorkflowHost;
@@ -355,6 +371,12 @@ export class WorkflowRunner {
   /** Shared interval that finalizes instance logs once a YAML run reaches a terminal state. */
   private yamlFinalizeTimer: NodeJS.Timeout | null = null;
 
+  /** Options for step approvals (WP-37); null turns them off. */
+  private readonly stepApprovalOptions: (Partial<IStepApprovalServiceDependencies> & { sweepIntervalMs?: number }) | null;
+  /** The step approval service this runner configured, and its sweep. */
+  private stepApprovals: StepApprovalService | null = null;
+  private stepApprovalTimer: NodeJS.Timeout | null = null;
+
   /** Handle for the periodic retention sweep (WORKFLOW_RETENTION_DAYS). */
   private retentionTimer: NodeJS.Timeout | null = null;
   /** One-shot handle for the first post-boot sweep; cleared by stop(). */
@@ -422,6 +444,7 @@ export class WorkflowRunner {
     this.userDefinitions = props?.userDefinitions === null
       ? null
       : new UserWorkflowDefinitions(this, props?.userDefinitions || {});
+    this.stepApprovalOptions = props?.stepApprovals === null ? null : (props?.stepApprovals || {});
     this.validateWorkflow = this.validateWorkflow.bind(this);
     this.onStateChanged = this.onStateChanged.bind(this);
     this.setState = this.setState.bind(this);
@@ -567,6 +590,11 @@ export class WorkflowRunner {
       // grow with every run the platform has ever executed. No-op unless
       // WORKFLOW_RETENTION_DAYS is configured.
       this.startRetentionSweeper();
+
+      // Step approvals in shared runs of promoted workflows (WP-37): the service
+      // the step body and the approval doors use, and the sweep that expires
+      // requests, here and after a restart, on every server.
+      this.startStepApprovals();
 
       logger.info('WorkflowRunner initialized successfully');
     } catch (error) {
@@ -942,6 +970,43 @@ export class WorkflowRunner {
    * and the ticket requires they never run on the same data. The startup warning
    * names the overlap and says which one won.
    */
+  /**
+   * Configure the step approval service (WP-37) and start its sweep. The wake
+   * event is published under the run's tenant; a run is read from the engine's
+   * persistence; a promotion holds while the store still publishes the version
+   * with a verified promotion of the same content.
+   */
+  private startStepApprovals(): void {
+    if (this.stepApprovalOptions === null) return;
+    const { sweepIntervalMs, ...overrides } = this.stepApprovalOptions;
+    const service = createStepApprovalService({
+      publish: (eventName, eventKey, eventData, tenantId) =>
+        this.publishEvent(eventName, eventKey, eventData, undefined, tenantId || undefined),
+      loadInstance: async (instanceId) => (this.persistence ? this.persistence.getWorkflowInstance(instanceId) : null),
+      promotionHolds: async (workflow) => {
+        if (!this.userDefinitions) return false;
+        const record = await this.userDefinitions.readPublished(workflow.nameSpace, workflow.name, workflow.version);
+        const promotion = verifiedPromotionOf(record as any);
+        return !!promotion && promotion.contentHash === workflow.contentHash;
+      },
+      audit: new ReactoryAuditService({}, this.context) as any,
+      ...overrides,
+    });
+    this.stepApprovals = service;
+    configureStepApprovals(service);
+
+    const interval = sweepIntervalMs === undefined ? STEP_APPROVAL_SWEEP_INTERVAL_MS : sweepIntervalMs;
+    const sweep = () => {
+      service.sweep().catch((error) => logger.warn('The step approval sweep failed; it runs again', error));
+    };
+    // At start too: requests that expired while no server ran end their runs now.
+    sweep();
+    if (interval > 0) {
+      this.stepApprovalTimer = setInterval(sweep, interval);
+      if (typeof this.stepApprovalTimer.unref === 'function') this.stepApprovalTimer.unref();
+    }
+  }
+
   private startRetentionSweeper(): void {
     // ── B5 conflict guard ────────────────────────────────────────────────
     // The YAML workflow and the env-gated timer must never both run on the same
@@ -1078,6 +1143,13 @@ export class WorkflowRunner {
    */
   public async stop(): Promise<void> {
     try {
+      if (this.stepApprovalTimer) {
+        clearInterval(this.stepApprovalTimer);
+        this.stepApprovalTimer = null;
+      }
+      if (this.stepApprovals && getStepApprovals() === this.stepApprovals) configureStepApprovals(null);
+      this.stepApprovals = null;
+
       // Stop the retention sweeper before touching the lifecycle manager it uses.
       // Both the interval AND the one-shot kickoff must be cancelled - the kickoff
       // fires 60s after boot, so a stop inside that window would otherwise sweep
@@ -1390,7 +1462,17 @@ export class WorkflowRunner {
     // promotion for this version (WP-34); everything else as before.
     // A user-owned definition's owner is bound into its steps as well, so a run
     // of it by anyone else is a shared run whatever its data says (RunAuthority.ts).
-    const WorkflowClass = buildYamlWorkflowClass(definition, workflowBuildTier(workflow), definitionOwnerOf(workflow));
+    // A promoted version also binds its promoted content hash, which step
+    // approval requests in shared runs name (WP-37).
+    const owner = definitionOwnerOf(workflow);
+    const promotedHash = owner && isPromotedUserWorkflowEntry(workflow as any)
+      ? (workflow as any).promotion?.contentHash
+      : undefined;
+    const WorkflowClass = buildYamlWorkflowClass(
+      definition,
+      workflowBuildTier(workflow),
+      owner && promotedHash ? { ...owner, contentHash: String(promotedHash) } : owner,
+    );
     host.registerWorkflow(WorkflowClass as any);
     this.registeredYamlIds.add(engineId);
     logger.debug(`Bridged YAML workflow ${engineId} onto the workflow-es host`);

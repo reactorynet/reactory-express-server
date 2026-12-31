@@ -414,7 +414,7 @@ A client without the setting, with any other value, or whose settings cannot be 
 
 Creating, saving and publishing a definition needs the per-client role `WORKFLOW_AUTHOR`, or a workflow administrator role (ADMIN or WORKFLOW_ADMIN of the client, or a platform role), in the client the user is signed in to. Nobody holds it by default: grant it per user, in each client that should allow authoring. The role is declared by the core module and offered by the `reactory` client (`src/data/clientConfigs/reactory/authentication/roles.ts`). An owner who loses the role keeps their definitions and can still read, disable, enable, share and delete them, but cannot save or publish.
 
-Every user-owned definition runs in the restricted tier (section 8), except a version a workflow administrator of its client promoted after reviewing it (`promoteUserWorkflow`; `src/modules/reactory-core/workflow/README.md`, "Promotion to the trusted tier"). No variable or setting makes a user-owned definition trusted, and none turns promotion on or off: the tier comes only from a promotion record that the promotion path writes and that every server checks against the version's content when it loads it. A promotion creates a new version; anything the owner publishes afterwards is restricted. A run of a promoted version by anyone but its owner stops at its first privileged step, with the reason recorded on the run.
+Every user-owned definition runs in the restricted tier (section 8), except a version a workflow administrator of its client promoted after reviewing it (`promoteUserWorkflow`; `src/modules/reactory-core/workflow/README.md`, "Promotion to the trusted tier"). No variable or setting makes a user-owned definition trusted, and none turns promotion on or off: the tier comes only from a promotion record that the promotion path writes and that every server checks against the version's content when it loads it. A promotion creates a new version; anything the owner publishes afterwards is restricted. In a run of a promoted version by anyone but its owner, each privileged step waits for an approval by the owner or a workflow administrator of the client and then runs with the approver's rights; a rejected or unanswered request ends the run (`workflow.approvals.expiry`, below).
 
 The namespace `user-<ownerId>` belongs to the definition store. The platform catalog operations (`saveWorkflowDefinition`, `saveWorkflowYaml`, `deleteWorkflowDefinition`) refuse any namespace that starts with `user-`, and the catalog scan at start skips a catalog folder with such a name, with a warning.
 
@@ -433,6 +433,23 @@ metadata:
 Only `true` marks it. It cannot be set through GraphQL or REST: the designer's save calls refuse a definition that names it, and a designer save without the metadata removes it from the file. User-owned workflows never carry it.
 
 Marking a workflow states that the workflow, and whatever it starts in turn, is safe to run as the person who started the shared run, with inputs chosen by the author of the workflow that starts it, and that its result may be returned to that author's workflow. Mark only workflows for which that holds. The marked workflow is still limited by its own access rules (roles), and every owner in the chain must also be allowed to start it.
+
+### Client setting `workflow.approvals.expiry`
+
+How long a step approval request in a shared run of a promoted workflow waits for an answer before it expires and the run ends (`src/modules/reactory-core/workflow/README.md`, "Step approval"):
+
+```json
+{ "name": "workflow.approvals.expiry", "data": { "days": 7 } }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `days` | The period in days (fractions allowed). |
+| `hours` | The period in hours, instead of `days`. |
+
+A plain number in `data` is read as days. The period must be between 1 hour and 30 days. A client without the setting, a value out of range, both fields at once, anything malformed, a client that is not found and a lookup that fails all mean the default, **7 days**; an out-of-range value is not clamped. The period is read when a request is made and its expiry time is stored on the request, so changing the setting does not move requests already open. Each server keeps a client's value for 60 seconds. Every server looks for expired requests at start and every 60 seconds, and an answer and an expiry that race are decided by one write to the request, so exactly one wins. There is no environment variable. Read by `src/modules/reactory-core/workflow/approvals/approvalExpirySetting.ts`.
+
+While `workflow.definitions.enabled` is off, nobody can answer a request; waiting runs keep waiting and end when their requests expire.
 
 ### Keeping servers in step (`REACTORY_WORKFLOW_DEFINITION_SYNC_INTERVAL_MS`)
 
@@ -477,7 +494,7 @@ The limits apply to the caller: a workflow administrator of the client is not li
 
 Create, publish, disable, enable, delete and every sharing change write `workflow_definition.create`, `.publish`, `.disable`, `.enable`, `.delete` and `.share` to the audit log, with the acting user and the owner; a sharing change records the settings before and after. A workflow administrator reading a private definition that is not theirs (its draft through `userWorkflow` or `userWorkflows`, or its published source through `workflowYamlDefinition`) writes `workflow_definition.admin_read`.
 
-A caller refused a start, a read by id, a change or a schedule on a workflow, or a change to a schedule, writes `workflow_access.denied` with the permission and the rule that refused; not when the item belongs to another client. The workflow audit log (`workflowAuditLog`, `GET /workflow/audit`) shows these events, the definition, schedule and switch events of the caller's client, to its workflow administrators and to platform roles acting in it. `docs/USER_WORKFLOWS_ROLLOUT.md` lists every event.
+A caller refused a start, a read by id, a change or a schedule on a workflow, or a change to a schedule, writes `workflow_access.denied` with the permission and the rule that refused; not when the item belongs to another client. Step approval requests write `workflow_step_approval.request`, `.approve`, `.reject`, `.expire`, `.supersede`, `.close` and, for each execution under an approval, `.execute`. The workflow audit log (`workflowAuditLog`, `GET /workflow/audit`) shows these events, the definition, schedule and switch events of the caller's client, to its workflow administrators and to platform roles acting in it. `docs/USER_WORKFLOWS_ROLLOUT.md` lists every event.
 
 ---
 

@@ -140,6 +140,7 @@ import {
   sharedRunStartMarkPaths,
 } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/policy/SharedRunStartPolicy';
 import { assertMayMoveScheduleVersion, pinnedScheduleVersion, scheduleVersionFields } from './scheduleVersions';
+import { answerStepApproval, getStepApproval, listStepApprovals, type IStepApprovalView } from './stepApprovals';
 import { IConfigurationStats } from '@reactory/server-modules/reactory-core/workflow/ConfigurationManager/ConfigurationManager';
 import { ISecurityStats } from '@reactory/server-modules/reactory-core/workflow/SecurityManager/SecurityManager';
 import { IScheduledWorkflow, ISchedulerStats } from '@reactory/server-modules/reactory-core/workflow/Scheduler/Scheduler';
@@ -3048,6 +3049,21 @@ class ReactoryWorkflowService implements IReactoryWorkflowService {
   /** Withdraw the promotion of one version, which disables it for good (WP-34). */
   async withdrawUserWorkflowPromotion(nameSpace: string, name: string, version: string, reason: string): Promise<IUserWorkflowView> {
     return this.userWorkflows().withdrawPromotion(nameSpace, name, version, reason);
+  }
+
+  /** The open step approval requests the caller may answer (WP-37; stepApprovals.ts). */
+  async getStepApprovals(): Promise<IStepApprovalView[]> {
+    return listStepApprovals(this.context, await this.getWorkflowAccess().getPrincipal());
+  }
+
+  /** One step approval request the caller may answer, or null. */
+  async getStepApproval(id: string): Promise<IStepApprovalView | null> {
+    return getStepApproval(this.context, await this.getWorkflowAccess().getPrincipal(), id);
+  }
+
+  /** Answer a step approval request: APPROVE_ONCE or REJECT (with a reason). */
+  async answerStepApproval(id: string, decision: string, reason?: string | null): Promise<{ request: IStepApprovalView }> {
+    return answerStepApproval(this.context, await this.getWorkflowAccess().getPrincipal(), id, decision, reason);
   }
 
   /** One user-owned workflow in every state, for its owner or a workflow administrator of its client. */

@@ -27,8 +27,10 @@ import { StepExecutionContext } from '../../../workflow/YamlFlow/steps/interface
 jest.mock('../../../models/Task', () => {
   const { ObjectId: MockObjectId } = require('mongodb');
   const store = new Map<string, any>();
+  // Ids compare by their text, as MongoDB compares an ObjectId with its hex string cast by Mongoose.
+  const same = (a: any, b: any) => a === b || (a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b));
   const matches = (doc: any, query: Record<string, any>) =>
-    Object.entries(query).every(([key, value]) => doc[key] === value);
+    Object.entries(query).every(([key, value]) => same(doc[key], value));
 
   class FakeTask {
     static store = store;
@@ -532,6 +534,32 @@ describe('TaskResolver task mutations', () => {
           completedByEmail: 'assignee@reactory.net',
         }),
       );
+    });
+
+    it('re-uses its own pending task on a retry before the suspension', async () => {
+      const own = seedTask({ user: ASSIGNEE_ID, stepId: 'approve' });
+      const step = new UserActivityStep('approve', { activityType: 'approval' });
+      const raised = await step.execute(makeStepContext());
+      expect(raised.outputs.taskId).toBe(own._id.toString());
+      expect(Tasks.store.size).toBe(1);
+    });
+
+    it('never adopts a pending task of another user for the same instance and step, however it got there', async () => {
+      // Written straight to the collection, as a task created before createTask
+      // checked bindings could have been.
+      const planted = seedTask({ user: OTHER_USER_ID, stepId: 'approve' });
+      const step = new UserActivityStep('approve', { activityType: 'approval' });
+      const raised = await step.execute(makeStepContext());
+      expect(raised.outputs.taskId).not.toBe(planted._id.toString());
+      expect(String(Tasks.store.get(raised.outputs.taskId).user)).toBe(ASSIGNEE_ID.toString());
+      expect(raised.control?.waitForEvent).toEqual({ eventName: TASK_COMPLETED_EVENT, eventKey: raised.outputs.taskId });
+    });
+
+    it('never adopts a task of another category for the same instance, step and user', async () => {
+      const other = seedTask({ user: ASSIGNEE_ID, stepId: 'approve', category: 'workflow_step_approval' });
+      const step = new UserActivityStep('approve', { activityType: 'approval' });
+      const raised = await step.execute(makeStepContext());
+      expect(raised.outputs.taskId).not.toBe(other._id.toString());
     });
 
     it('cannot be pre-empted by a task another USER creates for the same instance and step', async () => {

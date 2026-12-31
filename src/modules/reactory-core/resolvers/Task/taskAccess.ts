@@ -32,6 +32,8 @@
 import Reactory from '@reactorynet/reactory-core';
 import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import { IReactoryWorkflowService } from '../../services/Workflow/types';
+import { getStepApprovals } from '../../workflow/approvals/runtime';
+import { STEP_APPROVAL_TASK_CATEGORY } from '../../workflow/approvals/StepApprovalService';
 
 /** Roles that let a caller act on any task of a workflow instance in their client. */
 export const WORKFLOW_TASK_ADMIN_ROLES: readonly string[] = ['ADMIN', 'WORKFLOW_ADMIN'];
@@ -189,4 +191,41 @@ export async function assertWorkflowTaskBindingAllowed(
       : `User [${callerId}] cannot create a task bound to workflow step ${stepId} without a workflow instance`,
     { operation: 'create', instanceId, stepId, allowedRoles: [...WORKFLOW_TASK_ADMIN_ROLES] },
   );
+}
+
+/** The message for a refused change to a step approval request's task. */
+export const STEP_APPROVAL_TASK_MESSAGE =
+  'This task belongs to a workflow step approval request. Answer the request with answerWorkflowStepApproval; the task follows it.';
+
+/**
+ * Throws `InsufficientPermissions` when the task is the task of a step
+ * approval request (WP-37). The server writes that task when it makes the
+ * request and closes it with the request; `updateTask`, `deleteTask` and
+ * `completeWorkflowTask` neither change it nor answer the request. A task is
+ * such a task when an approval record names it, or, should the records not be
+ * readable, when it carries the category only the server gives one.
+ */
+export async function assertNotStepApprovalTask(
+  task: { _id?: any; category?: string | null },
+  operation: WorkflowTaskOperation,
+): Promise<void> {
+  let isApprovalTask = task?.category === STEP_APPROVAL_TASK_CATEGORY;
+  const approvals = getStepApprovals();
+  const taskId = idOf(task?._id);
+  if (!isApprovalTask && approvals && taskId) {
+    isApprovalTask = !!(await approvals.store.findByTaskId(taskId));
+  }
+  if (isApprovalTask) {
+    throw new InsufficientPermissions(STEP_APPROVAL_TASK_MESSAGE, { taskId, operation, code: 'STEP_APPROVAL_TASK' });
+  }
+}
+
+/** Throws `InsufficientPermissions` for a task category only the server gives (a step approval request's). */
+export function assertNotStepApprovalTaskCategory(category: unknown): void {
+  if (typeof category === 'string' && category.trim().toLowerCase() === STEP_APPROVAL_TASK_CATEGORY) {
+    throw new InsufficientPermissions(
+      `The task category "${STEP_APPROVAL_TASK_CATEGORY}" is kept for workflow step approval requests, which only the server makes.`,
+      { code: 'STEP_APPROVAL_TASK' },
+    );
+  }
 }

@@ -37,6 +37,10 @@ const INTEGRATION_SUITES = [
     needs: 'a live MongoDB, from WORKFLOW_DEFINITION_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-user-definitions-<random>), never the one the URI names, runs the scenarios of the runner\'s user-owned definition loader and sync pass against a real reactory_workflow_definitions collection there, and drops that database at the end.',
   },
   {
+    path: 'src/modules/reactory-core/workflow/approvals/__tests__/StepApprovalStore.mongo.test.ts',
+    needs: 'a live MongoDB (7), from WORKFLOW_STEP_APPROVAL_STORE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-step-approvals-<random>), never the one the URI names, runs the step approval store scenarios against a real reactory_workflow_step_approvals collection there, including simultaneous changes of one request, and drops that database at the end.',
+  },
+  {
     path: 'src/modules/reactory-core/workflow/LifecycleManager/__tests__/mongoInitiatorQuery.mongo.test.ts',
     needs: 'a live MongoDB, from WORKFLOW_INSTANCE_SCOPE_MONGO_URI or else MONGOOSE. It connects to a database created for the run (reactory-instance-scope-<random>), never the one the URI names, seeds workflow instances through the real workflow-es MongoDB provider, checks the run-list initiator filter and its indexes, and drops that database at the end.',
   },

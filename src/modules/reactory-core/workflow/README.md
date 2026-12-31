@@ -1085,9 +1085,9 @@ A user-owned workflow runs in the restricted tier. A workflow administrator may 
 
 The checks run as trusted when the content is promoted and again whenever a server loads the version. When a check that is never lifted finds something, the result has `promoted: false` and its problems, and nothing is written.
 
-**What stays.** A promoted workflow is still user-owned: its namespace, owner, sharing, the shared-run rules (decision D10, next section), schedule pinning and the version limit apply unchanged. Changing who it is shared with does not reset the promotion; the audit event records the sharing settings at the time of promotion. People it is shared with can view, start and schedule it as before, but a run by anyone other than its owner stops at the first privileged step (below).
+**What stays.** A promoted workflow is still user-owned: its namespace, owner, sharing, the shared-run rules (decision D10, next section), schedule pinning and the version limit apply unchanged. Changing who it is shared with does not reset the promotion; the audit event records the sharing settings at the time of promotion. People it is shared with can view, start and schedule it as before, but in a run by anyone other than its owner each privileged step waits for an approval (below).
 
-**Runs by anyone but the owner.** Only the owner's own runs, and runs of the owner's own schedules, use the trusted tier for privileged steps. In any other run of a promoted version (a person it is shared with, a workflow administrator who is not the owner, a schedule of theirs, or a run another person's workflow started with `invoke_workflow`), the steps before the first privileged step run, and that step is refused before it does anything: the run is terminated, and the reason is recorded in the run's errors and termination reason ("… in a promoted workflow it runs only in runs of the workflow's owner …"). Every privileged step is refused this way, module steps included. The refusal is not retried under a retry policy and `continueOnError` does not skip it. The decision is one function, `decideStepTrust` in `YamlFlow/execution/StepTrustGuard.ts`, called once, from `YamlStepBody.run`.
+**Runs by anyone but the owner.** Only the owner's own runs, and runs of the owner's own schedules, use the trusted tier for privileged steps freely. In any other run of a promoted version (a person it is shared with, a workflow administrator who is not the owner, a schedule of theirs, or a run another person's workflow started with `invoke_workflow`), a privileged step does not run on the starter's authority. The run **waits** at it, and the people who may approve get a request (decision D12, `workflow/approvals/`; "Step approval" below). If they approve, the step runs; if they reject it, or nobody answers in time, the run ends. Safe steps run as before. A step type that no module registers is still refused at once, and a privileged step of a restricted workflow is still refused and ends the run, with no request. The decision is one function, `decideStepTrust` in `YamlFlow/execution/StepTrustGuard.ts` (outcomes `run`, `refuse`, `approval`), called once, from `YamlStepBody.run`; what an `approval` means for one execution is `YamlFlow/execution/StepApprovalGate.ts`.
 
 **How the tier is decided.** Only from the stored promotion record, checked on every load against the version's own content: a `trustTier` field on its own, a record with a field missing, or a hash that does not match the version's YAML builds the version restricted (`definitions/README.md`, "Promotion to the trusted tier"). Nothing an author writes is read for it, and no setting or variable makes a user-owned workflow trusted.
 
@@ -1123,6 +1123,68 @@ mutation Withdraw($ns: String!, $name: String!, $version: String!, $reason: Stri
 
 `UserWorkflow.trustTier` keeps its meaning for existing callers: the tier a publish of the draft gets, always `RESTRICTED`. Each version has its own `trustTier`; `RegisteredWorkflow.trustTier` is `TRUSTED` for a promoted version whose promotion holds.
 
+#### Step approval
+
+**What happens.** When the run reaches the step, the server makes a request (`reactory_workflow_step_approvals`) naming the run, the version (namespace, name, version, promoted content hash), the step id and type, the starter, when it was asked and when it expires, what the approver is shown, and a fingerprint of what will run. Nothing in it comes from a caller. Until an approval for this execution exists, the step is not created, no context is built for it and no secret is resolved for it. The run's engine pointer waits on the event `workflow.step_approval.answered`, keyed by the request id. The event only wakes the step: the step then reads the outcome from the request, never from the event's payload, and a wake without an answer in the request makes the step wait again.
+
+**Who may answer** (`approvals/mayAnswerStepApproval.ts`, the one decision, checked when they answer and again when the step is about to run):
+
+- the workflow's owner, and
+- ADMIN or WORKFLOW_ADMIN of the run's client, at client level,
+
+each acting from the run's client, with an enabled membership there. Not the starter, unless they are such an administrator: then the answer is allowed and the request and the audit event record that approver and starter are the same person (`samePerson`). Not someone the workflow is merely shared with, not a workflow operator, not an administrator of another client, and not a platform role (SYSADMIN, SYSTEM) without one of those roles in the client; the last is the rule promotion uses, and the same open question about acting across clients. Anyone who may not answer a request is told it does not exist, exactly as for a request that does not exist; nothing about the request, the run or the workflow is revealed.
+
+**Whose rights.** An approved step runs with the **approver's** rights, not the starter's: its Reactory context is built from the approver's identity in the run's client, through the same identity resolution a run's own identity goes through (`createWorkflowContext`), fresh and not from the cache. Only that execution gets it; the run's identity, its authority (still a shared run) and every other step stay as they are. Immediately before the step runs, the server checks again that the approver still exists, is not deleted, has an enabled membership in the run's client and may still approve; if not, nothing runs, the approval is superseded and a new request is made. The approver is read only from the server's record of the answer, never from anything a step or an expression can write. When a workflow administrator approves, the step runs with more than the owner has; that is the approver's decision, limited to what they were shown. For a step type that acts with the server's own power (`cli_command`, `file_operation`, `python_script`, the database steps, `grpc`, `custom`, `cross_instance_variable`) the approval is the gate in the same way. An approved step's outputs go into the run, which its starter can read: approving a step that reads data as you hands what it reads to the run.
+
+**Secrets do not change.** They still resolve under the run's own identity and its shared authority: `${secrets.NAME}` written in the definition does not resolve, a marker resolves only where the starter put it and only from the starter's keychain, and the approver's keychain is never read for the step.
+
+**What the approver is shown** (`workflowStepApproval`, `approvals/StepApprovalPreview.ts`): the workflow and version, who started the run (id, email and name), the step id and type, and the step's configuration with every `${…}` reference to the run's data resolved as the step would resolve it, every secret by name only (`{ "$secret": "NAME" }` for one the starter passed, `{ "$secretReference": "NAME" }` for one written in the definition) and every `${env.…}` reference left unresolved. Nothing else of the run: not its id, not its other inputs, variables or step outputs, not its log. **For starters:** the owner of a workflow cannot read your runs, but the owner and the workflow administrators of the client see, in a request, the values of your inputs, the run's variables and earlier steps' outputs that the step's configuration refers to, and nothing else of your run. A configuration over 64 KiB is shown cut short and marked.
+
+**Exactly that runs.** An approval is bound to the fingerprint: a SHA-256 over the version's content hash, the step id and type, and the resolved configuration (secrets by name and place, never by value). When the step is about to run it is resolved again; if the fingerprint differs, because something the step refers to changed while the request waited, the approval is not used: the request is closed as superseded and a new one is made. References to the environment are not part of the fingerprint, and a step that reads run data by some other means than `${…}` in its configuration (for example `user_activity`'s `propsMap` paths) is bound only by what its configuration says.
+
+**How far one approval goes.** One execution of one step. An execution is one engine execution pointer: each iteration of a loop asks for itself (the iterations of a `for_each` run side by side, so their requests are open at once), while a retry of the same execution under its retry policy, or its resume after a wait of its own, is still covered. Standing approvals for a version do not exist.
+
+**Rejection and expiry.** A rejection needs a reason. The run ends as Terminated, recorded the way a refusal is (instance log, `__errors`, termination reason with the approver and their reason); it is not retried and `continueOnError` does not skip it. A request nobody answers expires after the client's period (`workflow.approvals.expiry`, default 7 days, from 1 hour to 30 days; `docs/ENVIRONMENT_CONFIGURATION.md` section 11) and ends the run the same way. Expiry survives a restart: every server sweeps for expired requests at start and every minute. On several servers exactly one outcome wins: an answer and an expiry change the request's state with one conditional write each, and only the one that applied it wakes the run. A wake that a crash left unpublished is published again by the next sweep. A request whose run was cancelled, finished or deleted, or whose version's promotion was withdrawn, cannot be approved: an attempt closes it, and a run that still waits on it ends.
+
+**The switch.** While user-owned workflows are off for the client, the three calls refuse like every other door of the feature. Runs that wait keep waiting: nobody can answer them until the switch is on again, and they end when their requests expire.
+
+**The task queue and notifications.** The owner gets an ordinary workflow task in their queue (`userTasks`, `userWorkflowTasks`; category `workflow_step_approval`, `componentProps.stepApprovalRequestId`), closed by the server when the request ends. The owner and the client's workflow administrators (ADMIN, WORKFLOW_ADMIN at client level, at most 100) get an in-app notification when a request is made. The starter gets one when it is approved, rejected or expires. The request is answered with `answerWorkflowStepApproval` only: `completeWorkflowTask` on its task is refused (it would approve without showing what runs), and so are `updateTask` and `deleteTask`; `createTask` cannot make such a task, and nothing ever adopts a task as a request.
+
+**What readers of the run see.** Those who can read the run (its starter, workflow administrators and operators of its client, platform roles) see that it waits, and for which step: the run's data has `__approval: { status: "waiting", stepId, stepType, requestedAt, expiresAt }`, and its waiting pointer names the event. There is no new event on the live activity stream.
+
+**Audit** (resource type `workflow_step_approval`, in the workflow audit log under `APPROVAL`): `workflow_step_approval.request`, `.approve` (with `samePerson`), `.reject`, `.expire`, `.supersede`, `.close`, and `.execute` for every execution under an approval. Each carries the request, workflow, version, content hash, run, step, fingerprint, owner, starter and approver; never a secret value, the resolved configuration or the approver's reason.
+
+**The calls**, for the client's card:
+
+```graphql
+query OpenApprovals {
+  workflowStepApprovals {
+    id status nameSpace name version
+    startedBy { id email name } step { id type }
+    requestedAt expiresAt callerStartedRun
+  }
+}
+
+query Approval($id: String!) {
+  workflowStepApproval(id: $id) {
+    id status nameSpace name version contentHash
+    startedBy { id email name } step { id type }
+    configuration configurationTruncated fingerprint
+    requestedAt expiresAt callerStartedRun
+    answeredAt answeredById decision scope reason
+  }
+}
+
+mutation Answer($id: String!, $decision: WorkflowStepApprovalDecision!, $reason: String) {
+  # decision: APPROVE_ONCE, or REJECT (reason required)
+  answerWorkflowStepApproval(id: $id, decision: $decision, reason: $reason) {
+    request { id status decision scope answeredAt }
+  }
+}
+```
+
+`workflowStepApprovals` lists the open requests the caller may answer in the client they act from (at most 100, newest first); `workflowStepApproval` answers null for a request that does not exist or that the caller may not answer; `answerWorkflowStepApproval` fails with the same "not found" for both, and with a message when the request is no longer open (answered, expired, closed) or its run no longer waits. Link a task to its card with `componentProps.stepApprovalRequestId`.
+
 ### Sharing
 
 The owner, or a workflow administrator of the workflow's client, sets the visibility (decisions D5 and D6):
@@ -1146,7 +1208,7 @@ A shared run acts with no more authority than the owner of the workflow, and wit
 | `{ "$secret": "NAME" }` in the inputs | resolves | resolves only where the person starting it put it: in the inputs they passed, or in their own schedule's properties |
 | `invoke_workflow` | starts what the owner may start | starts only a user-owned workflow, or a platform workflow an operator marked `startFromSharedRuns` (see below); and only what the run's user and every owner whose workflow is in the chain may start, each checked by the access service in their workflow's client; an owner who no longer exists, is deleted, or has no enabled membership there may start nothing. Anything else is refused before the child starts |
 | `service_invoke` | methods on the restricted allowlist | only methods whose allowlist entry says `sharedRuns: true` (off by default), in either tier |
-| A privileged step of a promoted version | runs | refused before it does anything; the run stops there with the reason recorded, as in a restricted workflow (`YamlFlow/execution/PromotedSharedRunGuard.ts`) |
+| A privileged step of a promoted version | runs | waits for an approval by the owner or a workflow administrator of the client, and runs as the approver; rejected or unanswered, the run ends ("Step approval" above, `YamlFlow/execution/PromotedSharedRunGuard.ts`) |
 | A run it starts | as before | a shared run, in which no secret resolves at all |
 
 **For an author.** Write `${secrets.NAME}` only for a workflow you run yourself; publishing one is allowed, with a warning (`SECRET_REFERENCE_OWNER_ONLY`). For a workflow you share, declare an input and let each person pass their own secret as `{ "$secret": "NAME" }` when they start or schedule it. Never write a marker in the definition: a marker anywhere in it (an input default, a step's configuration, the input of an `invoke_workflow` step, a value a step sets, the designer's JSON for a step's inputs) stops the publish (`SECRET_MARKER_IN_DEFINITION`), and the runner refuses to load such a version. A workflow you share can start only workflows you may start yourself, and of platform workflows only those an operator marked as safe to start from shared runs. An `invoke_workflow` step whose literal target a shared run will not be allowed to start (a platform workflow that is not marked, or one you cannot see) publishes with a warning (`INVOKE_TARGET_OWNER_ONLY`): your own runs still start it. A target written as a template is checked when it runs.

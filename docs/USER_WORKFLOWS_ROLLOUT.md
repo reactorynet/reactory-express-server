@@ -9,6 +9,7 @@ For operators upgrading a running installation to the release that adds user-own
 - **Personal schedules.** A user can schedule a workflow they may schedule. The schedule is theirs alone and always runs as them.
 - **The keychain.** Each user keeps named secrets, encrypted at rest (`REACTORY_SECRET_KEYS`). Definitions, schedules and start inputs refer to them by name (`${secrets.NAME}`, `{ "$secret": "NAME" }`); a value is resolved only inside the step that needs it and is never stored in a run or returned by the API.
 - **Shared runs.** A run of a user-owned workflow started by someone other than its owner acts with no more authority than the owner has, and uses only the secrets the starter passed.
+- **Step approval.** In such a run of a promoted version, each privileged step waits until the workflow's owner or a workflow administrator of the client approves it, and then runs with the approver's rights; a rejected or unanswered request ends the run. Requests are answered with `answerWorkflowStepApproval`, and expire after the client's `workflow.approvals.expiry` (7 days by default).
 - **A switch per client.** User-owned workflows are off in every client until an operator turns them on (see "Turning user-owned workflows on").
 - **The workflow audit log.** `workflowAuditLog` (GraphQL) and `GET /workflow/audit` (REST) show the workflow events of the caller's client to its workflow administrators.
 
@@ -99,9 +100,10 @@ The switch does not cover the keychain, or personal schedules on platform workfl
 | --- | --- |
 | `USER` | View and start platform workflows without roles (by default); view and start workflows shared with them; create their own schedules on workflows shared with them or locked to a role they hold; see their own runs; keep their own secrets. |
 | `WORKFLOW_AUTHOR` | All of the above, and create, save and publish their own workflows. Counts in any enabled membership of the client. |
-| A person a workflow is shared with | View and start its published versions and schedule it for themselves. Never its draft, never edit, share or delete it. Their runs of it act with no more authority than its owner has. |
+| A person a workflow is shared with | View and start its published versions and schedule it for themselves. Never its draft, never edit, share or delete it. Their runs of it act with no more authority than its owner has; a privileged step of a promoted version in their run waits for an approval, which they cannot give themselves. |
+| The owner of a promoted workflow | Approve or reject the privileged steps of other people's runs of it, which then run with the owner's rights. |
 | `WORKFLOW_OPERATOR` | See every run of the client and pause, resume and cancel them; read status and metrics. Not the locked core workflows. |
-| `WORKFLOW_ADMIN`, `ADMIN` | Everything in their client except secret values: every workflow, schedule and run, including private ones (each read of a private definition is audited); change platform schedules; read the workflow audit log. Author without `WORKFLOW_AUTHOR`. |
+| `WORKFLOW_ADMIN`, `ADMIN` | Everything in their client except secret values: every workflow, schedule and run, including private ones (each read of a private definition is audited); change platform schedules; read the workflow audit log. Author without `WORKFLOW_AUTHOR`. Approve or reject privileged steps in shared runs of promoted workflows of the client, which then run with the administrator's rights. |
 | `SYSADMIN`, `SYSTEM` (on the user record) | Allowed by every access decision; the role gates of the GraphQL operations and REST routes still apply. |
 
 `WORKFLOW_OPERATOR`, `WORKFLOW_ADMIN` and `ADMIN` count only in an enabled, client-level membership of the client the caller is acting in; `WORKFLOW_AUTHOR` counts in any enabled membership of that client. An administrator of one client has no rights in another.
@@ -116,6 +118,7 @@ Client settings, read with `partner.getSetting`. None is created when absent.
 | `workflow.definitions.limits` | 20 workflows per user, 10 versions per workflow, 256 KiB source, 50 steps | Limits for authors who are not workflow administrators. `docs/ENVIRONMENT_CONFIGURATION.md` section 11. |
 | `workflow.schedules.limits` | 10 schedules per user, 15 minutes between firings, 1 run at once | Limits for personal schedules of non-administrators. Section 10. |
 | `workflow.restricted.outbound` | no hosts | Hosts a restricted `api_call` may reach although they resolve to private or loopback addresses. Section 8. |
+| `workflow.approvals.expiry` | 7 days | How long a step approval request waits for an answer before the run ends: `{ "days": n }` or `{ "hours": n }`, 1 hour to 30 days; anything else means the default. Section 11. |
 
 Environment variables (declared in `src/modules/reactory-core/env.ts`, so they show on the `/environment` page):
 
@@ -170,10 +173,14 @@ Written through `core.ReactoryAuditService`. The first four groups are in the wo
 | `workflow_access.denied` | `workflow_access` | A caller is refused a start, a read by id, a change or a schedule on a workflow, or a change to a schedule. | One per refused call, not per item filtered out of a list. Records the caller, the client, the permission, the operation and the rule. Not written when the item belongs to another client, so the log never tells an unknown item from one in another client. |
 | `workflow_settings.user_workflows` | `workflow_settings` | The switch is turned on or off through the admin API. | |
 | `workflow_run.delete` | `workflow_run` | Run history is deleted: one run, a batch, or a workflow's history cleared. | The caller, the client, the run ids or workflow, and how many were deleted. Only when something was deleted. |
+| `workflow_step_approval.request` | `workflow_step_approval` | A run of a promoted version by someone other than its owner reaches a privileged step. | The request, workflow, version, content hash, run, step, fingerprint, owner and starter. Never a secret value or the step's resolved configuration. |
+| `workflow_step_approval.approve`, `.reject` | `workflow_step_approval` | A request is answered. | The approver and `samePerson` (the approver started the run). Not the approver's reason. |
+| `workflow_step_approval.expire`, `.supersede`, `.close` | `workflow_step_approval` | A request expires, is replaced by a new one (what the step would run changed, or the approver may no longer approve), or can no longer be answered (the run stopped waiting, or the promotion was withdrawn). | |
+| `workflow_step_approval.execute` | `workflow_step_approval` | A step runs under an approval. | One per execution, with the step that ran. |
 | `user_secret.set`, `.remove` | `user_secret` | A user sets or removes a secret. | Never the value. |
 | `user_secret.resolve` | `user_secret` | A step resolves a secret. | With the workflow, run, schedule and step that asked. A resolve whose audit cannot be written fails. |
 
-Filters of the workflow audit log: `nameSpace` with `workflowName`, `action` (`CREATE`, `UPDATE`, `DELETE`, `ACCESS`, `DENY`), `resource` (`WORKFLOW`, `SCHEDULE`, `ACCESS`, `CONFIGURATION`, `INSTANCE`), `userId`, `success`, `timestampFrom`, `timestampTo`. Paged, newest first, at most 100 per page.
+Filters of the workflow audit log: `nameSpace` with `workflowName`, `action` (`CREATE`, `UPDATE`, `DELETE`, `ACCESS`, `DENY`), `resource` (`WORKFLOW`, `SCHEDULE`, `ACCESS`, `CONFIGURATION`, `INSTANCE`, `APPROVAL`), `userId`, `success`, `timestampFrom`, `timestampTo`. Paged, newest first, at most 100 per page.
 
 ## Why can this person not see or start this workflow?
 
