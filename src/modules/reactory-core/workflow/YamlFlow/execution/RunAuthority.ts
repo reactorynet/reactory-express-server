@@ -72,10 +72,29 @@ export type StepRunAuthority = Readonly<{
   startedByRun: boolean;
 }>;
 
+/**
+ * A promoted version, as the builder binds it into the steps of its build
+ * (WP-37): what a step approval request names and its fingerprint covers.
+ * Never read from instance data.
+ */
+export interface IBoundDefinition {
+  readonly nameSpace: string;
+  readonly name: string;
+  readonly version: string;
+  /** The promoted content hash of this version. */
+  readonly contentHash: string;
+  /** The definition's top-level steps, for listing its privileged steps. */
+  readonly steps: ReadonlyArray<unknown>;
+}
+
 /** The owner of a user-owned definition, bound into its steps at build time. */
 export interface IDefinitionOwner {
   ownerId: string;
   clientKey: string;
+  /** Set for a promoted version only (WP-37). */
+  definition?: IBoundDefinition;
+  /** Given to the builder for a promoted version; the builder binds `definition` from it. */
+  contentHash?: string;
 }
 
 const NOT_SHARED: IWorkflowRunAuthority = Object.freeze({

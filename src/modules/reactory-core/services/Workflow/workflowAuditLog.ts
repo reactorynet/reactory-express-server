@@ -13,8 +13,9 @@
  *   refused. This is the same circle decision D7 lets see every workflow and
  *   schedule of the client;
  * - **the program's events**: resource types `workflow_definition`,
- *   `workflow_schedule`, `workflow_access`, `workflow_settings` and
- *   `workflow_run` (run history deleted). Keychain
+ *   `workflow_schedule`, `workflow_access`, `workflow_settings`,
+ *   `workflow_run` (run history deleted) and `workflow_step_approval`
+ *   (step approval requests, WP-37). Keychain
  *   events (`user_secret.*`) are not part of it.
  *
  * Paging: `page` from 1, `limit` from 1 to 100 (default 10), newest first.
@@ -25,7 +26,7 @@
  * | -------------------------- | ------------------------------------------------------------------------ |
  * | `nameSpace` + `workflowName` | events about that workflow (both must be given; one alone is ignored)   |
  * | `action`                   | CREATE, UPDATE, DELETE by event type; ACCESS: reads that were allowed; DENY: refusals |
- * | `resource`                 | WORKFLOW (definitions), SCHEDULE, ACCESS (refusals), CONFIGURATION (the switch), INSTANCE (run history deleted) |
+ * | `resource`                 | WORKFLOW (definitions), SCHEDULE, ACCESS (refusals), CONFIGURATION (the switch), INSTANCE (run history deleted), APPROVAL (step approvals) |
  * | `userId`                   | the user an event is about: the owner, or for a refusal the caller        |
  * | `success`                  | true or false                                                            |
  * | `timestampFrom`, `timestampTo` | when the event was written                                           |
@@ -35,6 +36,7 @@ import { InsufficientPermissions } from '@reactory/server-core/exceptions';
 import type { IWorkflowPrincipal } from '@reactory/server-modules/reactory-core/workflow/access/types';
 import { isWorkflowAdminPrincipal } from '@reactory/server-modules/reactory-core/workflow/Scheduler/scheduleOwner';
 import { ACCESS_REFUSAL_AUDIT_RESOURCE } from './accessRefusals';
+import { STEP_APPROVAL_AUDIT_RESOURCE } from '@reactory/server-modules/reactory-core/workflow/approvals/StepApprovalService';
 import type { IAuditFilterInput, IAuditLogEntry, IPaginatedAuditLogs, IPaginationInput } from './types';
 
 /** The resource types the workflow audit log covers. */
@@ -44,6 +46,7 @@ export const WORKFLOW_AUDIT_RESOURCE_TYPES: readonly string[] = Object.freeze([
   ACCESS_REFUSAL_AUDIT_RESOURCE,
   'workflow_settings',
   'workflow_run',
+  STEP_APPROVAL_AUDIT_RESOURCE,
 ]);
 
 const RESOURCE_TYPES_BY_FILTER: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -52,6 +55,7 @@ const RESOURCE_TYPES_BY_FILTER: Readonly<Record<string, readonly string[]>> = Ob
   ACCESS: [ACCESS_REFUSAL_AUDIT_RESOURCE],
   CONFIGURATION: ['workflow_settings'],
   INSTANCE: ['workflow_run'],
+  APPROVAL: [STEP_APPROVAL_AUDIT_RESOURCE],
 });
 
 const FILTER_BY_RESOURCE_TYPE: Readonly<Record<string, string>> = Object.freeze({
@@ -60,6 +64,7 @@ const FILTER_BY_RESOURCE_TYPE: Readonly<Record<string, string>> = Object.freeze(
   [ACCESS_REFUSAL_AUDIT_RESOURCE]: 'ACCESS',
   workflow_settings: 'CONFIGURATION',
   workflow_run: 'INSTANCE',
+  [STEP_APPROVAL_AUDIT_RESOURCE]: 'APPROVAL',
 });
 
 export const WORKFLOW_AUDIT_DEFAULT_LIMIT = 10;
@@ -180,6 +185,7 @@ export function presentWorkflowAuditRow(row: any): IAuditLogEntry {
   const metadata = parseJson(row?.metadata) ?? {};
   const resource = FILTER_BY_RESOURCE_TYPE[resourceType] ?? 'WORKFLOW';
   const workflowLike = resourceType === 'workflow_definition'
+    || resourceType === STEP_APPROVAL_AUDIT_RESOURCE
     || (resourceType === ACCESS_REFUSAL_AUDIT_RESOURCE && metadata.resourceKind === 'workflow');
   const workflow = workflowLike ? workflowOf(resourceId) : null;
   return {
@@ -188,7 +194,7 @@ export function presentWorkflowAuditRow(row: any): IAuditLogEntry {
     event: text(row?.action) ?? '',
     workflowName: workflow?.name ?? null,
     workflowNamespace: workflow?.nameSpace ?? null,
-    instanceId: null,
+    instanceId: resourceType === STEP_APPROVAL_AUDIT_RESOURCE ? text(metadata.instanceId) : null,
     userId: text(row?.actorId) ?? text(row?.user),
     action: actionOf(row),
     resource,

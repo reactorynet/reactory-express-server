@@ -51,6 +51,7 @@ export type MatrixResource =
   | 'sharedRun'
   | 'personalSchedule'
   | 'secret'
+  | 'approvalRequest'
   | 'none';
 
 export const WORKFLOWS: MatrixResource[] = ['openWorkflow', 'lockedWorkflow', 'privateWorkflow', 'sharedWorkflow', 'unitWorkflow'];
@@ -126,6 +127,17 @@ export const SCHEDULE_MANAGE /*     */ = 'D D D A D D D D D A D A';
 /** Only the owner. */
 export const OWNER_ONLY /*          */ = 'D D D A D D D D D D D D';
 
+// ── rules: step approval (WP-37, decision D12) ────────────────────────────
+/**
+ * Who may see and answer a step approval request: the workflow's owner, and
+ * ADMIN or WORKFLOW_ADMIN of the run's client acting from it. Not the
+ * starter (sharedUser, who is no administrator), not others it is shared
+ * with, not an operator, not another client's administrator, not a platform
+ * role without one of those roles in the client (the same open question as
+ * promotion).
+ */
+export const STEP_APPROVERS /*      */ = 'D D D A D D D D D A D D';
+
 /** Cell-wise AND of vectors. */
 export function and(...vectors: string[]): string {
   const split = vectors.map((vector) => vector.trim().split(/\s+/));
@@ -196,6 +208,11 @@ export const GRAPHQL_ROWS: IMatrixRow[] = [
   // ADMIN or WORKFLOW_ADMIN there, as the gate names only those.
   ...rows('promoteUserWorkflow', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r])),
   ...rows('withdrawUserWorkflowPromotion', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r])),
+  // Step approval requests (WP-37): read and answered by approvers only. The
+  // switch covers them: off, nobody can list, read or answer one.
+  { door: 'workflowStepApprovals', resource: 'approvalRequest', cells: and(SIGNED_IN, STEP_APPROVERS), userWorkflowDoor: true },
+  { door: 'workflowStepApproval', resource: 'approvalRequest', cells: and(SIGNED_IN, STEP_APPROVERS), userWorkflowDoor: true },
+  { door: 'answerWorkflowStepApproval', resource: 'approvalRequest', cells: and(SIGNED_IN, STEP_APPROVERS), userWorkflowDoor: true },
   // Runs
   ...rows('workflowInstances', RUNS, (r) => and(SIGNED_IN, RUN[r])),
   ...rows('workflowInstance', RUNS, (r) => and(SIGNED_IN, RUN[r])),

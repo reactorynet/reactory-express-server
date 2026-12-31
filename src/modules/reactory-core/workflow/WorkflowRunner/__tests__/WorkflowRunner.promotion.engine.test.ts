@@ -64,6 +64,8 @@ import { resetScheduleOwnerLookups, setScheduleOwnerLookups } from '../../Schedu
 import { createClock, FakeFileScheduleStore } from '../../Scheduler/__tests__/support/fakes';
 import { createInMemorySchedulerLockModel, createInMemoryWorkflowScheduleModel } from '../../Scheduler/__tests__/support/inMemoryScheduleModels';
 import { setUserWorkflowsSwitchLookup } from '../../definitions/userWorkflowsSwitch';
+import { InMemoryStepApprovalStore } from '../../approvals/__tests__/support/InMemoryStepApprovalStore';
+import { STEP_APPROVAL_EVENT } from '../../approvals/types';
 
 // User-owned workflows are on in every client of this suite (WP-62); the
 // switch has its own tests in definitions/__tests__/userWorkflowsSwitch.test.ts.
@@ -72,6 +74,7 @@ afterAll(() => setUserWorkflowsSwitchLookup(null));
 
 jest.setTimeout(60000);
 
+const RUNNABLE = 0;
 const COMPLETE = 2;
 const TERMINATED = 3;
 
@@ -221,6 +224,34 @@ describe('a promoted user-owned workflow on a real engine host', () => {
   const member = () => serviceFor(MEMBER);
   const admin = () => serviceFor(ADMIN);
 
+  /**
+   * Step approval (WP-37): a privileged step of a promoted version in a run
+   * that is not its owner's waits for an approval; these tests check that it
+   * does not run. The approval flow itself is in
+   * WorkflowRunner.stepApproval.engine.test.ts.
+   */
+  const approvalStore = new InMemoryStepApprovalStore();
+  const approvalOptions = () => ({
+    store: approvalStore,
+    sweepIntervalMs: 0,
+    createTask: async (): Promise<string | null> => null,
+    closeTask: async (): Promise<void> => undefined,
+    notify: async (): Promise<void> => undefined,
+    listClientAdministrators: async (): Promise<string[]> => [],
+  });
+  /** The run waits, its privileged step `stepId` has not run, and an approval is asked for it. */
+  const waitsForApproval = async (instanceId: string, stepId = 'probe'): Promise<WorkflowInstance> => {
+    let instance: WorkflowInstance | undefined;
+    await waitFor(async () => {
+      instance = await persistence.getWorkflowInstance(instanceId);
+      const request = approvalStore.all().find((candidate) => candidate.instanceId === instanceId && candidate.step.id === stepId && candidate.status === 'pending');
+      return !!instance && !!request && (instance.executionPointers || []).some((pointer: any) =>
+        pointer.eventName === STEP_APPROVAL_EVENT && pointer.eventKey === request.id && !pointer.eventPublished);
+    }, 20000, `instance ${instanceId} to wait for approval of ${stepId}`);
+    expect(instance!.status).toBe(RUNNABLE);
+    expect(resultsOf(instance!)[stepId]).toBeUndefined();
+    return instance!;
+  };
   const finished = async (instanceId: string): Promise<WorkflowInstance> => {
     let instance: WorkflowInstance | undefined;
     await waitFor(async () => {
@@ -255,7 +286,7 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     clearWorkflowContextCache();
 
     runner = new WorkflowRunner(
-      { workflows: [], userDefinitions: { model: definitionModel, now, syncIntervalMs: 0, catalogRoot: null } },
+      { workflows: [], userDefinitions: { model: definitionModel, now, syncIntervalMs: 0, catalogRoot: null }, stepApprovals: approvalOptions() },
       { modules: [], user: null, partner: { key: 'system-client' }, log: jest.fn() } as any,
     );
     (runner as any).getPersistenceProvider = async () => persistence;
@@ -329,31 +360,24 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     expect(errorsOf(run)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/privileged and cannot run in a restricted workflow/) }]);
   });
 
-  it('in a run by someone it is shared with, refuses the privileged step (decision D10)', async () => {
+  it('in a run by someone it is shared with, does not run the privileged step on their authority: it waits for an approval (D10, D12)', async () => {
     await owner().setUserWorkflowAccess(NAMESPACE, 'Probe', { visibility: 'SHARED', teams: [TEAM] });
-    const run = await finished((await member().startWorkflow(id('Probe'), { input: {} } as any)).id);
+    const run = await waitsForApproval((await member().startWorkflow(id('Probe'), { input: {} } as any)).id);
 
-    expect(run.status).toBe(TERMINATED);
     expect((run.data as any)[RUN_AUTHORITY_KEY]).toMatchObject({ shared: true, owners: [{ userId: OWNER._id, clientKey: CLIENT.key }] });
     expect(resultsOf(run).mark).toMatchObject({ success: true });
-    expect(resultsOf(run).probe).toBeUndefined();
-    expect(errorsOf(run)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/runs only in runs of the workflow's owner/) }]);
+    expect(errorsOf(run)).toEqual([]);
     // The sharing change did not reset the promotion.
     expect(workflowBuildTier(runner.getWorkflowWithId(id('Probe')) as any)).toBe('trusted');
   });
 
-  it('refuses the privileged step when a workflow administrator, not the owner, starts it', async () => {
-    const run = await finished((await admin().startWorkflow(id('Probe'), { input: {} } as any)).id);
-    expect(run.status).toBe(TERMINATED);
+  it('does not run the privileged step when a workflow administrator, not the owner, starts it: it waits for an approval', async () => {
+    const run = await waitsForApproval((await admin().startWorkflow(id('Probe'), { input: {} } as any)).id);
     expect((run.data as any)[RUN_AUTHORITY_KEY]).toMatchObject({ shared: true });
-    expect(resultsOf(run).probe).toBeUndefined();
-    expect(errorsOf(run)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/runs only in runs of the workflow's owner/) }]);
-    expect((run.data as any).__reactory.termination).toMatchObject({
-      code: 'cancelled', source: 'step', message: expect.stringMatching(/runs only in runs of the workflow's owner/),
-    });
+    expect((run.data as any).__reactory?.termination).toBeUndefined();
   });
 
-  it('refuses the privileged step in a child run that another person\'s workflow started', async () => {
+  it('waits for an approval of the privileged step in a child run that another person\'s workflow started', async () => {
     const adminNs = `user-${ADMIN._id}`;
     await admin().createUserWorkflow({ name: 'Caller', yaml: CALLER_YAML(id('Probe')) });
     expect(await admin().publishUserWorkflow(adminNs, 'Caller')).toMatchObject({ published: true, registered: true });
@@ -362,14 +386,11 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     expect(parent.status).toBe(COMPLETE);
     const childId = resultsOf(parent).call?.outputs?.instanceId;
     expect(childId).toBeTruthy();
-    const child = await finished(childId);
-    expect(child.status).toBe(TERMINATED);
+    const child = await waitsForApproval(childId);
     expect((child.data as any).__identity).toMatchObject({ userId: ADMIN._id });
-    expect(resultsOf(child).probe).toBeUndefined();
-    expect(errorsOf(child)).toEqual([{ stepId: 'probe', message: expect.stringMatching(/runs only in runs of the workflow's owner/) }]);
   });
 
-  it('neither retries a refused step under its retry policy nor skips it with continueOnError', async () => {
+  it('neither runs, retries nor skips (continueOnError) the privileged step in a shared run: it waits', async () => {
     await owner().createUserWorkflow({ name: 'Guarded', yaml: GUARDED_YAML });
     expect(await promote('Guarded')).toMatchObject({ promoted: true, trustTier: 'TRUSTED' });
     await owner().setUserWorkflowAccess(NAMESPACE, 'Guarded', { visibility: 'SHARED', teams: [TEAM] });
@@ -379,14 +400,15 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     expect(resultsOf(own).probe).toMatchObject({ success: true });
     expect(resultsOf(own).after).toMatchObject({ success: true });
 
-    const startedAt = Date.now();
-    const shared = await finished((await member().startWorkflow(id('Guarded'), { input: {} } as any)).id);
-    expect(shared.status).toBe(TERMINATED);
-    expect(errorsOf(shared)).toHaveLength(1);
+    const sharedId = (await member().startWorkflow(id('Guarded'), { input: {} } as any)).id;
+    await waitsForApproval(sharedId);
+    // A retry would come back after 1.5 s; continueOnError would run `after`.
+    await new Promise((resolve) => setTimeout(resolve, 1800));
+    const shared = await persistence.getWorkflowInstance(sharedId);
+    expect(shared.status).toBe(RUNNABLE);
+    expect(errorsOf(shared)).toEqual([]);
     expect(resultsOf(shared).probe).toBeUndefined();
     expect(resultsOf(shared).after).toBeUndefined();
-    // A retry would wait 1.5 s before its second attempt.
-    expect(Date.now() - startedAt).toBeLessThan(1500);
     const pointers = ((shared as any).executionPointers || []).filter((pointer: any) => pointer.stepName === 'probe');
     expect(pointers).toHaveLength(1);
   });
@@ -406,7 +428,7 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     expect(echoCalls).toHaveLength(1);
   });
 
-  it('runs trusted on the owner\'s own schedule, and refuses the privileged step on a schedule of someone it is shared with', async () => {
+  it('runs trusted on the owner\'s own schedule, and waits for an approval on a schedule of someone it is shared with', async () => {
     const own = await owner().createWorkflowSchedule({
       name: 'Owner weekly', workflow: { id: id('Probe') }, schedule: { cron: '0 9 * * 1' },
     } as any);
@@ -421,14 +443,12 @@ describe('a promoted user-owned workflow on a real engine host', () => {
     expect(ownRun.status).toBe(COMPLETE);
     expect(resultsOf(ownRun).probe).toMatchObject({ success: true });
 
-    const theirRun = await finished(stored(theirs.id).lastInstanceId);
-    expect(theirRun.status).toBe(TERMINATED);
-    expect(resultsOf(theirRun).probe).toBeUndefined();
+    await waitsForApproval(stored(theirs.id).lastInstanceId);
   });
 
   it('a second server picks up the promoted version, with its tier, and runs it trusted for the owner', async () => {
     runnerB = new WorkflowRunner(
-      { workflows: [], userDefinitions: { model: definitionModel, now, syncIntervalMs: 0, catalogRoot: null } },
+      { workflows: [], userDefinitions: { model: definitionModel, now, syncIntervalMs: 0, catalogRoot: null }, stepApprovals: approvalOptions() },
       { modules: [], user: null, partner: { key: 'system-client' }, log: jest.fn() } as any,
     );
     (runnerB as any).getPersistenceProvider = async () => persistenceB;

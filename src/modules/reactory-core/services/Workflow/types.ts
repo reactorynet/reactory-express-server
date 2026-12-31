@@ -743,6 +743,10 @@ export interface IReactoryWorkflowService extends Reactory.Service.IReactoryDefa
   // Promotion to the trusted tier (WP-34); see userPromotion.ts.
   promoteUserWorkflow(nameSpace: string, name: string, contentHash: string, note?: string | null): Promise<any>;
   withdrawUserWorkflowPromotion(nameSpace: string, name: string, version: string, reason: string): Promise<any>;
+  // Step approval in shared runs of promoted workflows (WP-37); see stepApprovals.ts.
+  getStepApprovals(): Promise<any[]>;
+  getStepApproval(id: string): Promise<any | null>;
+  answerStepApproval(id: string, decision: string, reason?: string | null): Promise<{ request: any }>;
   getUserWorkflows(filter?: any, pagination?: IPaginationInput): Promise<any>;
   getRegisteredWorkflowPermissions(workflow: any): Promise<string[]>;
   getRegisteredWorkflowAccess(workflow: any): Promise<any | null>;

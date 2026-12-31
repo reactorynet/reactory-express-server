@@ -293,6 +293,99 @@ type UserWorkflowVersion {
   promotion: UserWorkflowPromotion
 }
 
+# Step approval in shared runs of promoted workflows (WP-37). A run of a
+# promoted version started by someone other than its owner waits at each
+# privileged step until a person who may approve answers.
+
+"""The state of a step approval request."""
+enum WorkflowStepApprovalStatus {
+  "Waiting for an answer."
+  PENDING
+  "Approved, once or for the rest of the run (see scope)."
+  APPROVED
+  "Rejected; the run ended with the reason."
+  REJECTED
+  "Not answered in time; the run ended."
+  EXPIRED
+  "No longer used: what the step would run changed, or the approver lost the right to approve. A new request was made."
+  SUPERSEDED
+  "Can no longer be answered: the run stopped waiting, or the promotion was withdrawn."
+  CLOSED
+}
+
+"""An answer to a step approval request."""
+enum WorkflowStepApprovalDecision {
+  "Run this one execution of the step."
+  APPROVE_ONCE
+  "Run this execution, and every listed privileged step of this run, without asking again."
+  APPROVE_FOR_RUN
+  "End the run. Needs a reason."
+  REJECT
+}
+
+"""How far an approval reaches."""
+enum WorkflowStepApprovalScope {
+  ONCE
+  RUN
+}
+
+"""A step, by id and type."""
+type WorkflowStepApprovalStep {
+  id: String!
+  type: String!
+}
+
+"""The person who started the run."""
+type WorkflowStepApprovalPerson {
+  id: String!
+  email: String
+  name: String
+}
+
+"""
+A request to approve one execution of a privileged step. Shown only to those
+who may answer it: the workflow's owner, and ADMIN or WORKFLOW_ADMIN of the
+run's client, acting from that client. Nothing else of the run is shown.
+"""
+type WorkflowStepApproval {
+  id: String!
+  status: WorkflowStepApprovalStatus!
+  nameSpace: String!
+  name: String!
+  version: String!
+  "The promoted content of the version."
+  contentHash: String!
+  startedBy: WorkflowStepApprovalPerson!
+  step: WorkflowStepApprovalStep!
+  """
+  The step's configuration with every reference to the run's data resolved,
+  as the step would resolve it. Secrets appear by name only, as
+  {"$secret": NAME} (a secret the starter passed in) or
+  {"$secretReference": NAME}; references to the server environment are not
+  resolved.
+  """
+  configuration: JSON
+  "True when the configuration was too large to show whole."
+  configurationTruncated: Boolean!
+  "What an approval is bound to; if it differs when the step is about to run, a new request is made."
+  fingerprint: String!
+  "Every privileged step of the version: what APPROVE_FOR_RUN covers."
+  privilegedSteps: [WorkflowStepApprovalStep!]!
+  requestedAt: DateTime!
+  expiresAt: DateTime!
+  "True when the caller would answer their own run (allowed only for a workflow administrator)."
+  callerStartedRun: Boolean!
+  answeredAt: DateTime
+  answeredById: String
+  decision: WorkflowStepApprovalDecision
+  scope: WorkflowStepApprovalScope
+  reason: String
+}
+
+type WorkflowStepApprovalAnswer {
+  request: WorkflowStepApproval!
+}
+
 """How a version became trusted."""
 type UserWorkflowPromotion {
   version: String!
@@ -870,6 +963,8 @@ enum AuditResource {
   CONFIGURATION
   "Refused attempts (event workflow_access.denied); details.resourceKind says workflow or schedule."
   ACCESS
+  "Step approval requests in shared runs of promoted workflows: request, answer, expiry, supersession, closing, and each execution under an approval."
+  APPROVAL
 }
 
 # Input Types
@@ -1807,6 +1902,18 @@ extend type Query {
   """
   userWorkflow(nameSpace: String!, name: String!): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
 
+  """
+  The open step approval requests the caller may answer, in the client they
+  act from, newest first (at most 100).
+  """
+  workflowStepApprovals: [WorkflowStepApproval!]! @auth(roles: ["USER"])
+
+  """
+  One step approval request with what the approver is shown, or null when it
+  does not exist or the caller may not answer it.
+  """
+  workflowStepApproval(id: String!): WorkflowStepApproval @auth(roles: ["USER"])
+
   # Audit and Monitoring
   workflowAuditLog(
     filter: AuditFilterInput
@@ -2016,4 +2123,13 @@ extend type Mutation {
   runs in flight finish.
   """
   withdrawUserWorkflowPromotion(nameSpace: String!, name: String!, version: String!, reason: String!): UserWorkflow @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+
+  """
+  Answer a step approval request: approve this execution, approve every
+  listed privileged step for the rest of the run, or reject (a reason is
+  required). Only the workflow's owner, and ADMIN or WORKFLOW_ADMIN of the
+  run's client acting from that client. Anyone else is told the request does
+  not exist. The approved step runs with the approver's rights.
+  """
+  answerWorkflowStepApproval(id: String!, decision: WorkflowStepApprovalDecision!, reason: String): WorkflowStepApprovalAnswer! @auth(roles: ["USER"])
 }

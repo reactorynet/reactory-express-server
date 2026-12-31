@@ -1,6 +1,7 @@
 /**
- * Privileged steps of a promoted user-owned version run only in its owner's
- * own runs (WP-34, with decision D10).
+ * Privileged steps of a promoted user-owned version run freely only in its
+ * owner's own runs (WP-34, with decision D10); in anyone else's run each one
+ * needs an approval (WP-37, decision D12).
  *
  * A workflow administrator may promote a user-owned version to the trusted
  * tier, so its privileged steps run. Several privileged steps act through the
@@ -10,9 +11,12 @@
  * one), that person is the starter, and decision D10 says such a run acts
  * with no more authority than the owner has. So in a shared run of a
  * user-owned definition the run-time step guard checks steps as it would in
- * a restricted definition: safe steps run, a privileged step is refused and
- * the run is terminated, as any refused step is. The owner's own runs, and
- * schedules the owner keeps, use the promoted tier.
+ * a restricted definition: safe steps run, a privileged step does not run on the
+ * starter's authority: the run waits until a person who may approve answers
+ * (`StepApprovalGate.ts`), and the approved step runs as that person. An
+ * unregistered step type is refused and the run is terminated, as any
+ * refused step is. The owner's own runs, and schedules the owner keeps, use
+ * the promoted tier.
  *
  * Read from what the builder bound into the step (the tier and the owner)
  * and the run's authority (`RunAuthority.ts`), which treats a run as shared

@@ -23,6 +23,10 @@
  * (WORKFLOW_ADMIN), adminB (ADMIN, WORKFLOW_ADMIN and WORKFLOW_AUTHOR of
  * client B, acting there), platform (SYSADMIN on the user document, USER in
  * client A).
+ *
+ * Step approval (WP-37): one pending request, for a privileged step of the
+ * owner's shared workflow in a run by `sharedUser`. Its run waits on it and is
+ * kept apart from the four runs the run doors use.
  */
 import crypto from 'crypto';
 import { parseSecretKeys } from '@reactory/server-core/security/secretCrypto';
@@ -41,7 +45,7 @@ import {
 } from '../../../../workflow/definitions/userWorkflowsSwitch';
 import { WorkflowScheduler } from '../../../../workflow/Scheduler/Scheduler';
 import { MongoScheduleStore } from '../../../../workflow/Scheduler/MongoScheduleStore';
-import { resetScheduleOwnerLookups, setScheduleOwnerLookups } from '../../../../workflow/Scheduler/scheduleOwner';
+import { loadScheduleOwner, resetScheduleOwnerLookups, setScheduleOwnerLookups } from '../../../../workflow/Scheduler/scheduleOwner';
 import { FakeFileScheduleStore, createClock } from '../../../../workflow/Scheduler/__tests__/support/fakes';
 import {
   createInMemorySchedulerLockModel,
@@ -51,6 +55,10 @@ import { resetWorkflowIdentityLoaders, setWorkflowIdentityLoaders } from '../../
 import { WorkflowLifecycleManager } from '../../../../workflow/LifecycleManager/LifecycleManager';
 import { fakeMongoInstanceProvider, IFakeInstanceDoc } from '../../../../workflow/LifecycleManager/__tests__/support/fakeMongoInstanceProvider';
 import UserKeychainService from '../../../Keychain/UserKeychainService';
+import { configureStepApprovals, getStepApprovals } from '../../../../workflow/approvals/runtime';
+import { StepApprovalService } from '../../../../workflow/approvals/StepApprovalService';
+import { InMemoryStepApprovalStore } from '../../../../workflow/approvals/__tests__/support/InMemoryStepApprovalStore';
+import { STEP_APPROVAL_EVENT } from '../../../../workflow/approvals/types';
 import { createInMemoryUserSecretModel } from '../../../Keychain/__tests__/support/inMemoryUserSecretModel';
 
 export const PRINCIPALS = [
@@ -189,7 +197,11 @@ export interface IAccessMatrixWorld {
     ownerNamespace: string;
     personalScheduleId: string;
     secretName: string;
+    /** A pending step approval request (WP-37): the owner's shared workflow, a run by `sharedUser`. */
+    approvalRequestId: string;
   };
+  /** The step approval requests (WP-37). */
+  approvals: InMemoryStepApprovalStore;
   /** The user and client a principal acts as. */
   userOf(principal: PrincipalName): IMatrixUser | null;
   clientOf(principal: PrincipalName): IMatrixClient;
@@ -282,6 +294,10 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
   });
   setScheduleOwnerLookups({ findTeamIds, findBusinessUnits });
   setUserWorkflowsSwitchLookup(userWorkflowsSwitchFromClients(clients));
+  // Step approvals (WP-37), installed with the other process-wide lookups.
+  const approvals = new InMemoryStepApprovalStore();
+  /** The run that waits on the seeded approval request, apart from the four runs above. */
+  const approvalRun: any = { id: 'run-approval', status: 0, tenantId: null as string | null, executionPointers: [] as any[] };
 
   const audit = {
     logAuditEvent: jest.fn(async (params: unknown) => params),
@@ -297,6 +313,23 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
 
   // Runner, definitions, scheduler, runs.
   const runner = new MatrixRunner();
+  const approvalService = new StepApprovalService({
+    store: approvals,
+    publish: async (eventName, eventKey, eventData, tenantId) => (runner.publishEvent as jest.Mock)(eventName, eventKey, eventData, undefined, tenantId || undefined),
+    loadInstance: async (instanceId) => (instanceId === approvalRun.id ? approvalRun : null),
+    promotionHolds: async () => true,
+    loadPrincipal: async (userId, clientKey) => {
+      try {
+        return (await loadScheduleOwner({ ownerId: userId, clientId: null, clientKey })).principal;
+      } catch {
+        return null;
+      }
+    },
+    describeUser: async (userId) => ({ email: allUsers().find((u) => u._id === userId)?.email ?? null, name: null }),
+    audit,
+  });
+  // Still before the first await: no other world installs in between.
+  configureStepApprovals(approvalService);
   platformWorkflows().forEach((workflow) => runner.workflows.push(workflow as any));
   let tick = 0;
   const base = Date.UTC(2026, 11, 30, 9, 0, 0);
@@ -321,6 +354,7 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
   await runner.scheduler.initialize();
 
   const ownerNamespace = `user-${users.owner._id}`;
+
   const identity = (user: IMatrixUser) => ({ userId: user._id, userEmail: user.email, partnerKey: clientA.key });
   const run = (id: string, workflowDefinitionId: string, user: IMatrixUser): IFakeInstanceDoc => ({
     _id: id,
@@ -419,6 +453,22 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
     schedule: { cron: '0 2 * * *' },
     properties: { audience: 'me' },
   } as any);
+  const approvalRequest = await approvalService.request({
+    instanceId: approvalRun.id,
+    executionId: 'run-approval-probe',
+    tenantId: clientA.key,
+    clientKey: clientA.key,
+    workflow: { nameSpace: ownerNamespace, name: 'Shared', version: '1.0.0', contentHash: 'c'.repeat(64) },
+    ownerId: users.owner._id,
+    starterId: users.sharedUser._id,
+    step: { id: 'probe', type: 'custom' },
+    fingerprint: 'f'.repeat(64),
+    view: { configuration: { said: 'hello' }, truncated: false },
+    privilegedSteps: [{ id: 'probe', type: 'custom' }],
+  });
+  approvalRun.executionPointers.push({
+    id: 'run-approval-probe', stepName: 'probe', eventName: STEP_APPROVAL_EVENT, eventKey: approvalRequest.id, eventPublished: false, active: false, status: 5,
+  });
   const secretName = 'report.token';
   await keychainFor(contextFor('owner')).set(secretName, `seed-${crypto.randomBytes(12).toString('hex')}`, 'seeded');
   audit.logAuditEvent.mockClear();
@@ -432,7 +482,8 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
     scheduleStore,
     runs,
     audit,
-    ids: { ownerNamespace, personalScheduleId: schedule.id, secretName },
+    ids: { ownerNamespace, personalScheduleId: schedule.id, secretName, approvalRequestId: approvalRequest.id },
+    approvals,
     userOf,
     clientOf,
     contextFor,
@@ -452,6 +503,7 @@ export async function createAccessMatrixWorld(options: ICreateAccessMatrixWorldO
       resetScheduleOwnerLookups();
       setOwnerSecretNameLookup(null);
       setUserWorkflowsSwitchLookup(null);
+      if (getStepApprovals() === approvalService) configureStepApprovals(null);
     },
   };
 }

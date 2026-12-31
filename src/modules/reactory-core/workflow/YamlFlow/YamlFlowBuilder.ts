@@ -630,8 +630,24 @@ export function buildYamlWorkflowClass(
   // engine cannot see. Together they mean an instance started on this YAML can never
   // resume against an edited copy published under the same version.
   const fingerprintSeed = yamlDefinitionFingerprintSeed(def);
-  const definitionOwner = owner && owner.ownerId && owner.clientKey
-    ? Object.freeze({ ownerId: String(owner.ownerId), clientKey: String(owner.clientKey) })
+  // A promoted version also carries what a step approval request names (WP-37):
+  // the version and its promoted content hash, from this build, never from a run.
+  const definitionOwner: IDefinitionOwner | null = owner && owner.ownerId && owner.clientKey
+    ? Object.freeze({
+      ownerId: String(owner.ownerId),
+      clientKey: String(owner.clientKey),
+      ...(owner.contentHash
+        ? {
+          definition: Object.freeze({
+            nameSpace: def.nameSpace,
+            name: def.name,
+            version: def.version,
+            contentHash: String(owner.contentHash),
+            steps: steps,
+          }),
+        }
+        : {}),
+    })
     : null;
 
   return class GeneratedYamlWorkflow implements WorkflowBase<YamlWorkflowData> {

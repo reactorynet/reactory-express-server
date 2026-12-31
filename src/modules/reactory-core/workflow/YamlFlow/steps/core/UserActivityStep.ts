@@ -25,7 +25,8 @@
  * user tasks at once. The task id is unambiguous for both.
  *
  * The step is idempotent: an engine retry before the suspension re-finds the pending
- * task for (instanceId, stepId) instead of creating a second one.
+ * task it made for (instanceId, stepId) and the same assignee, instead of creating
+ * a second one. A task of another user is never re-used.
  */
 
 import { BaseYamlStep } from '../base/BaseYamlStep';
@@ -181,9 +182,19 @@ export class UserActivityStep extends BaseYamlStep {
       assignedTo = String(targetUserId);
 
       // Idempotent: an engine retry before the suspension must not raise a second
-      // task for the same gate.
+      // task for the same gate. Only a task this step would have made is re-used:
+      // the same instance and step, pending, of the workflow category, and
+      // assigned to the same user. A task someone else holds is never adopted as
+      // the gate, so nobody but its assignee can complete the gate by completing a
+      // task they planted.
       let task = instanceId
-        ? await TaskModel.findOne({ instanceId, stepId: this.id, status: 'pending' }).exec()
+        ? await TaskModel.findOne({
+          instanceId,
+          stepId: this.id,
+          status: 'pending',
+          category: 'workflow',
+          user: targetUserId,
+        }).exec()
         : null;
 
       if (task) {

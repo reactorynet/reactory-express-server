@@ -5,7 +5,13 @@ import { resolver, property, query, mutation } from '@reactory/server-core/model
 import TaskModel, { ITaskDocument } from '../../models/Task';
 import { IReactoryWorkflowService } from '../../services/Workflow/types';
 import { TASK_COMPLETED_EVENT } from '../../workflow/YamlFlow/steps/core/UserActivityStep';
-import { assertWorkflowTaskAccess, assertWorkflowTaskBindingAllowed, WorkflowTaskAccessGrant } from './taskAccess';
+import {
+  assertNotStepApprovalTask,
+  assertNotStepApprovalTaskCategory,
+  assertWorkflowTaskAccess,
+  assertWorkflowTaskBindingAllowed,
+  WorkflowTaskAccessGrant,
+} from './taskAccess';
 
 const getWorkflowService = (context: Reactory.Server.IReactoryContext): IReactoryWorkflowService => {
   return context.getService('core.ReactoryWorkflowService@1.0.0') as IReactoryWorkflowService;
@@ -189,6 +195,8 @@ class TaskResolver {
     // step re-uses a pending task it finds for its instance and step, and the task's
     // completion is what resumes it. Only a workflow admin of the instance's client
     // may create one. Checked before anything is saved.
+    // The task of a step approval request is made by the server only (WP-37).
+    assertNotStepApprovalTaskCategory(params.input?.category);
     const binding = await assertWorkflowTaskBindingAllowed(params.input, context);
     if (binding === 'client_admin') {
       context.log(
@@ -244,6 +252,9 @@ class TaskResolver {
     // Only the task's own user, or a workflow admin of the instance's client.
     // Checked before anything is changed.
     const grant = await assertWorkflowTaskAccess(task, context, 'update');
+    // A step approval request's task changes only with the request (WP-37).
+    await assertNotStepApprovalTask(task, 'update');
+    assertNotStepApprovalTaskCategory(params.input?.category);
     logAdminActionOnTask(context, grant, task, 'updated');
 
     const changes: Record<string, any> = {};
@@ -280,6 +291,10 @@ class TaskResolver {
     // Only the task's own user, or a workflow admin of the instance's client, may
     // complete it. Checked before anything is written or published.
     const grant = await assertWorkflowTaskAccess(task, context, 'complete');
+    // A step approval request is answered with answerWorkflowStepApproval, which
+    // shows the approver what the step will run; completing its task does not
+    // answer it, and is refused (WP-37).
+    await assertNotStepApprovalTask(task, 'complete');
     logAdminActionOnTask(context, grant, task, 'completed');
 
     // Mark task as completed. `completedBy` is taken from the AUTHENTICATED context,
@@ -452,6 +467,7 @@ class TaskResolver {
     // Only the task's own user, or a workflow admin of the instance's client.
     // Checked before anything is removed.
     const grant = await assertWorkflowTaskAccess(task, context, 'delete');
+    await assertNotStepApprovalTask(task, 'delete');
     logAdminActionOnTask(context, grant, task, 'deleted');
 
     await TaskModel.findByIdAndDelete(params.id).exec();

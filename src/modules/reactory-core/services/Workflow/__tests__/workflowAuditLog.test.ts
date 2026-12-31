@@ -92,6 +92,20 @@ describe('the query', () => {
       sortOrder: 'DESC',
     });
     expect(WORKFLOW_AUDIT_RESOURCE_TYPES).not.toContain('user_secret');
+    expect(WORKFLOW_AUDIT_RESOURCE_TYPES).toContain('workflow_step_approval');
+  });
+
+  it('presents a step approval event with its workflow and run (WP-37)', () => {
+    const entry = presentWorkflowAuditRow({
+      id: 9, createdAt: '2026-12-31T10:00:00Z', action: 'workflow_step_approval.approve', resourceType: 'workflow_step_approval',
+      resourceId: 'user-a37.Probe', user: ACTOR, actorId: ACTOR, eventType: 'update', success: true,
+      metadata: JSON.stringify({ requestId: 'r1', instanceId: 'run-9', stepId: 'probe', samePerson: true }),
+    });
+    expect(entry).toMatchObject({
+      event: 'workflow_step_approval.approve', resource: 'APPROVAL', action: 'UPDATE',
+      workflowNamespace: 'user-a37', workflowName: 'Probe', instanceId: 'run-9', userId: ACTOR,
+      details: expect.objectContaining({ samePerson: true, stepId: 'probe' }),
+    });
   });
 
   it.each([
@@ -100,6 +114,7 @@ describe('the query', () => {
     [{ resource: 'ACCESS' }, { resourceType: ['workflow_access'] }],
     [{ resource: 'CONFIGURATION' }, { resourceType: ['workflow_settings'] }],
     [{ resource: 'INSTANCE' }, { resourceType: ['workflow_run'] }],
+    [{ resource: 'APPROVAL' }, { resourceType: ['workflow_step_approval'] }],
     [{ action: 'CREATE' }, { eventType: 'create' }],
     [{ action: 'DELETE' }, { eventType: 'delete' }],
     [{ action: 'ACCESS' }, { eventType: 'access', success: true }],

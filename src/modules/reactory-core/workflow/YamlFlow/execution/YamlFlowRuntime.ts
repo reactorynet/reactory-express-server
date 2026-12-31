@@ -147,6 +147,14 @@ function pruneExpiredContexts(now: number): void {
  */
 export async function createWorkflowContext(
   identity?: WorkflowIdentity,
+  options: {
+    /**
+     * Build a new context from freshly loaded documents, and keep it out of
+     * the cache. For an approved step, whose approver was checked just now
+     * (WP-37): a cached context could carry roles from before the check.
+     */
+    fresh?: boolean;
+  } = {},
 ): Promise<Reactory.Server.IReactoryContext | undefined> {
   if (!identity || !hasWorkflowIdentity(identity)) {
     return state.systemContext ?? undefined;
@@ -166,7 +174,7 @@ export async function createWorkflowContext(
 
   const key = contextCacheKey(userId, clientKey);
   const now = Date.now();
-  const cached = contextCache.get(key);
+  const cached = options.fresh ? undefined : contextCache.get(key);
   if (cached && cached.expiresAt > now) {
     return cached.context;
   }
@@ -195,7 +203,7 @@ export async function createWorkflowContext(
     return ctx as Reactory.Server.IReactoryContext;
   })();
 
-  const ttlMs = getWorkflowContextTtlMs();
+  const ttlMs = options.fresh ? 0 : getWorkflowContextTtlMs();
   if (ttlMs > 0) {
     pruneExpiredContexts(now);
     contextCache.set(key, { context: build, expiresAt: now + ttlMs });

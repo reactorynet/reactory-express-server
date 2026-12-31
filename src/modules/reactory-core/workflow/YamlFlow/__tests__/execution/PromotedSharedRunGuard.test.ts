@@ -1,8 +1,10 @@
 /**
- * WP-34: in a shared run of a promoted user-owned definition, the run-time
- * step guard checks steps as restricted. `decideStepTrust` is the one
- * decision the step body acts on. End to end in
- * `WorkflowRunner/__tests__/WorkflowRunner.promotion.engine.test.ts`.
+ * WP-34 and WP-37: in a shared run of a promoted user-owned definition, the
+ * run-time step guard checks steps as restricted, and a registered privileged
+ * step needs an approval instead of being refused. `decideStepTrust` is the
+ * one decision the step body acts on. End to end in
+ * `WorkflowRunner/__tests__/WorkflowRunner.promotion.engine.test.ts` and
+ * `WorkflowRunner.stepApproval.engine.test.ts`.
  */
 import { sharedRunOfPromotedMessage, stepGuardTier } from '../../execution/PromotedSharedRunGuard';
 import { decideStepTrust } from '../../execution/StepTrustGuard';
@@ -52,21 +54,32 @@ describe('decideStepTrust: the one decision the step body acts on', () => {
     expect(decide('trusted', OWNER, asUser(OWNER.ownerId), 'custom')).toEqual({ outcome: 'run' });
   });
 
-  it('refuses a privileged step of a promoted definition in anyone else\'s run, with the reason', () => {
+  it('asks for an approval for a privileged step of a promoted definition in anyone else\'s run (WP-37)', () => {
     expect(decide('trusted', OWNER, asUser('a34000000000000000000022'), 'custom')).toEqual({
-      outcome: 'refuse', stepType: 'custom', tier: 'restricted', sharedRunOfPromoted: true,
-      reason: sharedRunOfPromotedMessage('custom'),
+      outcome: 'approval', stepType: 'custom', tier: 'restricted',
     });
   });
 
-  it('refuses a module step it cannot classify as safe, and runs a safe step', () => {
-    expect(decide('trusted', OWNER, asUser('a34000000000000000000022'), 'unknown_step')).toMatchObject({ outcome: 'refuse' });
+  it('asks for an approval in the owner\'s run when a shared run started it', () => {
+    const startedByShared = { [RUN_AUTHORITY_KEY]: { shared: true, owners: [{ userId: 'a34000000000000000000099', clientKey: 'client-a' }], starterSecrets: [] as unknown[], startedByRun: true } };
+    expect(decide('trusted', OWNER, asUser(OWNER.ownerId, startedByShared), 'custom')).toMatchObject({ outcome: 'approval' });
+  });
+
+  it('refuses a step type that is not registered, and runs a safe step', () => {
+    expect(decide('trusted', OWNER, asUser('a34000000000000000000022'), 'unknown_step')).toEqual({
+      outcome: 'refuse', stepType: 'unknown_step', tier: 'restricted', sharedRunOfPromoted: true,
+      reason: sharedRunOfPromotedMessage('unknown_step', false),
+    });
     expect(decide('trusted', OWNER, asUser('a34000000000000000000022'), 'log')).toEqual({ outcome: 'run' });
   });
 
   it('keeps the restricted tier\'s answer and the platform default', () => {
     expect(decide('restricted', OWNER, asUser(OWNER.ownerId), 'custom')).toMatchObject({
       outcome: 'refuse', sharedRunOfPromoted: false, reason: expect.stringMatching(/cannot run in a restricted workflow/),
+    });
+    // A restricted definition in someone else's run is refused too, never asked for.
+    expect(decide('restricted', OWNER, asUser('a34000000000000000000022'), 'custom')).toMatchObject({
+      outcome: 'refuse', sharedRunOfPromoted: false,
     });
     expect(decide(undefined, null, asUser('a34000000000000000000022'), 'custom')).toEqual({ outcome: 'run' });
   });
