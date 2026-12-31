@@ -1,0 +1,142 @@
+"""
+Workspace management (WP-01) — `.code-workspace` files.
+
+A workspace here is a standard VS Code workspace file: `folders` and nothing
+Reactory owns (D1). The file is read as JSONC, and a write replaces only the
+`folders` array's byte range, so comments, `settings`, `extensions`, key order
+and line endings survive every edit (D3).
+
+Removing a folder from a workspace is metadata only — nothing on disk is deleted
+(D5). Deleting a workspace deletes the file and nothing else.
+
+Discovery and "recent workspaces" are deliberately absent (Q2): the client asks
+for a workspace by path, and for the one folder a new workspace is suggested in.
+"""
+type ReactoryWorkspace {
+  """Absolute path of the `.code-workspace` file."""
+  id: String!
+  """The file name without `.code-workspace`."""
+  name: String!
+  """Absolute path of the `.code-workspace` file."""
+  path: String!
+  """
+  The folders the file lists, in the order it lists them.
+  WP-04 adds `git: ReactoryWorkspaceGitInfo` beside this field; the service
+  already carries the `git` key, null, for it to fill in.
+  """
+  folders: [ReactoryWorkspaceFolder!]!
+}
+
+"""One entry of a workspace's `folders` array, resolved."""
+type ReactoryWorkspaceFolder {
+  """The label the file gives the folder, or the folder's own name."""
+  name: String!
+  """Absolute path: a relative entry is resolved against the file's own folder."""
+  path: String!
+  """The folder relative to the workspace file's folder, `/` separated."""
+  relativePath: String!
+  """
+  True when it is a folder on disk and inside a root this user may reach. The
+  folders a user may reach are their own home folder and the per-user workspace
+  root, so an entry pointing anywhere else reports false.
+  """
+  exists: Boolean!
+}
+
+"""
+A refused workspace operation. The codes the client may rely on:
+
+- `WORKSPACE_NOT_FOUND` — there is no workspace file at that path
+- `WORKSPACE_INVALID` — the file is not valid JSONC, its `folders` array cannot
+  be located, the edit did not verify, a file already exists at the target of a
+  create, or the path of a delete is not a `.code-workspace` file
+- `INVALID_PATH` — a blank path, a `..` segment, a name containing a separator,
+  or no signed-in user
+- `PATH_OUTSIDE_WORKSPACE` — the path is outside the user's home folder and the
+  per-user workspace root
+- `FOLDER_MISSING` — on add, the folder is not a folder on disk; on remove, the
+  folder is not part of this workspace
+- `FOLDER_EXISTS` — the folder is already part of this workspace
+- `FOLDER_DUPLICATE` — the same folder is listed more than once in the request
+"""
+type ReactoryWorkspaceError {
+  code: String!
+  message: String!
+  details: String
+}
+
+"""The folder a new workspace file is suggested in, so the create dialog can prefill it."""
+type ReactoryWorkspaceDefaultRoot {
+  """Absolute path of the suggested folder, e.g. `REACTOR_WORKSPACE_ROOT/<userId>` when hosted."""
+  path: String!
+  """The configured base the suggestion is derived from."""
+  root: String!
+  """How the root was determined: `desktop-home`, `reactor-workspace-root` or `hosted-home`."""
+  source: String!
+  """True when the folder — or the nearest folder above it that exists — can be written."""
+  writable: Boolean!
+}
+
+"""A workspace file that was deleted. Its folders were not touched."""
+type ReactoryWorkspaceDeleteSuccess {
+  path: String!
+  name: String!
+}
+
+"""A folder to add to a workspace."""
+input WorkspaceFolderInput {
+  """The label to show for the folder. Defaults to the folder's own name."""
+  name: String
+  """Absolute, or relative to the workspace file's own folder."""
+  path: String!
+}
+
+union ReactoryWorkspaceResult = ReactoryWorkspace | ReactoryWorkspaceError
+union ReactoryWorkspaceDefaultRootResult = ReactoryWorkspaceDefaultRoot | ReactoryWorkspaceError
+union ReactoryWorkspaceDeleteResult = ReactoryWorkspaceDeleteSuccess | ReactoryWorkspaceError
+
+type Query {
+  """
+  Read one workspace file and its resolved folders.
+
+  `refresh` is accepted for forward compatibility; this build reads the file
+  from disk on every call.
+  """
+  ReactoryWorkspace(workspace: String!, refresh: Boolean): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  The folder to suggest for a new workspace file (D4). Never inside
+  `APP_DATA_ROOT`, which the CDN publishes anonymously.
+  """
+  ReactoryWorkspaceDefaultRoot: ReactoryWorkspaceDefaultRootResult @auth(roles: ["USER", "ADMIN"])
+}
+
+type Mutation {
+  """
+  Create a new `.code-workspace` file listing `folders`, in that order.
+
+  `name` names the file. `path` is the file to write (when it ends in
+  `.code-workspace`) or the folder to write it in; left out, the suggested root
+  is used. An existing file is never overwritten.
+  """
+  ReactoryCreateWorkspace(name: String!, path: String, folders: [WorkspaceFolderInput!]): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Append a folder to a workspace's `folders` array. Only that array is written;
+  the rest of the file stays byte-identical.
+  """
+  ReactoryAddWorkspaceFolder(workspace: String!, folder: WorkspaceFolderInput!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Remove a folder from a workspace's `folders` array (D5). Metadata only —
+  nothing on disk is deleted. Accepts either the absolute path or the path
+  string the file stores.
+  """
+  ReactoryRemoveWorkspaceFolder(workspace: String!, folderPath: String!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Delete a `.code-workspace` file. Its folders are left exactly as they are.
+  Refuses a path that is not a `.code-workspace` file.
+  """
+  ReactoryDeleteWorkspace(workspace: String!): ReactoryWorkspaceDeleteResult @auth(roles: ["USER", "ADMIN"])
+}

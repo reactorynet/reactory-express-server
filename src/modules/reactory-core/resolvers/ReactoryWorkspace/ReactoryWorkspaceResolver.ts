@@ -1,0 +1,119 @@
+import Reactory from '@reactorynet/reactory-core';
+import { roles } from '@reactory/server-core/authentication/decorators';
+import { resolver, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver';
+import { WORKSPACE_SERVICE_ID, WorkspaceError } from '../../services/ReactoryWorkspaceService';
+// Interfaces only, so imported as types: Bun cannot link a value import of one.
+import type {
+  ICreateWorkspaceInput,
+  IWorkspaceFolderInput,
+  ReactoryWorkspaceService,
+} from '../../services/ReactoryWorkspaceService';
+
+/**
+ * Workspace management: read a `.code-workspace`, create one, add or remove a
+ * folder, delete one.
+ *
+ * The resolver is a transport layer. Everything a caller may or may not do is
+ * decided in `ReactoryWorkspaceService`, and every refusal arrives as a
+ * `WorkspaceError` whose `code` the union carries to the client.
+ *
+ * A module function, because `this` is a plain merged map when a resolver runs,
+ * so a `this.service()` helper would throw.
+ */
+const service = (context: Reactory.Server.IReactoryContext): ReactoryWorkspaceService =>
+  context.getService<ReactoryWorkspaceService>(WORKSPACE_SERVICE_ID);
+
+export interface IWorkspaceErrorView {
+  __typename: 'ReactoryWorkspaceError';
+  code: string;
+  message: string;
+  details: string | null;
+}
+
+const errorView = (error: WorkspaceError): IWorkspaceErrorView => ({
+  __typename: 'ReactoryWorkspaceError',
+  code: error.code,
+  message: error.message,
+  details: error.details ?? null,
+});
+
+/**
+ * Run one service call and turn a refusal into the union's error arm. Anything
+ * that is not a `WorkspaceError` is a bug and stays a GraphQL error.
+ */
+const attempt = <T>(run: () => T): T | IWorkspaceErrorView => {
+  try {
+    return run();
+  } catch (err) {
+    if (err instanceof WorkspaceError) return errorView(err);
+    throw err;
+  }
+};
+
+/** Resolver for `.code-workspace` files. */
+@(resolver as unknown as ClassDecorator)
+export class ReactoryWorkspaceResolver {
+  resolver: any;
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @query('ReactoryWorkspace')
+  workspace(
+    _obj: unknown,
+    args: { workspace: string; refresh?: boolean },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).read(args.workspace));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @query('ReactoryWorkspaceDefaultRoot')
+  defaultRoot(
+    _obj: unknown,
+    _args: Record<string, unknown>,
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).defaultRoot());
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryCreateWorkspace')
+  createWorkspace(
+    _obj: unknown,
+    args: ICreateWorkspaceInput,
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).create(args));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryAddWorkspaceFolder')
+  addFolder(
+    _obj: unknown,
+    args: { workspace: string; folder: IWorkspaceFolderInput },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).addFolder(args.workspace, args.folder));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryRemoveWorkspaceFolder')
+  removeFolder(
+    _obj: unknown,
+    args: { workspace: string; folderPath: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).removeFolder(args.workspace, args.folderPath));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryDeleteWorkspace')
+  deleteWorkspace(
+    _obj: unknown,
+    args: { workspace: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).deleteWorkspace(args.workspace));
+  }
+}
+
+export default ReactoryWorkspaceResolver;

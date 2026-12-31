@@ -38,6 +38,7 @@ import GeneratorServices from './generators';
 import SecurityService from './SecurityService';
 import ReactorySQLService from './ReactorySQLService';
 import ReactoryFormSubmissionService from './FormSubmission';
+import ReactoryWorkspaceService from './ReactoryWorkspaceService';
 
 
 const services = [
@@ -61,6 +62,7 @@ const services = [
   SystemService.reactory,
   ReactoryFormService.reactory,
   ReactoryFormSubmissionService,
+  ReactoryWorkspaceService,
   ReactoryModuleCompilerService.reactory,
   ReactoryTranslationService.reactory,
   ReactoryContentService.reactory,

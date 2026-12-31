@@ -15,6 +15,7 @@ const CoreTypeDefinitions = loadGraphQLTypeDefinitions([
   'System/Workflow',
   'System/Cache',
   'System/File',
+  'System/Workspace',
   'System/UX',
   'System/FeatureFlag',
   'System/ReactoryRole',
