@@ -190,6 +190,12 @@ export const GRAPHQL_ROWS: IMatrixRow[] = [
   ...rows('enableUserWorkflow', USER_WORKFLOWS, (r) => and(SIGNED_IN, EDIT[r])),
   ...rows('setUserWorkflowAccess', USER_WORKFLOWS, (r) => and(SIGNED_IN, EDIT[r])),
   ...rows('deleteUserWorkflow', USER_WORKFLOWS, (r) => and(SIGNED_IN, EDIT[r])),
+  // Promotion to the trusted tier and its withdrawal (WP-34, decision D2): a
+  // workflow administrator of the workflow's client, never another client's,
+  // and never the owner as such. A platform role passes only if it also holds
+  // ADMIN or WORKFLOW_ADMIN there, as the gate names only those.
+  ...rows('promoteUserWorkflow', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r])),
+  ...rows('withdrawUserWorkflowPromotion', USER_WORKFLOWS, (r) => and(WORKFLOW_ADMINS, EDIT[r])),
   // Runs
   ...rows('workflowInstances', RUNS, (r) => and(SIGNED_IN, RUN[r])),
   ...rows('workflowInstance', RUNS, (r) => and(SIGNED_IN, RUN[r])),
@@ -278,16 +284,11 @@ export const STREAM_ROWS: IMatrixRow[] = rows('GET /activity/stream', RUNS, (r) 
 export const INVOKE_ROWS: IMatrixRow[] = rows('invoke_workflow', WORKFLOWS, (r) => VIEW[r]);
 
 /**
- * Doors other packages are changing. Add their rows here when their pull
- * requests are merged into the feature branch:
- *
- * - WP-34, promotion of a reviewed version to the trusted tier: workflow
- *   administrators of the workflow's client and platform roles (`EDIT` above,
- *   without the owner).
+ * Doors other packages are changing, by door and package, while their pull
+ * requests are open. Add their rows to the tables above when they are merged
+ * into the feature branch, and take them out of this list. None at present.
  */
-export const PENDING_DOORS: Array<{ door: string; package: string }> = [
-  { door: 'promotion to the trusted tier', package: 'WP-34' },
-];
+export const PENDING_DOORS: Array<{ door: string; package: string }> = [];
 
 /** The cells of a row with the switch on or off. */
 export function expectedCells(row: IMatrixRow, userWorkflowsOn: boolean): string {

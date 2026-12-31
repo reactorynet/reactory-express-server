@@ -237,6 +237,33 @@ export async function openGraphQLDoor(
       const done = outcome.ok && outcome.value?.success !== false;
       return allowedIf(done, done);
     }
+    // Promotion (WP-34): allowed when a trusted version holding the draft's content was written.
+    case 'promoteUserWorkflow': {
+      const store = world.runner.definitions!.getStore();
+      const draft = await store.getDraft({ ownerId: world.users.owner._id, name: ref.name });
+      await settles(() => call('promoteUserWorkflow', { nameSpace: ref.nameSpace, name: ref.name, contentHash: draft?.contentHash, note: `by ${principal}` }));
+      const promoted = (await store.listVersions(ref.nameSpace, ref.name))
+        .some((record) => record.trustTier === 'trusted' && record.promotion?.contentHash === draft?.contentHash);
+      return allowedIf(promoted, promoted);
+    }
+    // Withdrawal (WP-34): a promoted version is withdrawn when its record says so.
+    // The version is promoted through the store once per world and reused
+    // while nobody has withdrawn it; a promoted version changes no other door.
+    case 'withdrawUserWorkflowPromotion': {
+      const store = world.runner.definitions!.getStore();
+      const owned = { ownerId: world.users.owner._id, name: ref.name };
+      const live = (await store.listVersions(ref.nameSpace, ref.name))
+        .find((record) => record.trustTier === 'trusted' && record.promotion && !record.promotion.withdrawnAt);
+      let version = live?.version as string | undefined;
+      if (!version) {
+        const draft = await store.getDraft(owned);
+        version = (await store.promote(owned, { contentHash: draft!.contentHash!, actorId: world.users.admin._id })).definition.version as string;
+      }
+      await settles(() => call('withdrawUserWorkflowPromotion', { nameSpace: ref.nameSpace, name: ref.name, version, reason: `by ${principal}` }));
+      const after = (await store.listVersions(ref.nameSpace, ref.name)).find((record) => record.version === version);
+      const withdrawn = !!after?.promotion?.withdrawnAt;
+      return allowedIf(withdrawn, withdrawn);
+    }
     // Runs: reads
     case 'workflowInstances':
       return lists('workflowInstances', { filter: {}, pagination: { page: 1, limit: 100 } }, (v) => holdsId(v, ref.runId));

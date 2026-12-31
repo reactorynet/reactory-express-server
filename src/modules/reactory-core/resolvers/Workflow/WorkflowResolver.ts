@@ -59,6 +59,8 @@ export const SCHEDULE_CHANGE_ROLES: string[] = ['USER', 'ADMIN', 'WORKFLOW_ADMIN
  * everything else the owner or a workflow administrator of the workflow's client.
  */
 export const USER_WORKFLOW_ROLES: string[] = ['USER', 'ADMIN', 'WORKFLOW_ADMIN'];
+/** Promotion to the trusted tier (WP-34): a first gate; the service decides by client. */
+export const PROMOTION_ROLES: string[] = ['ADMIN', 'WORKFLOW_ADMIN'];
 
 /** A list of ids, whatever shape it arrived in. */
 const idsOf = (value: unknown): string[] => (Array.isArray(value) ? value.map((item) => String(item)) : []);
@@ -1189,6 +1191,40 @@ class WorkflowResolver {
     context: Reactory.Server.IReactoryContext
   ) {
     return getWorkflowService(context).setUserWorkflowAccess(params.nameSpace, params.name, params.access);
+  }
+
+  // Promotion to the trusted tier (WP-34). Workflow administrators only; the
+  // workflow service checks the client and answers "not found" to anyone who
+  // may not manage the workflow.
+
+  @roles(PROMOTION_ROLES, 'args.context')
+  @mutation("promoteUserWorkflow")
+  async promoteUserWorkflow(
+    obj: any,
+    params: { nameSpace: string; name: string; contentHash: string; note?: string | null },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).promoteUserWorkflow(params.nameSpace, params.name, params.contentHash, params.note);
+  }
+
+  @roles(PROMOTION_ROLES, 'args.context')
+  @mutation("withdrawUserWorkflowPromotion")
+  async withdrawUserWorkflowPromotion(
+    obj: any,
+    params: { nameSpace: string; name: string; version: string; reason: string },
+    context: Reactory.Server.IReactoryContext
+  ) {
+    return getWorkflowService(context).withdrawUserWorkflowPromotion(params.nameSpace, params.name, params.version, params.reason);
+  }
+
+  @property("UserWorkflowPromotion", "promotedBy")
+  async promotionPromotedBy(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    return obj?.promotedById ? userById(obj.promotedById, context) : null;
+  }
+
+  @property("UserWorkflowPromotion", "withdrawnBy")
+  async promotionWithdrawnBy(obj: any, _args: any, context: Reactory.Server.IReactoryContext) {
+    return obj?.withdrawnById ? userById(obj.withdrawnById, context) : null;
   }
 
   // RegisteredWorkflow fields for ownership and sharing.

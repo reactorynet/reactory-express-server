@@ -126,7 +126,11 @@ type RegisteredWorkflow {
   origin: WorkflowOrigin
   """The owner of a user-owned workflow; null for a platform workflow."""
   owner: User
-  """Read-only. RESTRICTED for every user-owned workflow, TRUSTED for module and catalog ones."""
+  """
+  Read-only. TRUSTED for module and catalog workflows. For a user-owned
+  version: RESTRICTED, unless a workflow administrator promoted it and the
+  promotion still holds.
+  """
   trustTier: WorkflowTrustTier
   """What the caller may do to this workflow."""
   myPermissions: [WorkflowPermission!]!
@@ -147,8 +151,9 @@ enum WorkflowOrigin {
 }
 
 """
-How much a definition may do. User-owned definitions are always RESTRICTED:
-only steps marked SAFE, and no server environment.
+How much a definition may do. User-owned definitions are RESTRICTED (only
+steps marked SAFE, and no server environment), except a version a workflow
+administrator promoted to TRUSTED.
 """
 enum WorkflowTrustTier {
   TRUSTED
@@ -276,6 +281,57 @@ type UserWorkflowVersion {
   registration: UserWorkflowRegistration!
   """Why the runner refused it, when it did."""
   problems: [WorkflowDefinitionProblem!]!
+  """
+  The tier this version is built with. TRUSTED only for a version created by
+  a promotion whose record still holds; every version the owner publishes is
+  RESTRICTED.
+  """
+  trustTier: WorkflowTrustTier!
+  """Hash of the version's content (formatting, comments and the version number do not count)."""
+  contentHash: String
+  """Who promoted this version, when, and whether the promotion was withdrawn. Null for a version the owner published."""
+  promotion: UserWorkflowPromotion
+}
+
+"""How a version became trusted."""
+type UserWorkflowPromotion {
+  version: String!
+  """The content the administrator promoted."""
+  contentHash: String!
+  promotedBy: User
+  promotedById: String!
+  promotedAt: DateTime
+  """The version the content was read from; null when it was the draft."""
+  sourceVersion: String
+  note: String
+  """True when the administrator who promoted it is its owner."""
+  selfPromotion: Boolean!
+  withdrawnAt: DateTime
+  withdrawnBy: User
+  withdrawnById: String
+  withdrawalReason: String
+  """Whether the version is built trusted: the record is complete, not withdrawn, and matches the version's content."""
+  holds: Boolean!
+}
+
+type UserWorkflowPromotionResult {
+  """False when problems stopped the promotion; nothing was written."""
+  promoted: Boolean!
+  """The new version."""
+  version: String
+  workflowId: String
+  """The version the content was read from; null when it was the draft."""
+  sourceVersion: String
+  """Whether the server that answered registered the new version."""
+  registered: Boolean!
+  """The tier the server that answered built the new version with."""
+  trustTier: WorkflowTrustTier
+  """What stopped the promotion: every finding a promotion does not lift."""
+  problems: [WorkflowDefinitionProblem!]!
+  warnings: [WorkflowDefinitionProblem!]!
+  """Oldest versions deleted to stay within the client's version limit."""
+  removedVersions: [String!]!
+  definition: UserWorkflow!
 }
 
 """
@@ -297,9 +353,15 @@ type UserWorkflow {
   ownerId: String!
   clientKey: String!
   origin: WorkflowOrigin!
-  """Read-only. Always RESTRICTED."""
+  """
+  Read-only. The tier a publish of the draft gets: always RESTRICTED. Each
+  version carries its own tier (versions.trustTier); only a promotion creates
+  a TRUSTED one.
+  """
   trustTier: WorkflowTrustTier!
   status: UserWorkflowStatus!
+  """The draft's content hash: what a workflow administrator names to promote the draft."""
+  contentHash: String
   """The draft's YAML source."""
   yaml: String!
   """The draft's designer layout (the .design.yaml sidecar text)."""
@@ -1937,4 +1999,21 @@ extend type Mutation {
 
   """Set who the workflow is shared with. Applies to every version at once."""
   setUserWorkflowAccess(nameSpace: String!, name: String!, access: WorkflowAccessInput!): UserWorkflow @auth(roles: ["USER", "ADMIN", "WORKFLOW_ADMIN"])
+
+  """
+  Promote reviewed content of a user-owned workflow to the trusted tier. For a
+  workflow administrator of the workflow's client. contentHash names the
+  content reviewed (UserWorkflow.contentHash for the draft, or a version's);
+  the call is refused when neither the draft nor a published version holds it
+  any more. Creates a new version marked TRUSTED; anything published after it
+  is RESTRICTED until promoted again.
+  """
+  promoteUserWorkflow(nameSpace: String!, name: String!, contentHash: String!, note: String): UserWorkflowPromotionResult @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+
+  """
+  Withdraw the promotion of one version. For a workflow administrator of the
+  workflow's client. The version is disabled and cannot be enabled again;
+  runs in flight finish.
+  """
+  withdrawUserWorkflowPromotion(nameSpace: String!, name: String!, version: String!, reason: String!): UserWorkflow @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
 }

@@ -147,6 +147,8 @@ function serviceCall(world: IAccessMatrixWorld, principal: PrincipalName): Opera
       case 'enableUserWorkflow': return service.enableUserWorkflow(args.nameSpace, args.name, args.version);
       case 'deleteUserWorkflow': return service.deleteUserWorkflow(args.nameSpace, args.name);
       case 'setUserWorkflowAccess': return service.setUserWorkflowAccess(args.nameSpace, args.name, args.access);
+      case 'promoteUserWorkflow': return service.promoteUserWorkflow(args.nameSpace, args.name, args.contentHash, args.note);
+      case 'withdrawUserWorkflowPromotion': return service.withdrawUserWorkflowPromotion(args.nameSpace, args.name, args.version, args.reason);
       case 'workflowInstances': return service.getWorkflowInstances(args.filter, args.pagination);
       case 'workflowInstance': return service.getWorkflowInstance(args.id);
       case 'workflowExecutionHistory': return service.getWorkflowHistory(args.filter, args.pagination);
@@ -389,9 +391,9 @@ describe('the gates the matrix reads from the resolvers', () => {
     expect([...new Set(STREAM_ROWS.map((row) => row.door))]).toEqual(declared);
   });
 
-  it.each(PENDING_DOORS.map((pending) => [pending.door, pending.package]))('has a place for %s (%s)', () => {
-    // Rows are added to accessMatrixTable.ts when that package is merged.
-    expect(PENDING_DOORS.length).toBeGreaterThan(0);
+  it('lists as pending only doors that have no rows yet', () => {
+    const doors = new Set([...GRAPHQL_ROWS, ...REST_ROWS, ...STREAM_ROWS, ...INVOKE_ROWS].map((row) => row.door.replace(/\(.*\)$/, '')));
+    expect(PENDING_DOORS.filter((pending) => doors.has(pending.door))).toEqual([]);
   });
 });
 

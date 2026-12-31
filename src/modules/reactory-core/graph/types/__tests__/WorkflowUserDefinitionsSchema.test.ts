@@ -110,4 +110,29 @@ describe('the workflow definition contract', () => {
     expect(args('Mutation', 'setUserWorkflowAccess')).toEqual({ nameSpace: 'String!', name: 'String!', access: 'WorkflowAccessInput!' });
     expect(String(schema.getMutationType()!.getFields().publishUserWorkflow.type)).toBe('UserWorkflowPublishResult');
   });
+
+  it('adds promotion to the trusted tier (WP-34) without changing what exists', () => {
+    expect(args('Mutation', 'promoteUserWorkflow')).toEqual({ nameSpace: 'String!', name: 'String!', contentHash: 'String!', note: 'String' });
+    expect(args('Mutation', 'withdrawUserWorkflowPromotion')).toEqual({ nameSpace: 'String!', name: 'String!', version: 'String!', reason: 'String!' });
+    expect(String(schema.getMutationType()!.getFields().promoteUserWorkflow.type)).toBe('UserWorkflowPromotionResult');
+    expect(String(schema.getMutationType()!.getFields().withdrawUserWorkflowPromotion.type)).toBe('UserWorkflow');
+    expect(fieldTypes('UserWorkflowVersion')).toMatchObject({
+      trustTier: 'WorkflowTrustTier!', contentHash: 'String', promotion: 'UserWorkflowPromotion',
+    });
+    expect(fieldTypes('UserWorkflow')).toMatchObject({ trustTier: 'WorkflowTrustTier!', contentHash: 'String' });
+    expect(fieldTypes('UserWorkflowPromotion')).toEqual({
+      version: 'String!', contentHash: 'String!', promotedBy: 'User', promotedById: 'String!', promotedAt: 'DateTime',
+      sourceVersion: 'String', note: 'String', selfPromotion: 'Boolean!', withdrawnAt: 'DateTime', withdrawnBy: 'User',
+      withdrawnById: 'String', withdrawalReason: 'String', holds: 'Boolean!',
+    });
+    expect(fieldTypes('UserWorkflowPromotionResult')).toMatchObject({
+      promoted: 'Boolean!', version: 'String', workflowId: 'String', sourceVersion: 'String', registered: 'Boolean!',
+      trustTier: 'WorkflowTrustTier', problems: '[WorkflowDefinitionProblem!]!', warnings: '[WorkflowDefinitionProblem!]!',
+      removedVersions: '[String!]!', definition: 'UserWorkflow!',
+    });
+    for (const input of ['CreateUserWorkflowInput', 'SaveUserWorkflowDraftInput']) {
+      const fields = Object.keys((schema.getType(input) as GraphQLInputObjectType).getFields());
+      for (const forbidden of ['promotion', 'promotedBy', 'promotedAt', 'tier']) expect(fields).not.toContain(forbidden);
+    }
+  });
 });
