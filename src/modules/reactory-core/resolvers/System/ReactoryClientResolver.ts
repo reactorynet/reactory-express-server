@@ -1,4 +1,5 @@
 import Reactory from '@reactorynet/reactory-core';
+import ReactoryClient from '@reactory/server-modules/reactory-core/models/ReactoryClient';
 import { roles } from '@reactory/server-core/authentication/decorators';
 import { resolver, property, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver'
 
@@ -84,6 +85,25 @@ export class ReactoryClientResolver {
     const { clientId, filter, paging } = args;
     const userService = context.getService<Reactory.Service.IReactoryUserService>("core.UserService@1.0.0");
     return userService.getUsersByClientMembership(clientId, paging, filter);
+  }
+
+  @roles(["ADMIN"])
+  @mutation("ReactoryClientSyncConfig")
+  async syncConfig(obj: any, params: { clientKey: string }, context: Reactory.Server.IReactoryContext) {
+    // syncClientConfig is one of the model's statics (models/ReactoryClient/statics.ts);
+    // the compiled model type does not carry the statics, so the shape is asserted here.
+    const clientModel = ReactoryClient as unknown as {
+      syncClientConfig?: (
+        clientKey: string,
+        executionContext?: Reactory.Server.IReactoryContext
+      ) => Promise<any>;
+    };
+
+    if (typeof clientModel.syncClientConfig !== "function") {
+      throw new Error("ReactoryClient.syncClientConfig is not available on this server");
+    }
+
+    return clientModel.syncClientConfig(params.clientKey, context);
   }
 
   @roles(["ADMIN"])
