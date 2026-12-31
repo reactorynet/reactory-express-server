@@ -1,5 +1,7 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import logger from '@reactory/server-core/logging';
 import { WorkspaceError } from './workspaceFile';
 
 /**
@@ -63,6 +65,98 @@ export function isInsideOrEqual(candidate: string, parent: string): boolean {
  */
 export function hasTraversal(input: string): boolean {
   return input.split(/[\\/]+/).includes('..');
+}
+
+/* ------------------------------------------------------------------ roots */
+
+/**
+ * The roots a workspace path may point at.
+ *
+ * These live beside the confinement check that uses them because both the
+ * workspace service (which confines the `.code-workspace` file) and the file
+ * service (which confines the files the workspace lists, `scope: workspace`)
+ * must compute the *same* roots — one definition, one boundary.
+ */
+
+export const isDesktop = (): boolean => process.env.IS_DESKTOP_INSTALL === 'true';
+
+/**
+ * The desktop home root, computed exactly as `ReactoryFileService` computes it
+ * so a workspace path resolves the same way in both places.
+ */
+export const desktopHome = (): string => {
+  const defaultHome = process.env.REACTOR_DESKTOP_ROOT
+    ? path.join(os.homedir(), process.env.REACTOR_DESKTOP_ROOT)
+    : os.homedir();
+  return process.env.REACTOR_HOME_PATH || defaultHome;
+};
+
+export type WorkspaceRootSource = 'desktop-home' | 'reactor-workspace-root' | 'hosted-home';
+
+/**
+ * The folder new workspace files are suggested in (decision D4): `~/.reactor/workspaces`
+ * on a desktop install, `REACTOR_WORKSPACE_ROOT/<userId>` on a hosted one.
+ *
+ * The root is never chosen under `APP_DATA_ROOT`: `express.static` publishes all
+ * of that tree anonymously through the CDN, so a workspace file placed there
+ * would be readable by anyone who guessed the URL.
+ */
+export function resolveWorkspaceRoot(userId: string): { path: string; root: string; source: WorkspaceRootSource } {
+  if (isDesktop()) {
+    const root = path.join(desktopHome(), '.reactor', 'workspaces');
+    return { path: root, root, source: 'desktop-home' };
+  }
+  const configured = (process.env.REACTOR_WORKSPACE_ROOT ?? '').trim();
+  if (configured.length > 0) {
+    return { path: path.join(configured, userId), root: configured, source: 'reactor-workspace-root' };
+  }
+  // No REACTOR_WORKSPACE_ROOT: fall back to the server user's home, which is
+  // outside APP_DATA_ROOT on a normal install. `defaultRoot()` refuses it when
+  // it is not.
+  const root = path.join(os.homedir(), '.reactor', 'workspaces');
+  return { path: path.join(root, userId), root, source: 'hosted-home' };
+}
+
+/** True when the path sits under `APP_DATA_ROOT`, which the CDN serves anonymously. */
+export function isUnderAppDataRoot(candidate: string): boolean {
+  const appDataRoot = (process.env.APP_DATA_ROOT ?? '').trim();
+  if (appDataRoot.length === 0) return false;
+  return isInsideOrEqual(canonicaliseExistingPrefix(candidate), canonicaliseExistingPrefix(appDataRoot));
+}
+
+/**
+ * The home folder the file explorer serves as `scope: "user"` — the desktop home
+ * root, or the per-user folder under APP_DATA_ROOT when hosted.
+ */
+export function workspaceHomeRoot(userId: string, partnerId?: string | null): string {
+  if (isDesktop()) return desktopHome();
+  const appDataRoot = (process.env.APP_DATA_ROOT ?? '').trim();
+  if (appDataRoot.length === 0) return desktopHome();
+  return partnerId
+    ? path.join(appDataRoot, 'profiles', userId, 'files', partnerId, 'home')
+    : path.join(appDataRoot, 'profiles', userId, 'home');
+}
+
+/**
+ * The roots a caller may reach: their own home folder, plus their own workspace
+ * root when that root is not inside APP_DATA_ROOT (the CDN publishes that tree
+ * anonymously, so nothing is read from or written to it).
+ *
+ * Everything that has to prove "this path belongs to this caller" resolves
+ * through here: the workspace file, the folders added to it, and — since WP-02 —
+ * the files inside those folders.
+ */
+export function workspaceScopeRoots(userId: string, partnerId?: string | null): string[] {
+  const roots = [workspaceHomeRoot(userId, partnerId)];
+  const workspaceRoot = resolveWorkspaceRoot(userId).path;
+  if (isUnderAppDataRoot(workspaceRoot)) {
+    logger.warn(
+      `ReactoryWorkspaceService: the workspace root ${workspaceRoot} is inside APP_DATA_ROOT, which the CDN serves anonymously. It is not used.`,
+    );
+  } else {
+    roots.push(workspaceRoot);
+  }
+  return roots;
 }
 
 export interface IResolveScopedPathOptions {

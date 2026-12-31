@@ -21,6 +21,7 @@ const CoreTypeDefinitions = loadGraphQLTypeDefinitions([
   'System/ReactoryRole',
   'System/ReactoryModule',
   'System/Environment',
+  'System/UserSecret',
   'System/Region',
   'System/Natural',
   'Forms/Form',
