@@ -269,16 +269,52 @@ describe('serveArchivedWorkflowLog (F3)', () => {
   /** Exactly what ReactoryAnonStrategy returns. */
   const ANONYMOUS = { id: -1, roles: ['ANON'], anon: true, hasRole: () => false };
 
-  /** Invoke the handler with an arbitrary req shape (used to omit `user`). */
+  /**
+   * Invoke the handler with an arbitrary req shape (used to omit `user`).
+   *
+   * Resolves when the handler actually FINISHES — on `res.send()` or `next()` —
+   * rather than after a fixed delay. The handler responds from the
+   * `fs.readFile` + `zlib.gunzip` callbacks, so a `setTimeout(50)` poll raced
+   * them: on a loaded CI runner the timer fired first and the assertions ran
+   * against the double's untouched default state (`status: 200`, `headers: {}`,
+   * `body: null`). That reported a missing `content-type` as a failure, and it
+   * could equally have let a `not.toContain(...)` body check pass vacuously.
+   *
+   * The guard keeps a handler that never responds from hanging: it fails the
+   * test loudly, one second before Jest's own timeout, instead of resolving
+   * with state that proves nothing.
+   */
   const invoke = (req: any): Promise<{ state: any; nextCalled: boolean }> =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const { res, state } = makeResponse();
       let nextCalled = false;
+      let settled = false;
+      let guard: NodeJS.Timeout;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        resolve({ state, nextCalled });
+      };
+
+      guard = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('serveArchivedWorkflowLog neither responded nor called next() in 4s'));
+      }, 4000);
+
+      const send = res.send;
+      res.send = (body: any) => {
+        const result = send(body);
+        finish();
+        return result;
+      };
+
       serveArchivedWorkflowLog(req, res, () => {
         nextCalled = true;
+        finish();
       });
-      // The handler finishes on the gunzip callback; poll one tick.
-      setTimeout(() => resolve({ state, nextCalled }), 50);
     });
 
   /** Authenticated by default. Pass `user` explicitly to model a guest. */
