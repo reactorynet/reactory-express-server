@@ -5,13 +5,12 @@ import logger from "@reactory/server-core/logging";
 import CoreData from "@reactory/server-core/data";
 import { ReactoryClientValidationError } from "@reactory/server-core/exceptions";
 import { isNil, isEqual } from "lodash";
-import ReactoryClientModel from ".";
 import Menu from "../Menu";
 import ClientComponent from "../ClientComponent";
 import User from "../User";
 import { strongRandom } from "@reactory/server-core/utils";
 import { ObjectId } from "mongodb";
-import { acquireMasterLock, MasterLock } from "../../utils/MasterLock";
+import { acquireMasterLock, inspectMasterLock, MasterLock } from "../../utils/MasterLock";
 // Type-only import (erased at runtime, so no models <- service cycle): the
 // concrete service accepts an explicit execution context on its mutating
 // methods, which the shared interface does not declare yet.
@@ -20,8 +19,26 @@ import { buildRoleCatalogue, findUnknownRoles, normaliseRoles } from "../../role
 import { RUNTIME_ROUTE_ORIGIN } from "../../types/Artifact";
 
 const { clients } = CoreData;
+
+/**
+ * Resolves the ReactoryClient model lazily.
+ *
+ * schema.ts imports this file for its statics and this file needs the model, so
+ * a top-level import closes the cycle: whoever imported this module first left
+ * the schema holding `undefined` and the model silently lost onStartup,
+ * onShutdown and upsertFromConfig. Reading the model at call time keeps the
+ * statics attached whatever order the two modules are loaded in.
+ */
+const getReactoryClientModel = (): mongoose.Model<any> => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const modelModule = require(".");
+  return modelModule?.default ?? modelModule;
+};
+
 const CLIENT_CONFIGURATION_LOCK = "reactory-client-configuration-startup";
 let clientConfigurationMasterLock: MasterLock | null = null;
+/** Pending retry of the client configuration startup, cleared on shutdown. */
+let clientConfigurationRetryTimer: NodeJS.Timeout | null = null;
 const clientLifecycleHooks = new Map<
   string,
   {
@@ -29,6 +46,164 @@ const clientLifecycleHooks = new Map<
     client: Reactory.Models.ReactoryClientDocument;
   }
 >();
+
+/**
+ * How long an instance that could not take the client configuration startup
+ * lock keeps trying.
+ *
+ * The lock is a leader lock: its holder renews the lease while it lives and
+ * releases it in onShutdown, so a live pod is never overtaken. An instance that
+ * died without running onShutdown (a dev restart, a SIGKILL, a crashed
+ * container) leaves its lease behind until it expires (default 5 minutes, see
+ * REACTORY_CLIENT_CONFIGURATION_LOCK_TTL_MS). Previously that single failed
+ * attempt logged one info line and skipped client configuration for the whole
+ * boot, so routes added to the config never reached the database
+ * (REACTORY-302016408). Retrying for at least one lease window means a stale
+ * lease is taken over instead of silently dropping the reconciliation.
+ */
+export interface IClientConfigStartupRetryPolicy {
+  /** Retries after the first attempt. 0 disables the retry. */
+  attempts: number;
+  /** Delay between attempts, in milliseconds. */
+  delayMs: number;
+}
+
+const DEFAULT_STARTUP_RETRY_ATTEMPTS = 20;
+const DEFAULT_STARTUP_RETRY_DELAY_MS = 15_000;
+
+/**
+ * Reads the startup retry policy from the environment.
+ * REACTORY_CLIENT_CONFIGURATION_RETRY_ATTEMPTS (default 20) and
+ * REACTORY_CLIENT_CONFIGURATION_RETRY_DELAY_MS (default 15000) give 5 minutes of
+ * coverage, matching the default lock lease.
+ */
+export const resolveClientConfigStartupRetryPolicy = (
+  env: NodeJS.ProcessEnv = process.env
+): IClientConfigStartupRetryPolicy => {
+  const parse = (value: string | undefined, fallback: number, minimum: number) => {
+    const parsed = Number.parseInt(value ?? "", 10);
+    return Number.isFinite(parsed) && parsed >= minimum ? parsed : fallback;
+  };
+
+  return {
+    attempts: parse(
+      env.REACTORY_CLIENT_CONFIGURATION_RETRY_ATTEMPTS,
+      DEFAULT_STARTUP_RETRY_ATTEMPTS,
+      0
+    ),
+    delayMs: parse(
+      env.REACTORY_CLIENT_CONFIGURATION_RETRY_DELAY_MS,
+      DEFAULT_STARTUP_RETRY_DELAY_MS,
+      1
+    ),
+  };
+};
+
+/**
+ * Per-collection counts of one client configuration reconciliation.
+ */
+export interface IClientConfigSyncCounts {
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  errors: number;
+}
+
+/**
+ * What reconciling a client configuration into the database did. Logged per
+ * client at startup and returned by {@link syncClientConfig}.
+ */
+export interface IClientConfigSyncSummary {
+  clientKey: string;
+  clientId: string | null;
+  routes: IClientConfigSyncCounts;
+  menus: IClientConfigSyncCounts;
+  /** Human-readable failure messages, empty when the sync completed cleanly. */
+  messages: string[];
+}
+
+const emptySyncCounts = (): IClientConfigSyncCounts => ({
+  added: 0,
+  updated: 0,
+  removed: 0,
+  unchanged: 0,
+  errors: 0,
+});
+
+/**
+ * Builds the summary of a reconciliation from the route and menu sync results.
+ * Exported so the shape logged at startup and returned by the forced sync is
+ * covered by tests.
+ */
+export const buildClientConfigSyncSummary = (
+  clientKey: string,
+  clientId: string | null,
+  routeSync: RouteSyncResult | null,
+  menuSync: MenuSyncResult | null
+): IClientConfigSyncSummary => {
+  const messages: string[] = [];
+
+  (routeSync?.errors ?? []).forEach((entry: any) => {
+    messages.push(`route ${entry?.routeKey ?? "unknown"}: ${entry?.error}`);
+  });
+  (menuSync?.errors ?? []).forEach((entry: any) => {
+    messages.push(`menu ${entry?.menuKey ?? "unknown"}: ${entry?.error}`);
+  });
+
+  return {
+    clientKey,
+    clientId,
+    routes: routeSync
+      ? {
+          added: routeSync.added,
+          updated: routeSync.updated,
+          removed: routeSync.removed,
+          unchanged: routeSync.unchanged,
+          errors: routeSync.errors.length,
+        }
+      : emptySyncCounts(),
+    menus: menuSync
+      ? {
+          added: menuSync.added,
+          updated: menuSync.updated,
+          removed: menuSync.removed,
+          unchanged: 0,
+          errors: menuSync.errors.length,
+        }
+      : emptySyncCounts(),
+    messages,
+  };
+};
+
+/**
+ * One line an operator can read at info level: what a client configuration
+ * reconciliation did to its routes and menus.
+ */
+export const describeClientConfigSync = (summary: IClientConfigSyncSummary): string =>
+  `Client configuration sync for ${summary.clientKey}: ` +
+  `routes +${summary.routes.added} ~${summary.routes.updated} -${summary.routes.removed} ` +
+  `=${summary.routes.unchanged}${
+    summary.routes.errors > 0 ? ` (${summary.routes.errors} errors)` : ""
+  }, ` +
+  `menus +${summary.menus.added} ~${summary.menus.updated} -${summary.menus.removed}` +
+  `${summary.menus.errors > 0 ? ` (${summary.menus.errors} errors)` : ""}`;
+
+const logClientConfigSyncSummary = (origin: string, summary: IClientConfigSyncSummary): void => {
+  logger.info(`${describeClientConfigSync(summary)} [${origin}]`, {
+    origin,
+    clientKey: summary.clientKey,
+    routes: summary.routes,
+    menus: summary.menus,
+  });
+
+  if (summary.messages.length > 0) {
+    logger.warn(
+      `${summary.messages.length} client configuration sync error(s) for ${summary.clientKey}`,
+      summary.messages
+    );
+  }
+};
 
 /**
  * Telemetry metrics for client configuration operations
@@ -548,6 +723,12 @@ const RECONCILABLE_COLLECTION_FIELDS = [
  */
 export interface IUpsertFromConfigOptions {
   /**
+   * Called once the client's routes and menus have been reconciled, with the
+   * per-collection counts. The startup path uses it to log the outcome per
+   * client at info level; the forced sync returns it to the caller.
+   */
+  onSynced?: (summary: IClientConfigSyncSummary) => void;
+  /**
    * Treat the supplied config as the complete desired state for reconcilable
    * collections (and for routes/menus). When true, a collection omitted from the
    * config is cleared to an empty set instead of being left untouched, so that
@@ -661,7 +842,7 @@ const upsertFromConfig = async (
   options?: IUpsertFromConfigOptions
 ): Promise<Reactory.Models.ReactoryClientDocument> => {
   const { key } = clientConfig;
-  const { reconcile = false } = options || {};
+  const { reconcile = false, onSynced } = options || {};
   const startTime = Date.now();
   const telemetry = context ? initializeTelemetry(context) : {};
 
@@ -704,7 +885,7 @@ const upsertFromConfig = async (
 
     // Find existing client
     let reactoryClient: Reactory.Models.ReactoryClientDocument =
-      await ReactoryClientModel.findOne({ key }).then();
+      await getReactoryClientModel().findOne({ key }).then();
 
     const isNewClient = isNil(reactoryClient);
 
@@ -756,7 +937,7 @@ const upsertFromConfig = async (
       try {
         logger.info(`Creating new client ${clientConfig.name}`);
         //@ts-ignore
-        reactoryClient = new ReactoryClientModel(input);
+        reactoryClient = new (getReactoryClientModel() as any)(input);
         await processClientPasswordAndSalt(reactoryClient, clientConfig);
         ensurePublicKey(reactoryClient, clientConfig);
         const validationResult = reactoryClient.validateSync();
@@ -784,11 +965,12 @@ const upsertFromConfig = async (
     }
 
     // Synchronize routes
+    let routeSyncResult: RouteSyncResult | null = null;
     const shouldSynchronizeRoutes =
       Array.isArray(clientConfig.routes) || reconcile;
     if (shouldSynchronizeRoutes) {
       try {
-        const routeSyncResult = await synchronizeRoutes(
+        routeSyncResult = await synchronizeRoutes(
           reactoryClient,
           (clientConfig.routes || []) as Reactory.Routing.IReactoryRoute[],
           telemetry
@@ -818,12 +1000,14 @@ const upsertFromConfig = async (
     // Synchronize menus by reconciling against the source configuration so
     // that menus removed from config are deleted rather than left behind.
     const shouldSynchronizeMenus = Array.isArray(clientConfig.menus) || reconcile;
+    let menuSyncResult: MenuSyncResult | null = null;
     if (shouldSynchronizeMenus) {
       const menuSync = await synchronizeMenus(
         reactoryClient,
         (clientConfig.menus || []) as Reactory.UX.IReactoryMenuConfig[],
         telemetry
       );
+      menuSyncResult = menuSync.result;
 
       //@ts-ignore
       reactoryClient.menus = menuSync.refs;
@@ -839,6 +1023,23 @@ const upsertFromConfig = async (
       }
     } else {
       logger.debug(`No menus to synchronize for ${reactoryClient.name}`);
+    }
+
+    // Report what the reconciliation did before the document is saved, so a
+    // caller that logs the outcome does so even when the save below fails.
+    if (typeof onSynced === "function") {
+      try {
+        onSynced(
+          buildClientConfigSyncSummary(
+            key,
+            reactoryClient._id ? reactoryClient._id.toString() : null,
+            routeSyncResult,
+            menuSyncResult
+          )
+        );
+      } catch (reportError) {
+        logger.warn(`Client configuration sync reporter failed for ${key}`, reportError);
+      }
     }
 
     // Save the final document with all updates
@@ -885,7 +1086,139 @@ const upsertFromConfig = async (
   }
 };
 
-const onStartup = async (context: Reactory.Server.IReactoryContext) => {
+interface IClientConfigStartupResult {
+  clientsLoaded: any[];
+  clientsFailed: any[];
+  /** Set when this instance could not take the startup lock and deferred the work. */
+  startupDeferred?: boolean;
+}
+
+/**
+ * Handles a startup that could not take the client configuration lock: says who
+ * holds it and until when, schedules a retry while the retry policy allows, and
+ * — once the attempts are used up — tells the operator how to reconcile by hand
+ * rather than leaving the boot silently short of its configuration.
+ *
+ * Severity reflects what the operator has to do:
+ *   - retry explicitly disabled (attempts = 0): info, nothing is wrong;
+ *   - lock held by a live holder that still renews its lease (a non-master pod
+ *     in a multi-pod deployment): warn on the first deferral, then info;
+ *   - lock held by a lease nobody is renewing: error, naming the forced sync.
+ */
+const deferClientConfigurationStartup = async (
+  context: Reactory.Server.IReactoryContext,
+  attempt: number
+): Promise<IClientConfigStartupResult> => {
+  const { attempts, delayMs } = resolveClientConfigStartupRetryPolicy();
+  const holder = await inspectMasterLock(CLIENT_CONFIGURATION_LOCK);
+  const holderText = holder
+    ? `held by ${holder.ownerId}${
+        holder.expiresAt ? ` until ${new Date(holder.expiresAt).toISOString()}` : ""
+      }`
+    : "held by another instance";
+  // A lease that is still in the future is being renewed by its holder, i.e.
+  // there is a live master instance; a lease in the past means it is orphaned.
+  const holderStillRenewing = Boolean(
+    holder?.expiresAt && new Date(holder.expiresAt).getTime() > Date.now()
+  );
+
+  if (attempts === 0) {
+    logger.info(
+      `Client configuration startup lock is ${holderText}; client configuration (routes, menus, settings) ` +
+        "was NOT reconciled by this instance. The retry is disabled " +
+        "(REACTORY_CLIENT_CONFIGURATION_RETRY_ATTEMPTS=0), so this instance will not try again."
+    );
+
+    return { clientsLoaded: [], clientsFailed: [], startupDeferred: true };
+  }
+
+  if (attempt >= attempts) {
+    const summary =
+      `Client configuration startup lock is ${holderText} and all ${attempts} retries are used up. ` +
+      "Client configuration (routes, menus, settings) was NOT reconciled against the database by this instance.";
+
+    if (holderStillRenewing) {
+      // A live peer holds the lease and keeps renewing it: this is a normal
+      // non-master instance, not a fault. Report it, do not alert on it.
+      logger.info(
+        `${summary} The lease is still being renewed, so another instance is the master — ` +
+          "expected when more than one instance runs. If that instance is not reconciling the " +
+          "configuration, run the ReactoryClientSyncConfig(clientKey) ADMIN mutation."
+      );
+    } else {
+      logger.error(
+        `${summary} No instance is renewing the lease. ` +
+          "Reconcile it by hand with the ReactoryClientSyncConfig(clientKey) ADMIN mutation, " +
+          "or restart once the lock lease has expired."
+      );
+    }
+
+    return { clientsLoaded: [], clientsFailed: [], startupDeferred: true };
+  }
+
+  if (attempt === 0) {
+    logger.warn(
+      `Client configuration startup lock is ${holderText}; client configuration (routes, menus, settings) ` +
+        `was NOT reconciled by this instance. Retrying in ${delayMs}ms (attempt ${attempt + 1} of ${attempts}).`
+    );
+  } else {
+    logger.debug(
+      `Client configuration startup lock is ${holderText}; retry ${attempt + 1} of ${attempts} in ${delayMs}ms.`
+    );
+  }
+
+  scheduleClientConfigurationRetry(context, attempt + 1, delayMs);
+
+  return { clientsLoaded: [], clientsFailed: [], startupDeferred: true };
+};
+
+/**
+ * Re-runs onStartup after a delay. The timer is unref'd, so a pending retry can
+ * never keep the process alive, and its handle is kept so that onShutdown (or a
+ * newer retry) can cancel it: a retry must not fire into a process that is
+ * shutting down and closing its mongoose connection.
+ */
+const scheduleClientConfigurationRetry = (
+  context: Reactory.Server.IReactoryContext,
+  attempt: number,
+  delayMs: number
+) => {
+  cancelClientConfigurationRetry();
+
+  const timer = setTimeout(() => {
+    clientConfigurationRetryTimer = null;
+    void onStartup(context, { attempt }).catch((retryError) => {
+      logger.error(
+        `Deferred client configuration startup (attempt ${attempt}) failed`,
+        retryError
+      );
+    });
+  }, delayMs);
+
+  clientConfigurationRetryTimer = timer;
+
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+};
+
+/** Cancels a pending startup retry (shutdown, or a newer retry being scheduled). */
+const cancelClientConfigurationRetry = (): boolean => {
+  if (!clientConfigurationRetryTimer) {
+    return false;
+  }
+
+  clearTimeout(clientConfigurationRetryTimer);
+  clientConfigurationRetryTimer = null;
+  return true;
+};
+
+const onStartup = async (
+  context: Reactory.Server.IReactoryContext,
+  startupOptions: { attempt?: number } = {}
+) => {
+  const attempt = startupOptions.attempt ?? 0;
+
   if (clientConfigurationMasterLock?.isActive) {
     context.state.isClientConfigurationMaster = true;
     logger.warn("Client configuration startup has already acquired the master lock");
@@ -901,8 +1234,7 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
 
   if (!masterLock) {
     context.state.isClientConfigurationMaster = false;
-    logger.info("Another pod is the client configuration startup master; skipping seed data");
-    return { clientsLoaded: [], clientsFailed: [] };
+    return deferClientConfigurationStartup(context, attempt);
   }
 
   clientConfigurationMasterLock = masterLock;
@@ -910,7 +1242,11 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
   const startupStartTime = Date.now();
   const telemetry = initializeTelemetry(context);
 
-  logger.info("Starting client configuration startup process");
+  logger.info(
+    attempt === 0
+      ? "Starting client configuration startup process"
+      : `Starting client configuration startup retry ${attempt} of ${resolveClientConfigStartupRetryPolicy().attempts}`
+  );
 
   const userService = context.getService<Reactory.Service.IReactoryUserService>(
     "core.UserService@1.0.0"
@@ -1269,29 +1605,44 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
 
     logger.info(`Processing ${clients.length} client configurations`);
 
+    // A retry (a later attempt after the lock was held) reconciles the
+    // configuration only. Component install and user seeding already ran, or
+    // belong to the instance that holds the lock, and repeating them minutes
+    // after boot is both expensive and a surprise. The component ids already
+    // stored on the document are carried forward, so the reconcile cannot clear
+    // them.
+    const isRetry = attempt > 0;
+
     for (const clientConfig of clients) {
       const clientStartTime = Date.now();
       logger.info(`Configuring client ${clientConfig.name} (${clientConfig.key})`);
 
       try {
-        let componentIds: any[] = [];
+        let componentRefs: any[] = [];
 
-        // Install components if present
-        if (clientConfig.components && clientConfig.components!.length > 0) {
-          componentIds = await installComponents(
+        if (isRetry) {
+          const existing = await getReactoryClientModel()
+            .findOne({ key: clientConfig.key }, { components: 1 })
+            .lean();
+          componentRefs = Array.isArray((existing as any)?.components)
+            ? (existing as any).components
+            : [];
+        } else if (clientConfig.components && clientConfig.components!.length > 0) {
+          const installed = await installComponents(
             clientConfig.components,
             clientConfig.key,
             telemetry
           ).then();
           logger.info(
-            `Installed (${componentIds.length}) components for client ${clientConfig.name}`
+            `Installed (${installed.length}) components for client ${clientConfig.name}`
           );
+          componentRefs = installed.map((c: any) => c._id);
         }
 
         // Prepare client data with components
         const clientDataWithComponents = {
           ...clientConfig,
-          components: componentIds.map((c) => c._id),
+          components: componentRefs,
         };
 
         // Use the comprehensive upsert function. The seeded config is treated
@@ -1300,7 +1651,14 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
         let reactoryClient = await upsertFromConfig(
           clientDataWithComponents,
           context,
-          { reconcile: true }
+          {
+            reconcile: true,
+            // Log what the route/menu reconciliation did, per client, at info
+            // level: an operator restarting the server has to be able to see
+            // that the configured routes reached the database.
+            onSynced: (summary: IClientConfigSyncSummary) =>
+              logClientConfigSyncSummary("startup", summary),
+          }
         );
 
         // Set password if provided
@@ -1311,6 +1669,7 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
 
         // Load users if present
         if (
+          isRetry === false &&
           Array.isArray(clientConfig.users) === true &&
           clientConfig.users.length > 0
         ) {
@@ -1327,11 +1686,11 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
           );
         }
 
-        if (typeof clientConfig.onStartup === "function") {
+        if (isRetry === false && typeof clientConfig.onStartup === "function") {
           await clientConfig.onStartup(context, reactoryClient);
         }
 
-        if (typeof clientConfig.onShutdown === "function") {
+        if (isRetry === false && typeof clientConfig.onShutdown === "function") {
           clientLifecycleHooks.set(clientConfig.key, {
             config: clientConfig,
             client: reactoryClient,
@@ -1362,7 +1721,7 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
     // longer exists (e.g. client renamed or removed from the enabled set).
     try {
       const knownClientIds = (
-        await ReactoryClientModel.find({}, { _id: 1 }).lean()
+        await getReactoryClientModel().find({}, { _id: 1 }).lean()
       ).map((c: any) => c._id);
       const orphaned = await Menu.deleteMany({ client: { $nin: knownClientIds } });
       if (((orphaned as any)?.deletedCount ?? 0) > 0) {
@@ -1398,8 +1757,37 @@ const onStartup = async (context: Reactory.Server.IReactoryContext) => {
 };
 
 const onShutdown = async (context: Reactory.Server.IReactoryContext) => {
-  if (!clientConfigurationMasterLock) {
+  // A pending startup retry must not fire into a process that is shutting down
+  // (mongoose may already be closing). The handle is kept so the timer can be
+  // cancelled here.
+  if (cancelClientConfigurationRetry()) {
+    logger.info(
+      "Cancelled the pending client configuration startup retry: the server is shutting down"
+    );
+  }
+
+  const lock = clientConfigurationMasterLock;
+  if (!lock) {
+    logger.info(
+      "Client configuration startup lock is not held by this instance; nothing to release"
+    );
     return;
+  }
+
+  clientConfigurationMasterLock = null;
+
+  // Release the lock BEFORE awaiting the per-client shutdown hooks. The lock is
+  // what the next boot needs in order to reconcile at startup, and the hooks
+  // (or anything else stopServer awaits later) can be slow or be cut short by a
+  // dev watcher — a lease left behind makes the next boot skip the whole client
+  // configuration for its entire TTL (REACTORY-302016408).
+  try {
+    await lock.release();
+  } catch (releaseError) {
+    logger.error(
+      "Could not release the client configuration startup lock",
+      releaseError
+    );
   }
 
   try {
@@ -1417,13 +1805,68 @@ const onShutdown = async (context: Reactory.Server.IReactoryContext) => {
     }
   } finally {
     clientLifecycleHooks.clear();
-    await clientConfigurationMasterLock.release();
-    clientConfigurationMasterLock = null;
   }
+};
+
+/**
+ * Reconciles one client's configuration from the source config into the
+ * database without waiting for a restart, and without taking the startup lock.
+ *
+ * This is the documented replacement for adding routes one by one with
+ * ReactoryClientAddRoute when a boot could not reconcile them (for example
+ * because a crashed instance still held the client configuration startup lock).
+ * Routes and menus are reconciled exactly as at startup: routes added to the
+ * config are inserted, changed ones updated and routes that left the config
+ * removed (runtime-added routes are kept). The remaining collections are applied
+ * from the config but never cleared, so a forced sync cannot wipe components,
+ * whitelist, plugins or settings that the config does not mention.
+ *
+ * Exposed to operators as the ADMIN mutation `ReactoryClientSyncConfig`.
+ */
+export const syncClientConfig = async (
+  clientKey: string,
+  context?: Reactory.Server.IReactoryContext
+): Promise<IClientConfigSyncSummary> => {
+  const sourceConfig = (clients as any[]).find((client) => client?.key === clientKey);
+
+  if (!sourceConfig) {
+    throw new Error(
+      `No client configuration found for key '${clientKey}'. ` +
+        "Add the client to the enabled client configs and restart, or check the key."
+    );
+  }
+
+  // components/users are resolved by the startup path (installComponents /
+  // loadUsers) — passing the raw config values would write component
+  // definitions into the component id array.
+  const { components: _components, users: _users, ...config } = sourceConfig as any;
+
+  let summary: IClientConfigSyncSummary | null = null;
+
+  const client = await upsertFromConfig(config, context, {
+    reconcile: false,
+    onSynced: (syncSummary: IClientConfigSyncSummary) => {
+      summary = syncSummary;
+    },
+  });
+
+  const resolved =
+    summary ??
+    buildClientConfigSyncSummary(
+      clientKey,
+      client?._id ? client._id.toString() : null,
+      null,
+      null
+    );
+
+  logClientConfigSyncSummary("forced", resolved);
+
+  return resolved;
 };
 
 export default {
   onStartup,
   onShutdown,
   upsertFromConfig,
+  syncClientConfig,
 };
