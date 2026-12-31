@@ -31,7 +31,12 @@ export type WorkspaceErrorCode =
   | 'FOLDER_EXISTS'
   | 'FOLDER_DUPLICATE'
   | 'NOT_A_GIT_REPO'
-  | 'GIT_UNAVAILABLE';
+  | 'GIT_UNAVAILABLE'
+  // WP-03 — item CRUD inside a workspace folder (decision D5).
+  | 'ITEM_EXISTS'
+  | 'ITEM_NOT_FOUND'
+  | 'DIRECTORY_NOT_EMPTY'
+  | 'INVALID_NAME';
 
 export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'WORKSPACE_NOT_FOUND',
@@ -43,6 +48,10 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'FOLDER_DUPLICATE',
   'NOT_A_GIT_REPO',
   'GIT_UNAVAILABLE',
+  'ITEM_EXISTS',
+  'ITEM_NOT_FOUND',
+  'DIRECTORY_NOT_EMPTY',
+  'INVALID_NAME',
 ];
 
 /** The one error type this feature throws. `code` is the contract. */

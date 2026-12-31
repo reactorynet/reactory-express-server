@@ -11,7 +11,8 @@ import type {
 
 /**
  * Workspace management: read a `.code-workspace`, create one, add or remove a
- * folder, delete one.
+ * folder, delete one — and, since WP-03, create, rename and delete what is
+ * inside a workspace folder (decision D5).
  *
  * The git read model (WP-04) rides on the same resolvers: `ReactoryWorkspace`
  * fills in each folder's repository, `ReactoryWorkspaceGitInfo` reports the
@@ -151,6 +152,62 @@ export class ReactoryWorkspaceResolver {
     context: Reactory.Server.IReactoryContext,
   ) {
     return attempt(() => service(context).deleteWorkspace(args.workspace));
+  }
+
+  /*
+   * WP-03 — item CRUD inside a workspace folder (decision D5). Removing a folder
+   * from a workspace is metadata only; these are the separate, explicit actions
+   * on what is on disk, and they are confined to one folder the workspace lists.
+   * The legacy `ReactoryCreateFolder` / `ReactoryDeleteFolder` /
+   * `ReactoryMoveItem` resolvers are deliberately not used here.
+   */
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceCreateFolder')
+  createFolder(
+    _obj: unknown,
+    args: { workspace: string; folder: string; path: string; name: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() =>
+      service(context).createFolder(args.workspace, args.folder, args.path, args.name),
+    );
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceCreateFile')
+  createFile(
+    _obj: unknown,
+    args: { workspace: string; folder: string; path: string; name: string; content?: string | null },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() =>
+      service(context).createFile(args.workspace, args.folder, args.path, args.name, args.content),
+    );
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceRenameItem')
+  renameItem(
+    _obj: unknown,
+    args: { workspace: string; folder: string; path: string; name: string },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() =>
+      service(context).renameItem(args.workspace, args.folder, args.path, args.name),
+    );
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryWorkspaceDeleteItem')
+  deleteItem(
+    _obj: unknown,
+    args: { workspace: string; folder: string; path: string; recursive?: boolean | null },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() =>
+      service(context).deleteItem(args.workspace, args.folder, args.path, args.recursive),
+    );
   }
 }
 

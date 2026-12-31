@@ -29,10 +29,12 @@ import {
 } from './pathScope';
 import { aggregateGit, workspaceGit } from './git/read';
 import type { IGitBranchList, IGitInfo, WorkspaceGitReader } from './git/read';
+import * as items from './workspaceItem';
 
 export * from './workspaceFile';
 export * from './pathScope';
 export * from './workspaceContent';
+export * from './workspaceItem';
 export * from './git/read';
 export * from './git/runner';
 
@@ -400,6 +402,78 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     return directory;
   }
 
+  /**
+   * The one folder a workspace-scoped item operation may touch (WP-03, D5): a
+   * folder this workspace lists and this caller can reach.
+   *
+   * `folder` names it as the file does — the path string it stores, or the label
+   * it gives — or by the absolute path the read model returns. A path that is
+   * not exactly one of those folders (a subdirectory of one, say) is
+   * `FOLDER_MISSING`: an item operation is confined to a workspace folder, not
+   * to whatever a caller can spell inside it.
+   */
+  private workspaceFolderRoot(filePath: string, folder: string, roots: string[]): string {
+    const requested = typeof folder === 'string' ? folder.trim() : '';
+    if (requested.length === 0) {
+      throw new WorkspaceError('INVALID_PATH', 'A workspace folder is required');
+    }
+    if (hasTraversal(requested)) {
+      throw new WorkspaceError('INVALID_PATH', `Path traversal ('..') is not allowed: ${requested}`);
+    }
+
+    const workspaceDir = path.dirname(filePath);
+    const { entries } = parseWorkspaceFile(fs.readFileSync(filePath, 'utf8'));
+    const listed = entries
+      .map((entry) => ({
+        entry,
+        resolved: canonicaliseExistingPrefix(resolveFolderPath(workspaceDir, entry.path)),
+      }))
+      .filter((item) =>
+        roots.some((root) => isInsideOrEqual(item.resolved, canonicaliseExistingPrefix(root))),
+      );
+
+    const named = listed.find(({ entry }) => {
+      const label = typeof entry.name === 'string' ? entry.name.trim() : '';
+      return entry.path === requested || (label.length > 0 && label === requested);
+    });
+
+    // Not named: it may still be one of the folders spelled as an absolute path.
+    // `resolveScopedPath` confines it to the folders the workspace lists, and it
+    // is accepted only when it lands on one of them.
+    const resolved = named
+      ? named.resolved
+      : resolveScopedPath(requested, { roots: listed.map((item) => item.resolved), baseDir: workspaceDir });
+
+    if (!named && !listed.some((item) => item.resolved === resolved)) {
+      throw new WorkspaceError('FOLDER_MISSING', `${requested} is not a folder of this workspace`, resolved);
+    }
+    if (!isDirectory(resolved)) {
+      throw new WorkspaceError('FOLDER_MISSING', `${requested} is not a folder on disk`, resolved);
+    }
+    return resolved;
+  }
+
+  /**
+   * Run one item operation and return the workspace as it is now.
+   *
+   * The workspace file is deliberately not written by any of these: adding or
+   * removing a folder is metadata (D5), and editing what is inside a folder is
+   * not the workspace file's business. What the caller gets back is the same
+   * `ReactoryWorkspace` view every other mutation returns.
+   */
+  private itemOperation(
+    workspace: string,
+    folder: string,
+    run: (folderRoot: string) => unknown,
+  ): IWorkspaceView {
+    const userId = this.userId();
+    const roots = this.scopeRoots(userId);
+    const filePath = this.workspaceFile(workspace, userId, roots);
+    const folderRoot = this.workspaceFolderRoot(filePath, folder, roots);
+    run(folderRoot);
+    return this.viewOf(filePath, fs.readFileSync(filePath, 'utf8'), roots);
+  }
+
   /** The folder the create dialog should suggest. */
   defaultRoot(): IWorkspaceRootView {
     const userId = this.userId();
@@ -583,6 +657,68 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     const name = deriveWorkspaceName(filePath);
     fs.unlinkSync(filePath);
     return { __typename: 'ReactoryWorkspaceDeleteSuccess', path: filePath, name };
+  }
+
+  /* ------------------------------------------------------------- item CRUD */
+
+  /*
+   * WP-03 (decision D5): what is *inside* a workspace folder. Removing a folder
+   * from a workspace is metadata only, so deleting on disk is these four, and
+   * they are confined to one folder the workspace lists (see
+   * `workspaceItem.ts`). The legacy `ReactoryCreateFolder`,
+   * `ReactoryDeleteFolder` and `ReactoryMoveItem` resolvers are not used here
+   * and are not fixed by this feature: they hard-code a folder under
+   * APP_DATA_ROOT and bypass `pathScope`, so nothing may route through them.
+   */
+
+  /**
+   * Create a folder inside one of the workspace's folders.
+   *
+   * `folder` is the workspace folder, `path` the folder to create the new one
+   * in (absolute, or relative to `folder` — `.` and a blank path both mean the
+   * workspace folder itself), `name` its leaf name.
+   */
+  createFolder(workspace: string, folder: string, path: string, name: string): IWorkspaceView {
+    return this.itemOperation(workspace, folder, (folderRoot) => items.createFolder(folderRoot, path, name));
+  }
+
+  /**
+   * Create a file inside one of the workspace's folders. `content` is written
+   * as it stands; left out, the file is created empty. An existing file is
+   * never overwritten.
+   */
+  createFile(
+    workspace: string,
+    folder: string,
+    path: string,
+    name: string,
+    content?: string | null,
+  ): IWorkspaceView {
+    return this.itemOperation(workspace, folder, (folderRoot) =>
+      items.createFile(folderRoot, path, name, content),
+    );
+  }
+
+  /**
+   * Rename a file or folder inside one of the workspace's folders, in the
+   * folder it already sits in. `path` is the item to rename, `name` its new
+   * leaf name. A symlink is never renamed.
+   */
+  renameItem(workspace: string, folder: string, path: string, name: string): IWorkspaceView {
+    return this.itemOperation(workspace, folder, (folderRoot) => items.renameItem(folderRoot, path, name));
+  }
+
+  /**
+   * Delete a file or folder inside one of the workspace's folders.
+   *
+   * A folder that still holds something is refused with `DIRECTORY_NOT_EMPTY`
+   * unless `recursive` is true. Nothing is removed when it is refused, and a
+   * symlink is unlinked rather than followed. A workspace folder itself is not
+   * deleted here: that is `ReactoryRemoveWorkspaceFolder` (metadata only) and a
+   * deliberate action outside the workspace.
+   */
+  deleteItem(workspace: string, folder: string, path: string, recursive?: boolean | null): IWorkspaceView {
+    return this.itemOperation(workspace, folder, (folderRoot) => items.deleteItem(folderRoot, path, recursive));
   }
 }
 
