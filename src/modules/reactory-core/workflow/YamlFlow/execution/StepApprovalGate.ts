@@ -150,17 +150,18 @@ export async function gateStepApproval(args: {
     return { kind: 'run', request, approverContext };
   };
 
-  const latest = await service.store.latestForExecution(instanceId, executionId);
+  let latest = await service.store.latestForExecution(instanceId, executionId);
+  if (latest && latest.status === 'pending' && latest.expiresAt.getTime() <= service.now().getTime()) {
+    // Overdue: expire it here as the sweep would. Another server may have
+    // answered, or expired it, first; one conditional write decided which.
+    // Act on whatever state won, exactly as on any other wake.
+    await service.expire(latest);
+    latest = (await service.store.getById(latest.id)) ?? latest;
+  }
   if (latest) {
     switch (latest.status) {
-      case 'pending': {
-        if (latest.expiresAt.getTime() <= service.now().getTime()) {
-          await service.expire(latest);
-          const after = await service.store.getById(latest.id);
-          if (after && after.status !== 'pending') return { kind: 'end', reason: endReasonOf(after) };
-        }
+      case 'pending':
         return { kind: 'wait', request: latest };
-      }
       case 'rejected':
       case 'expired':
       case 'closed':

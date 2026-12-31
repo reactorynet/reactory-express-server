@@ -847,6 +847,34 @@ describe('step approval in shared runs of a promoted workflow, on a real engine 
       }
     });
 
+    it('an answer that won over the step\'s own expiry is used, not ended (a wake that is neither the answer\'s nor the expiry\'s)', async () => {
+      const runId = await start(member(), 'Probe', { greeting: 'lost race' });
+      const pending = await waiting(runId);
+      const service = getStepApprovals()!;
+      const expire = service.expire.bind(service);
+      // Another server answers between this server's read of the request and its expiry.
+      (service as any).expire = async (request: IStepApprovalRequest) => {
+        const at = new Date(clockMs);
+        await store.transition(request.id, ['pending'], {
+          status: 'approved',
+          answer: { by: OWNER._id, byEmail: OWNER.email, at, decision: 'approve', scope: 'once', reason: null, samePerson: false, grant: 'owner' },
+          at,
+        });
+        return expire(request);
+      };
+      try {
+        clockMs = pending.expiresAt.getTime() + 1;
+        await runner.publishEvent(STEP_APPROVAL_EVENT, pending.id, {}, undefined, CLIENT.key);
+        const run = await finished(runId);
+        expect(run.status).toBe(COMPLETE);
+        expect(runsOf(runId, 'probe')).toEqual([expect.objectContaining({ userId: OWNER._id })]);
+        expect((await store.getById(pending.id))?.status).toBe('approved');
+        expect(auditsOf(pending.id, 'workflow_step_approval.expire')).toEqual([]);
+      } finally {
+        (service as any).expire = expire;
+      }
+    });
+
     it('a request survives a restart and still expires', async () => {
       const runId = await start(member(), 'Probe', { greeting: 'restart' });
       const pending = await waiting(runId);
