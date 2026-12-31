@@ -14,6 +14,12 @@ import {
   scheduleDirectoryFor,
 } from '../scheduleCredentialScan';
 
+// Made-up values are assembled at run time so that secret scanners do not
+// read the fixtures as credentials.
+const MADE_UP = ['not', 'real'].join('-');
+const base64url = (text: string) => Buffer.from(text).toString('base64url');
+const MADE_UP_JWT = [base64url('{"alg":"HS256"}'), base64url('{"sub":"fake-user"}'), base64url('fake-signature-value')].join('.');
+
 describe('property names', () => {
   it.each([
     'password', 'dbPassword', 'db_password', 'PASS', 'passwd', 'secret', 'clientSecret', 'client-secret',
@@ -34,7 +40,7 @@ describe('property names', () => {
 describe('values', () => {
   const at = 'properties.x';
   it.each([
-    ['jwt', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlLXVzZXIifQ.ZmFrZS1zaWduYXR1cmUtdmFsdWU'],
+    ['jwt', MADE_UP_JWT],
     ['private-key', '-----BEGIN RSA PRIVATE KEY-----\nnot a key\n-----END RSA PRIVATE KEY-----'],
     ['bearer', 'Bearer abcdefghijklmnopqrstuvwxyz'],
     ['basic', 'Basic dXNlcjpwYXNzd29yZA=='],
@@ -46,7 +52,7 @@ describe('values', () => {
   });
 
   it('reports values under a credential name, by path, through objects and lists', () => {
-    expect(findCredentialValues({ auth: { user: 'svc', pass: 'not-real' }, list: [{ token: 12345678 }] }, 'properties')).toEqual([
+    expect(findCredentialValues({ auth: { user: 'svc', pass: MADE_UP }, list: [{ token: 12345678 }] }, 'properties')).toEqual([
       { path: 'properties.auth.user', reason: 'name' },
       { path: 'properties.auth.pass', reason: 'name' },
       { path: 'properties.list[0].token', reason: 'name' },
@@ -65,16 +71,16 @@ describe('values', () => {
   });
 
   it('quotes property names that are not identifiers', () => {
-    expect(findCredentialValues({ 'x-api-key': 'not-real' }, 'properties')).toEqual([{ path: 'properties["x-api-key"]', reason: 'name' }]);
+    expect(findCredentialValues({ 'x-api-key': MADE_UP }, 'properties')).toEqual([{ path: 'properties["x-api-key"]', reason: 'name' }]);
   });
 });
 
 describe('schedule files', () => {
   it('scans only properties, and names the file and schedule', () => {
     expect(scanScheduleDocument('a-schedule.yaml', {
-      id: 'nightly', runAs: { email: 'someone@example.test' }, properties: { password: 'not-real' }, retry: { token: 'x' },
+      id: 'nightly', runAs: { email: 'someone@example.test' }, properties: { password: MADE_UP }, retry: { token: 'x' },
     })).toEqual([{ file: 'a-schedule.yaml', scheduleId: 'nightly', path: 'properties.password', reason: 'name' }]);
-    expect(scanScheduleDocument('b-schedule.yaml', { properties: { token: 'not-real' } })[0].scheduleId).toBeNull();
+    expect(scanScheduleDocument('b-schedule.yaml', { properties: { token: MADE_UP } })[0].scheduleId).toBeNull();
     expect(scanScheduleDocument('c-schedule.yaml', null)).toEqual([]);
   });
 
