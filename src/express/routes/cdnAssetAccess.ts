@@ -199,6 +199,22 @@ export async function authorizeCdnAssetRequest(
   // path, so whoever presents it is entitled to that path — which is the whole
   // point, because `<img src>` and `<a download>` cannot send a bearer header.
   // (`payload.u` records who it was minted for, for audit only.)
+  //
+  // CodeQL js/user-controlled-bypass (alert 669) is a FALSE POSITIVE here.
+  // `input.token` is a capability and its presence grants nothing — it only
+  // gates an ATTEMPT to verify. The grant is the nested `verification.valid`.
+  // That value is computed by verifyCdnAssetToken() in cdnAssetToken.ts:
+  // HMAC-SHA256 over the token body with a server-held key
+  // (CDN_ASSET_TOKEN_SECRET || SECRET_SAUCE), compared with
+  // crypto.timingSafeEqual after a length check, refused when expired, and
+  // bound to decision.relativePath — the signed payload's path must equal the
+  // requested one. When no key is configured it fails closed (invalid, and
+  // issueCdnAssetToken throws rather than signing with a public constant).
+  // The permission therefore rests on server-controlled secret material, which
+  // is the signed-value mitigation this rule's own guidance prescribes; the
+  // query cannot follow the validity boolean across the module boundary.
+  //
+  // codeql[js/user-controlled-bypass]
   if (input.token) {
     const verification = verifyCdnAssetToken(input.token, decision.relativePath);
     if (verification.valid) return { allowed: true, grant: 'token' };
