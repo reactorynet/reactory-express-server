@@ -1,4 +1,5 @@
 import UserModel from '../../models/User';
+import ReactorUserSecretModel from '../../models/ReactorUserSecret';
 import ReactorySupportTicketModel from '../../models/ReactorySupportTicket';
 import CommentModel from '../../models/Comment';
 import TeamModel from '../../models/Team';
@@ -6,6 +7,7 @@ import {
   AUTHENTICATION_PROPS_ALLOWED_KEYS,
   redactAuthenticationProps,
   redactSession,
+  redactUserSecret,
   redactUserCredentials,
 } from '../userCredentialRedaction';
 
@@ -130,5 +132,57 @@ describe('redaction helpers', () => {
   it('redactUserCredentials tolerates partial and empty users', () => {
     expect(redactUserCredentials({ firstName: 'x' })).toEqual({ firstName: 'x' });
     expect(redactUserCredentials(null as any)).toBeNull();
+  });
+});
+
+/**
+ * WP-05 - a wallet secret (ReactorUserSecret) carries `ciphertext`, the `enc:`
+ * envelope. Serialising one must never emit that field: the type's `toJSON`
+ * transform puts it through `redactUserSecret`.
+ */
+const LIVE_SECRET_CIPHERTEXT = 'enc:FAKE-IV-MARKER:FAKE-TAG-MARKER:FAKE-CIPHER-MARKER';
+
+const makeWalletSecret = () => new ReactorUserSecretModel({
+  user: 'user-1',
+  key: 'github-pat',
+  label: 'GitHub PAT (work)',
+  kind: 'PAT',
+  host: 'github.com',
+  ciphertext: LIVE_SECRET_CIPHERTEXT,
+} as any);
+
+describe('ReactorUserSecret toJSON redaction (real Mongoose)', () => {
+  it('drops the ciphertext when a wallet secret is serialised', () => {
+    const secret: any = makeWalletSecret();
+    const json = JSON.parse(JSON.stringify(secret));
+
+    expect(json).not.toHaveProperty('ciphertext');
+    expect(JSON.stringify(json)).not.toContain(LIVE_SECRET_CIPHERTEXT);
+    expect(JSON.stringify(json)).not.toContain('FAKE-CIPHER-MARKER');
+    // The metadata the owner is allowed to see is still there.
+    expect(json).toMatchObject({ key: 'github-pat', label: 'GitHub PAT (work)', kind: 'PAT', host: 'github.com' });
+  });
+
+  it('leaves the live document readable: the service needs the ciphertext to decrypt', () => {
+    const secret: any = makeWalletSecret();
+    JSON.stringify(secret);
+
+    expect(secret.ciphertext).toBe(LIVE_SECRET_CIPHERTEXT);
+    expect(secret.toObject().ciphertext).toBe(LIVE_SECRET_CIPHERTEXT);
+  });
+
+  it('drops the ciphertext when a list of wallet secrets is serialised', () => {
+    const json = JSON.stringify([makeWalletSecret(), makeWalletSecret()]);
+
+    expect(json).not.toContain(LIVE_SECRET_CIPHERTEXT);
+    expect(JSON.parse(json)[0]).not.toHaveProperty('ciphertext');
+  });
+
+  it('redactUserSecret keeps the metadata and drops only the ciphertext', () => {
+    const plain: Record<string, any> = { key: 'k', label: 'l', kind: 'OTHER', host: null, ciphertext: LIVE_SECRET_CIPHERTEXT };
+
+    expect(redactUserSecret({ ...plain })).toEqual({ key: 'k', label: 'l', kind: 'OTHER', host: null });
+    expect(plain.ciphertext).toBe(LIVE_SECRET_CIPHERTEXT);
+    expect(redactUserSecret(null as any)).toBeNull();
   });
 });

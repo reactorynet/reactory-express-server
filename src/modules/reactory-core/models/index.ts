@@ -44,6 +44,7 @@ import ReactoryFeatureFlag from "./ReactoryFeatureFlag";
 import ReactoryModelMeta from "./ReactoryModelMeta";
 import ReactoryFileImportPackage from "./ReactoryFileImportPackage";
 import ReactoryFormSubmission from "./ReactoryFormSubmission";
+import ReactorUserSecret from "./ReactorUserSecret";
 import ReactoryResource from "./ReactoryResource";
 import ReactorySupportTicket from "./ReactorySupportTicket";
 import ReactoryTranslation from "./ReactoryTranslation";
@@ -133,6 +134,7 @@ export type CoreModelTypes =
   | typeof Project
   | typeof ProjectBoard
   | typeof ReactoryArtifact
+  | typeof ReactorUserSecret
   | typeof ReactoryClient
   | typeof ReactoryFeatureFlag
   | typeof ReactoryResource
@@ -188,6 +190,7 @@ export { default as PersonalDemographic } from './PersonalDemographic';
 export { default as Project } from './Project';
 export { default as ProjectBoard } from './ProjectBoard';
 export { default as ReactoryArtifact } from './ReactoryArtifact';
+export { default as ReactorUserSecret } from './ReactorUserSecret';
 export { default as ReactoryClient } from './ReactoryClient';
 export { default as ReactoryFeatureFlag } from './ReactoryFeatureFlag';
 export { ReactoryFeatureFlagValueSchema } from './ReactoryFeatureFlag';
@@ -932,6 +935,20 @@ export const ModelDefinitions: Reactory.IReactoryComponentDefinition<CoreModelTy
       description: "Provides a calendar service trigger model for the server",
       stem: "reactory-calendar-service-trigger",
       tags: ["reactory-calendar-service-trigger", "reactory", "system"],
+    },
+    {
+      nameSpace: "core",
+      name: "ReactorUserSecret",
+      version: "1.0.0",
+      component: ReactorUserSecret,
+      domain: "model",
+      overwrite: true,
+      roles: [],
+      features: [],
+      description:
+        "Stores a user's named credentials encrypted; a read path returns metadata only",
+      stem: "reactor-user-secret",
+      tags: ["secret", "credential", "wallet", "system"],
     },
   ];
 
