@@ -129,23 +129,6 @@ Displays configuration details and dependencies.
 
 ---
 
-### 8. core.WorkflowManager@1.0.0
-
-Workflow operation module (non-visual component).
-
-**Methods:**
-- `toggleWorkflow` - Activate/deactivate workflow
-- `executeWorkflow` - Start workflow execution
-- `viewInstances` - Navigate to filtered instances
-
-**Usage:**
-```typescript
-const manager = reactory.getComponent('core.WorkflowManager@1.0.0');
-await manager.toggleWorkflow({ workflow });
-```
-
----
-
 ## Integration
 
 ### In WorkflowRegistryManagement Form
@@ -391,7 +374,6 @@ Workflow/
 │   ├── core.WorkflowSchedule.tsx             # Schedule tab
 │   ├── core.WorkflowLaunch.tsx               # Launch tab
 │   ├── core.WorkflowConfiguration.tsx        # Configuration tab
-│   └── core.WorkflowManager.ts               # Operations module
 └── WorkflowRegistryManagement/
     └── modules/
         └── index.ts                          # Module registration

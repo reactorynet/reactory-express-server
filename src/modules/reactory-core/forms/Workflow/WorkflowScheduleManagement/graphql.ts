@@ -6,7 +6,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     // and edited in the Schedule tab of a workflow's details, which sends
     // createWorkflowSchedule and updateWorkflowSchedule.
     deleteSchedule: {
-      name: 'DeleteWorkflowSchedule',
+      name: 'deleteWorkflowSchedule',
       text: `mutation DeleteWorkflowSchedule($scheduleId: String!) {
         deleteWorkflowSchedule(scheduleId: $scheduleId) {
           success
@@ -23,7 +23,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
 
     startSchedule: {
-      name: 'StartSchedule',
+      name: 'startSchedule',
       text: `mutation StartSchedule($scheduleId: String!) {
         startSchedule(scheduleId: $scheduleId) {
           success
@@ -40,7 +40,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
 
     stopSchedule: {
-      name: 'StopSchedule',
+      name: 'stopSchedule',
       text: `mutation StopSchedule($scheduleId: String!) {
         stopSchedule(scheduleId: $scheduleId) {
           success
@@ -59,7 +59,8 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
   
   queries: {
     workflowSchedules: {
-      name: 'WorkflowSchedules',
+      // The grid reads the result under this name: the root field.
+      name: 'workflowSchedules',
       text: `query WorkflowSchedules($filter: WorkflowFilterInput, $pagination: PaginationInput) {
         workflowSchedules(filter: $filter, pagination: $pagination) {
           schedules {
@@ -96,15 +97,15 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
       }`,
       resultType: 'object',
       resultMap: {
-        'paging.page': 'pagination.page',
-        'paging.total': 'pagination.total',
-        'paging.pageSize': 'pagination.limit',
-        'schedules': 'schedules'
+        'pagination.page': 'paging.page',
+        'pagination.total': 'paging.total',
+        'pagination.limit': 'paging.pageSize',
+        'schedules': 'data'
       }
     },
 
     workflowSchedule: {
-      name: 'WorkflowSchedule',
+      name: 'workflowSchedule',
       text: `query WorkflowSchedule($id: String!) {
         workflowSchedule(id: $id) {
           id
@@ -131,7 +132,8 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
           isRunning
         }
       }`,
-      resultType: 'object',
+      // workflowSchedule(id) answers a list.
+      resultType: 'array',
       variables: {
         'scheduleId': 'id'
       }

@@ -18,7 +18,6 @@ Created a comprehensive details panel system for the Workflow Registry Managemen
 6. **core.WorkflowConfiguration@1.0.0** - Configuration and dependencies display
 
 ### Support Modules
-- **core.WorkflowManager@1.0.0** - Operations module for toggle, execute, view
 - **types.ts** - TypeScript interfaces for all components
 
 ## File Structure
@@ -35,7 +34,6 @@ Workflow/
 │   ├── core.WorkflowSchedule.tsx             # 180+ lines
 │   ├── core.WorkflowLaunch.tsx               # 280+ lines
 │   ├── core.WorkflowConfiguration.tsx        # 300+ lines
-│   └── core.WorkflowManager.ts               # 120+ lines
 └── WorkflowRegistryManagement/
     ├── index.ts                              # Updated with modules
     ├── schema.ts                             # Updated with nameSpace
@@ -313,7 +311,7 @@ Created comprehensive README.md with:
 6. `Widgets/core.WorkflowSchedule.tsx`
 7. `Widgets/core.WorkflowLaunch.tsx`
 8. `Widgets/core.WorkflowConfiguration.tsx`
-9. `Widgets/core.WorkflowManager.ts`
+9. `Widgets/core.WorkflowManager.ts` (since removed: the server has no activate or deactivate operation, and starting a workflow goes through the Launch tab)
 10. `Widgets/README.md`
 11. `WorkflowRegistryManagement/modules/index.ts`
 

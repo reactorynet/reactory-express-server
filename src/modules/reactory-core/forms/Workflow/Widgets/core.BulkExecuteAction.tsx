@@ -21,8 +21,13 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
   // The registry row says what the caller may do; a workflow they may not
   // start is skipped rather than sent.
   const mayExecute = (workflow: any) => !Array.isArray(workflow.myPermissions) || workflow.myPermissions.includes('EXECUTE');
+  const idOf = (workflow: any) => `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
   const startable = selectedWorkflows.filter(mayExecute);
   const skipped = selectedWorkflows.filter((workflow) => !mayExecute(workflow));
+  // Workflows this dialog has already started. A second press after a partial
+  // failure retries only the ones that failed, so nothing starts twice.
+  const [started, setStarted] = React.useState([] as string[]);
+  const pending = startable.filter((workflow) => !started.includes(idOf(workflow)));
 
   const handleConfirm = async () => {
     setProcessing(true);
@@ -30,8 +35,8 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
 
     try {
       const results = await Promise.allSettled(
-        startable.map(async (workflow) => {
-          const workflowId = `${workflow.nameSpace}.${workflow.name}@${workflow.version}`;
+        pending.map(async (workflow) => {
+          const workflowId = idOf(workflow);
           const result = await reactory.graphqlMutation(`
             mutation StartWorkflow($workflowId: String!, $input: WorkflowExecutionInput) {
               startWorkflow(workflowId: $workflowId, input: $input) {
@@ -58,7 +63,11 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
         })
       );
 
-      const succeeded = results.filter(r => r.status === 'fulfilled').length;
+      const startedNow = results
+        .filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled')
+        .map((r) => idOf(r.value.workflow));
+      setStarted((previous: string[]) => [...previous, ...startedNow]);
+      const succeeded = startedNow.length;
       const failures = results
         .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
         .map((r) => r.reason?.message || 'Failed to start');
@@ -66,7 +75,7 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
       if (succeeded > 0) {
         reactory.createNotification(
           `Started ${succeeded} workflow${succeeded > 1 ? 's' : ''}${failures.length > 0 ? `, ${failures.length} failed` : ''}`,
-          { type: succeeded === selectedWorkflows.length ? 'success' : 'warning' }
+          { type: failures.length === 0 && skipped.length === 0 ? 'success' : 'warning' }
         );
       }
       if (failures.length > 0) {
@@ -94,7 +103,9 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
       <DialogContent>
         {error && <Alert severity="error" sx={{ mb: 2, whiteSpace: 'pre-line' }}>{error}</Alert>}
         <Typography variant="body1" sx={{ mb: 2 }}>
-          Execute the following {startable.length} workflow{startable.length !== 1 ? 's' : ''}:
+          {started.length > 0
+            ? `Started ${started.length}. Retry the ${pending.length} that failed:`
+            : `Execute the following ${pending.length} workflow${pending.length !== 1 ? 's' : ''}:`}
         </Typography>
         {skipped.length > 0 && (
           <Alert severity="warning" sx={{ mb: 2 }}>
@@ -102,7 +113,7 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
           </Alert>
         )}
         <List dense sx={{ maxHeight: 300, overflow: 'auto', bgcolor: '#f5f5f5', borderRadius: 1 }}>
-          {startable.map((workflow, index) => (
+          {pending.map((workflow, index) => (
             <ListItem key={index}>
               <ListItemText
                 primary={`${workflow.nameSpace}.${workflow.name}@${workflow.version}`}
@@ -129,10 +140,10 @@ const BulkExecuteAction = (props: BulkExecuteActionProps) => {
           onClick={handleConfirm}
           variant="contained"
           color="primary"
-          disabled={processing || startable.length === 0}
+          disabled={processing || pending.length === 0}
           startIcon={processing ? <CircularProgress size={20} /> : <Icon>play_arrow</Icon>}
         >
-          {processing ? 'Starting...' : 'Execute'}
+          {processing ? 'Starting...' : started.length > 0 ? 'Retry failed' : 'Execute'}
         </Button>
       </DialogActions>
     </Dialog>

@@ -1,5 +1,7 @@
 # CardWidget Conversion Summary - Operations Dashboard
 
+> **Current state.** The alert acknowledge and dismiss actions shown below were removed: the server has no such operation. The dashboard reads `workflowMetrics` as its form query.
+
 ## Overview
 Converted the Operations Dashboard uiSchema from using custom widgets (`MetricsCard`, `ActivityFeed`, `AlertsList`) to the generic `CardWidget` implementation for consistency with the System Dashboard and improved maintainability.
 

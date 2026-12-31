@@ -82,7 +82,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
 
     workflowDetails: {
-      name: 'WorkflowDetails',
+      name: 'workflow',
       text: `query WorkflowDetails($nameSpace: String!, $name: String!) {
         workflow(nameSpace: $nameSpace, name: $name) {
           name

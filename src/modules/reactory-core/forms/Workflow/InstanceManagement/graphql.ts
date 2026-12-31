@@ -3,7 +3,8 @@ import Reactory from '@reactorynet/reactory-core';
 const graphql: Reactory.Forms.IFormGraphDefinition = {
   queries: {
     workflowInstances: {
-      name: 'WorkflowInstances',
+      // The grid reads the result under this name: the root field.
+      name: 'workflowInstances',
       text: `query WorkflowInstances($filter: InstanceFilterInput, $pagination: PaginationInput) {
         workflowInstances(filter: $filter, pagination: $pagination) {
           instances {
@@ -46,15 +47,15 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
       }`,
       resultType: 'object',
       resultMap: {
-        'paging.page': 'pagination.page',
-        'paging.total': 'pagination.total',
-        'paging.pageSize': 'pagination.limit',
-        'instances': 'instances'
+        'pagination.page': 'paging.page',
+        'pagination.total': 'paging.total',
+        'pagination.limit': 'paging.pageSize',
+        'instances': 'data'
       }
     },
     
     workflowInstance: {
-      name: 'WorkflowInstance',
+      name: 'workflowInstance',
       text: `query WorkflowInstance($id: String!) {
         workflowInstance(id: $id) {
           id
@@ -98,7 +99,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
   
   mutation: {
     pauseWorkflowInstance: {
-      name: 'PauseWorkflowInstance',
+      name: 'pauseWorkflowInstance',
       text: `mutation PauseWorkflowInstance($instanceId: String!) {
         pauseWorkflowInstance(instanceId: $instanceId) {
           success
@@ -117,7 +118,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
     
     resumeWorkflowInstance: {
-      name: 'ResumeWorkflowInstance',
+      name: 'resumeWorkflowInstance',
       text: `mutation ResumeWorkflowInstance($instanceId: String!) {
         resumeWorkflowInstance(instanceId: $instanceId) {
           success
@@ -136,7 +137,7 @@ const graphql: Reactory.Forms.IFormGraphDefinition = {
     },
     
     cancelWorkflowInstance: {
-      name: 'CancelWorkflowInstance',
+      name: 'cancelWorkflowInstance',
       text: `mutation CancelWorkflowInstance($instanceId: String!) {
         cancelWorkflowInstance(instanceId: $instanceId) {
           success

@@ -1,5 +1,7 @@
 # CardWidget Conversion Summary
 
+> **Current state.** The pause, resume and reload controls shown below were removed: the server has no such operations. The System Controls card says so.
+
 ## Overview
 Converted the Workflow System Dashboard uiSchema from using custom card widgets to the generic `CardWidget` implementation for consistency and maintainability.
 

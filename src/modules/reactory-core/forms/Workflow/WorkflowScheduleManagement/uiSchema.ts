@@ -336,9 +336,9 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
   },
   
   resultMap: {
-    'paging.page': 'pagination.page',
-    'paging.total': 'pagination.total',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.total': 'paging.total',
+    'pagination.limit': 'paging.pageSize',
     'schedules': 'data'
   },
   
@@ -382,15 +382,15 @@ const ListUIOptions: Reactory.Client.Components.IMaterialListWidgetOptions = {
   query: 'workflowSchedules',
   options: {},
   resultMap: {
-    'paging.page': 'pagination.page',
-    'paging.total': 'pagination.total',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.total': 'paging.total',
+    'pagination.limit': 'paging.pageSize',
     'schedules': 'data'
   },
   variables: {
     'search': 'filter.searchString',
-    'paging.page': 'pagination.page',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.limit': 'paging.pageSize',
   },
   title: 'Workflow Schedules',
   titleClass: 'title',

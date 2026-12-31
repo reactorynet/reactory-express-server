@@ -81,9 +81,45 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
     }
   };
 
+  // What the server answered: its refusal, or the run and the version that ran.
+  const outcome = (
+    <>
+      {error && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {error}
+        </Alert>
+      )}
+
+      {result && (
+        <Alert severity="success" sx={{ mb: 2 }}>
+          <Typography variant="subtitle2">Workflow Started</Typography>
+          <Typography variant="caption" sx={{
+            display: "block"
+          }}>
+            Instance ID: {result.id}
+          </Typography>
+          <Typography variant="caption" sx={{
+            display: "block"
+          }}>
+            Status: {result.status}
+          </Typography>
+          <Typography variant="caption" sx={{
+            display: "block"
+          }}>
+            Version: {result.version || workflow.version}
+          </Typography>
+        </Alert>
+      )}
+    </>
+  );
+
   if(InputForm) {
     return (
       <Box sx={{ p: 3 }}>
+        <Typography variant="caption" color="text.secondary" sx={{ mb: 1, display: 'block' }}>
+          {workflow.nameSpace}.{workflow.name}@{workflow.version}: runs version {workflow.version}
+        </Typography>
+        {outcome}
         <InputForm reactory={reactory} workflow={workflow} onSubmit={(formData: any) =>{          
           executeWorkflow(JSON.stringify(formData));
         }} />
@@ -144,32 +180,7 @@ const WorkflowLaunch = (props: WorkflowLaunchProps) => {
           </Typography>
         </Box>
 
-        {error && (
-          <Alert severity="error" sx={{ mb: 2 }}>
-            {error}
-          </Alert>
-        )}
-
-        {result && (
-          <Alert severity="success" sx={{ mb: 2 }}>
-            <Typography variant="subtitle2">Workflow Started</Typography>
-            <Typography variant="caption" sx={{
-              display: "block"
-            }}>
-              Instance ID: {result.id}
-            </Typography>
-            <Typography variant="caption" sx={{
-              display: "block"
-            }}>
-              Status: {result.status}
-            </Typography>
-            <Typography variant="caption" sx={{
-              display: "block"
-            }}>
-              Version: {result.version || workflow.version}
-            </Typography>
-          </Alert>
-        )}
+        {outcome}
 
         <Box sx={{ display: 'flex', gap: 2 }}>
           <Button

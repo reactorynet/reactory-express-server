@@ -85,11 +85,3 @@ export interface WorkflowInstanceInspectorProps {
    */
   onClose?: () => void;
 }
-
-export interface WorkflowManagerProps {
-  reactory: Reactory.Client.IReactoryApi;
-}
-
-export interface WorkflowManagerModule {
-  executeWorkflow(args: { workflow: any; input?: any }): Promise<any>;
-}

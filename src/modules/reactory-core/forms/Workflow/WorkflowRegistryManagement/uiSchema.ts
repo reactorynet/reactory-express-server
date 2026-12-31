@@ -305,20 +305,8 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
     ],
 
     actions: [
-      {
-        key: "execute",
-        icon: "play_arrow",
-        title: "Execute Workflow",
-        tooltip: "Start a new instance of this workflow",
-        event: {
-          name: "executeWorkflow",
-          via: "component",
-          component: "core.WorkflowManager@1.0.0",
-          paramsMap: {
-            rowData: "workflow",
-          },
-        },
-      },
+      // No "Execute" row action: starting a workflow goes through the Launch
+      // tab of the details panel, which shows the version and asks for input.
       {
         key: "view",
         icon: "visibility",

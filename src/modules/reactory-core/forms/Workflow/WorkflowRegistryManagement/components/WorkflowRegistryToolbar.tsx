@@ -236,7 +236,8 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
       id: 'namespace',
       label: 'Namespace',
       field: 'nameSpace',
-      type: 'multi-select',
+      // One namespace: WorkflowFilterInput.nameSpace is a String.
+      type: 'select',
       options: [
         { label: 'Core', value: 'core' },
         { label: 'Reactory', value: 'reactory' },
@@ -309,7 +310,7 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
         const v = params.get(k);
         if (v === 'true') filterObj[k] = true;
         else if (v === 'false') filterObj[k] = false;
-        else if (v && v.includes(',')) filterObj[k] = v.split(',').map((s: string) => s.trim());
+        else if (v && v.includes(',') && k !== 'nameSpace') filterObj[k] = v.split(',').map((s: string) => s.trim());
         else if (v) filterObj[k] = v;
       }
     });
@@ -519,7 +520,8 @@ const WorkflowRegistryToolbar = (props: WorkflowRegistryToolbarProps) => {
           filterUpdates.isActive = filter.value;
           break;
         case 'nameSpace':
-          filterUpdates.nameSpace = Array.isArray(filter.value) ? filter.value : [filter.value];
+          // WorkflowFilterInput.nameSpace is a single String.
+          filterUpdates.nameSpace = Array.isArray(filter.value) ? filter.value[0] : filter.value;
           break;
         case 'tags':
           filterUpdates.tags = typeof filter.value === 'string'

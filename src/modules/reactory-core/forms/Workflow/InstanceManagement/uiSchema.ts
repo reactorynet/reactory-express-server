@@ -341,9 +341,9 @@ const MaterialTableUIOptions: Reactory.Client.Components.IMaterialTableWidgetOpt
   },
   
   resultMap: {
-    'paging.page': 'pagination.page',
-    'paging.total': 'pagination.total',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.total': 'paging.total',
+    'pagination.limit': 'paging.pageSize',
     'instances': 'data'
   },
   
@@ -390,15 +390,15 @@ const ListUIOptions: Reactory.Client.Components.IMaterialListWidgetOptions = {
   query: 'workflowInstances',
   options: {},
   resultMap: {
-    'paging.page': 'pagination.page',
-    'paging.total': 'pagination.total',
-    'paging.pageSize': 'pagination.limit',
+    'pagination.page': 'paging.page',
+    'pagination.total': 'paging.total',
+    'pagination.limit': 'paging.pageSize',
     'instances': 'data'
   },
   variables: {
-    'search': 'filter.searchString',
-    'paging.page': 'paging.page',
-    'paging.pageSize': 'paging.pageSize',
+    // InstanceFilterInput has no text search.
+    'paging.page': 'pagination.page',
+    'paging.pageSize': 'pagination.limit',
   },
   title: 'Workflow Instances',
   titleClass: 'title',

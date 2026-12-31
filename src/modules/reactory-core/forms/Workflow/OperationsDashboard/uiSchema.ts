@@ -30,8 +30,9 @@ const uiSchema: any = {
       }
     },
     {
-      recentActivity: { xs: 12, sm: 12, md: 6, lg: 6, xl: 6 },
-      alerts: { xs: 12, sm: 12, md: 6, lg: 6, xl: 6 },
+      // No recent activity: its source, the audit log, is for ADMIN and
+      // WORKFLOW_ADMIN only, and this page is offered to operators too.
+      alerts: { xs: 12, sm: 12, md: 12, lg: 12, xl: 12 },
       sx: {
         border: "none",
         padding: 8,
@@ -246,65 +247,52 @@ const uiSchema: any = {
   topWorkflows: {
     'ui:widget': 'MaterialTableWidget',
     'ui:options': {
-      title: 'Top Performing Workflows',
+      title: 'Workflows',
       columns: [
-        { 
-          title: 'Workflow', 
-          field: 'workflowName',
+        {
+          title: 'Workflow',
+          field: 'name',
           component: 'core.LabelComponent@1.0.0',
           props: {
             uiSchema: {
               'ui:options': {
                 variant: 'subtitle2',
-                format: '${rowData.namespace}.${rowData.workflowName}'
+                format: '${rowData.nameSpace}.${rowData.name}@${rowData.version}'
               }
             }
           }
         },
-        { 
+        {
           title: 'Executions',
-          field: 'executions',
+          field: 'statistics.totalExecutions',
           component: 'core.LabelComponent@1.0.0',
           props: {
             uiSchema: {
               'ui:options': {
                 variant: 'body2',
-                format: '${rowData.executions.toLocaleString()}'
+                format: '${rowData.statistics ? rowData.statistics.totalExecutions : 0}'
               }
             }
           }
         },
-        { 
-          title: 'Success Rate', 
-          field: 'successRate',
-          component: 'workflow.SuccessRateBadge@1.0.0',
-          propsMap: {
-            'rowData.successRate': 'value'
-          }
-        },
-        { 
-          title: 'Avg Duration', 
-          field: 'avgDuration',
+        {
+          title: 'Failed',
+          field: 'statistics.failedExecutions',
           component: 'core.LabelComponent@1.0.0',
           props: {
             uiSchema: {
               'ui:options': {
                 variant: 'body2',
-                format: '${reactory.utils.moment.duration(rowData.avgDuration).humanize()}'
+                format: '${rowData.statistics ? rowData.statistics.failedExecutions : 0}'
               }
             }
           }
         }
       ],
       remoteData: true,
-      query: 'workflowMetrics',
+      query: 'topWorkflows',
       resultMap: {
-        'lifecycle': 'data.metrics.lifecycle',
-        'scheduler': 'data.metrics.scheduler',
-        'performance': 'data.metrics.performance',
-        'recentActivity': 'data.recentActivity',
-        'alerts': 'data.alerts',
-        'topWorkflows': 'data.topWorkflows'
+        'workflows': 'data'
       },
       pageSize: 5,
       showPaging: false,

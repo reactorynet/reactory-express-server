@@ -1,5 +1,7 @@
 # Workflow Grid Forms - Implementation Summary
 
+> **Current state.** Some operations listed below were never in the schema and are no longer sent: `activateWorkflow`, `deactivateWorkflow`, the bulk `pauseWorkflowInstances` / `resumeWorkflowInstances` / `cancelWorkflowInstances`, alert acknowledge and dismiss, and the system pause, resume and reload mutations. `__tests__/WorkflowFormsGraphql.test.ts` checks every document these forms send against the schema.
+
 ## Overview
 
 This document summarizes the high-quality Grid interface forms created for Workflow management, following the patterns established by the SupportTickets form.
