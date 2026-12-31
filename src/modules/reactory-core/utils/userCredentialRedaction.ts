@@ -1,18 +1,22 @@
 /**
- * Credential redaction for User records.
+ * Credential redaction for User records and wallet secrets.
  *
  * One definition of "what is secret on a user", shared by:
  *  - the User schema's `toJSON` transform, so `JSON.stringify` / `res.json()` of
  *    any hydrated user - including one populated into another record without a
  *    projection - never serialises a credential;
+ *  - the `ReactorUserSecret` schema's `toJSON` transform (WP-05), which drops
+ *    the `ciphertext` of a wallet entry;
  *  - the GraphQL `User.sessionInfo` and `UserAuthentication.props` resolvers.
  *
  * Only `toJSON` is transformed, not `toObject`: server code legitimately reads
  * `password`/`salt` from the live document (password verification, the reset
- * fingerprint in `routes/useraccount/UserAccount.ts`), and none of it goes
+ * fingerprint in `routes/useraccount/UserAccount.ts`) and the `ciphertext` of a
+ * wallet entry (to decrypt it for a git operation), and none of it goes
  * through JSON.
  *
- * This module must not import any model: `models/User.ts` imports it.
+ * This module must not import any model: `models/User.ts` and
+ * `models/ReactorUserSecret.ts` import it.
  */
 
 /**
@@ -58,6 +62,21 @@ export const redactAuthentication = (authentication: any): Record<string, any> =
   const plain = toPlain(authentication) || {};
   if ('props' in plain) plain.props = redactAuthenticationProps(plain.props);
   return plain;
+};
+
+/**
+ * A wallet secret without its credential: `ciphertext` is removed. Everything
+ * else on the record (`key`, `label`, `kind`, `host` and the timestamps) is
+ * metadata the owner may see.
+ *
+ * Shaped as a Mongoose `toJSON` transform body (`ret` in, `ret` out) so that
+ * serialising a `ReactorUserSecret` document - directly or populated into
+ * another record - can never emit the ciphertext.
+ */
+export const redactUserSecret = <T extends Record<string, any>>(secret: T): T => {
+  if (!secret || typeof secret !== 'object') return secret;
+  delete (secret as Record<string, any>).ciphertext;
+  return secret;
 };
 
 /**
