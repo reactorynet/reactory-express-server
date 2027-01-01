@@ -4,6 +4,7 @@ import path from 'path';
 import { ObjectId } from 'mongodb';
 import { ReactoryWorkspaceService, isUnderAppDataRoot, resolveWorkspaceRoot } from '../index';
 import { WorkspaceError, scanWorkspace } from '../workspaceFile';
+import { WORKSPACE_GIT_FLAG } from '../featureFlag';
 
 // Keep winston out of the temp tree these tests create and delete.
 jest.mock('@reactory/server-core/logging', () => ({
@@ -35,9 +36,12 @@ const rejection = (run: () => unknown): string => {
   return 'no-error';
 };
 
+/** WP-11 — the feature sits behind this flag, on for these tests (see featureFlag.ts). */
+const ENABLED = [{ feature: WORKSPACE_GIT_FLAG, enabled: true, value: true }];
+
 const makeContext = (roles: string[] = ['USER']): any => ({
   user: { _id: new ObjectId() },
-  partner: { _id: new ObjectId(), key: 'reactory' },
+  partner: { _id: new ObjectId(), key: 'reactory', featureFlags: ENABLED },
   hasRole: jest.fn((role: string) => roles.includes(role)),
   log: jest.fn(),
   info: jest.fn(),

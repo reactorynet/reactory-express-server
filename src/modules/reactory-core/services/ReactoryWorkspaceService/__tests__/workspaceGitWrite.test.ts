@@ -11,6 +11,7 @@ import {
 import { workspaceGit } from '../git/read';
 import { GitMutationLimiter } from '../git/rateLimit';
 import { USER_SECRET_SERVICE_ID } from '../git/credentials';
+import { WORKSPACE_GIT_FLAG } from '../featureFlag';
 
 // Keep winston out of the temp tree these tests create and delete.
 jest.mock('@reactory/server-core/logging', () => ({
@@ -131,7 +132,12 @@ describe('ReactoryWorkspaceService — git mutations (WP-07)', () => {
 
     context = {
       user: { _id: userId, email: 'ann@example.com' },
-      partner: { _id: partnerId, key: 'reactory' },
+      partner: {
+        _id: partnerId,
+        key: 'reactory',
+        // WP-11 — the whole feature sits behind this flag.
+        featureFlags: [{ feature: WORKSPACE_GIT_FLAG, enabled: true, value: true }],
+      },
       hasRole: jest.fn((role: string) => role === 'USER'),
       getService: jest.fn((id: string) => {
         if (id === AUDIT_SERVICE_ID) return audit;

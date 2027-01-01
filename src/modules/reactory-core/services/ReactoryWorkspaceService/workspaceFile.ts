@@ -50,7 +50,9 @@ export type WorkspaceErrorCode =
   | 'RATE_LIMITED'
   | 'BRANCH_CHECKED_OUT'
   | 'BRANCH_NOT_MERGED'
-  | 'NO_UPSTREAM';
+  | 'NO_UPSTREAM'
+  // WP-11 — the whole feature is behind the core.WorkspaceGit@1.0.0 flag.
+  | 'FEATURE_DISABLED';
 
 export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'WORKSPACE_NOT_FOUND',
@@ -79,6 +81,7 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'BRANCH_CHECKED_OUT',
   'BRANCH_NOT_MERGED',
   'NO_UPSTREAM',
+  'FEATURE_DISABLED',
 ];
 
 /** The one error type this feature throws. `code` is the contract. */

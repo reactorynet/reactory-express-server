@@ -186,6 +186,17 @@ The codes item CRUD inside a workspace folder (WP-03, D5) adds:
   create, the folder to create in is not there
 - `DIRECTORY_NOT_EMPTY` — a folder that still holds something, deleted without
   `recursive: true`. Nothing is removed
+
+The code the feature flag (WP-11) adds:
+
+- `FEATURE_DISABLED` — the tenant has not turned the feature on. Every write
+  here — the git mutations, the workspace CRUD mutations and the item CRUD
+  mutations — and the two git read queries refuse with this code unless the
+  tenant declares the feature flag `core.WorkspaceGit@1.0.0` with
+  `enabled: true, value: true`. `ReactoryWorkspace` still reads a workspace file
+  with the flag off; it reports no git state at all (`git: null` on the
+  workspace and on every folder), so the client draws no badge and offers no git
+  action. `ReactoryWorkspaceDefaultRoot` is unaffected.
 """
 type ReactoryWorkspaceError {
   code: String!
@@ -233,6 +244,10 @@ type Query {
 
   `refresh` is accepted for forward compatibility; the workspace file is read
   from disk on every call (git readings are cached for a few seconds).
+
+  With the `core.WorkspaceGit@1.0.0` feature flag off this still reads the file,
+  but no git command is run: `git` is null on the workspace and on every folder
+  (WP-11).
   """
   ReactoryWorkspace(workspace: String!, refresh: Boolean): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
 
@@ -247,12 +262,16 @@ type Query {
   the workspace's folders. This is the nested-repo badge (Q1): a workspace folder
   that is a plain directory containing repositories reports `NOT_A_GIT_REPO`,
   and each child that is a repository root reports its own state.
+
+  `FEATURE_DISABLED` while the `core.WorkspaceGit@1.0.0` feature flag is off.
   """
   ReactoryWorkspaceGitInfo(workspace: String!, path: String!): ReactoryWorkspaceGitInfoResult @auth(roles: ["USER", "ADMIN"])
 
   """
   The local and remote-tracking branches of the repository holding `folder`.
   `folder` is a folder the workspace lists, or a directory inside one.
+
+  `FEATURE_DISABLED` while the `core.WorkspaceGit@1.0.0` feature flag is off.
   """
   ReactoryWorkspaceGitBranches(workspace: String!, folder: String!): ReactoryGitBranchResult @auth(roles: ["USER", "ADMIN"])
 }
