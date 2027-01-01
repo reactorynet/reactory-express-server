@@ -52,6 +52,18 @@ export * from './featureFlag';
 
 export const WORKSPACE_SERVICE_ID = 'core.ReactoryWorkspaceService@1.0.0';
 
+/** The longest label a folder entry may be given (a tree label, not a path). */
+export const MAX_FOLDER_NAME_LENGTH = 200;
+
+/** True when the text holds a character a tree label must not carry. */
+const hasControlCharacter = (value: string): boolean => {
+  for (let position = 0; position < value.length; position += 1) {
+    const code = value.charCodeAt(position);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+};
+
 /** The audit service, as this service needs it. */
 const AUDIT_SERVICE_ID = 'core.ReactoryAuditService@1.0.0';
 
@@ -928,6 +940,34 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
   /* ---------------------------------------------------------------- writes */
 
   /**
+   * The label a folder entry is stored under.
+   *
+   * A label is not a path: whitespace around it is trimmed, and a separator, a
+   * control character or a label longer than `MAX_FOLDER_NAME_LENGTH` is
+   * refused (`INVALID_PATH`) because it would either mislead the tree or break
+   * the file. A blank label means "no alias": the entry is written without a
+   * `name` and falls back to the folder's own basename, which is what
+   * `addFolder` does when it is given no name.
+   */
+  private folderLabel(name?: string | null): string {
+    const label = typeof name === 'string' ? name.trim() : '';
+    if (label.length === 0) return '';
+    if (/[\\/]/.test(label)) {
+      throw new WorkspaceError('INVALID_PATH', `A folder name may not contain a path separator: ${label}`);
+    }
+    if (hasControlCharacter(label)) {
+      throw new WorkspaceError('INVALID_PATH', `A folder name may not contain a control character: ${label}`);
+    }
+    if (label.length > MAX_FOLDER_NAME_LENGTH) {
+      throw new WorkspaceError(
+        'INVALID_PATH',
+        `A folder name may not be longer than ${MAX_FOLDER_NAME_LENGTH} characters`,
+      );
+    }
+    return label;
+  }
+
+  /**
    * One folder entry for the file: confined, required to exist, and stored
    * relative (`./name`) when it sits inside the workspace file's own folder.
    */
@@ -1031,6 +1071,60 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     const next = updateWorkspaceFolders(text, [...entries, entry]);
     writeWorkspaceFile(filePath, next);
     return this.viewOf(filePath, next, roots);
+  }
+
+  /**
+   * Change the label of a folder the workspace already lists — the `name` on
+   * its `folders` entry, and nothing else.
+   *
+   * This is the label only: nothing on disk is renamed, and the entry keeps its
+   * `path` and its place in the list. That is the point of it — removing the
+   * folder and adding it again would append it to the end. Only the `folders`
+   * array is rewritten (D3), so comments, `settings`, `extensions`, key order
+   * and line endings survive.
+   *
+   * `folderPath` is matched exactly as `removeFolder` matches it, so either the
+   * absolute path the read model returns or the path string the file stores
+   * works. A blank `name` clears the alias: the entry is written without one
+   * and the view reports the folder's own basename, the same label `addFolder`
+   * stores when it is given no name. A name equal to the basename is allowed —
+   * it is simply redundant.
+   */
+  renameFolder(workspace: string, folderPath: string, name?: string | null): IWorkspaceView {
+    assertWorkspaceGitEnabled(this.context);
+    const userId = this.userId();
+    const roots = this.scopeRoots(userId);
+    const filePath = this.workspaceFile(workspace, userId, roots);
+    const workspaceDir = path.dirname(filePath);
+    const text = fs.readFileSync(filePath, 'utf8');
+    const { entries } = parseWorkspaceFile(text);
+
+    const requested = (folderPath ?? '').trim();
+    if (requested.length === 0) {
+      throw new WorkspaceError('INVALID_PATH', 'A folder path is required');
+    }
+    if (hasTraversal(requested)) {
+      throw new WorkspaceError('INVALID_PATH', `Path traversal ('..') is not allowed: ${requested}`);
+    }
+
+    const index = findFolderIndex(entries, workspaceDir, requested, canonicaliseExistingPrefix);
+    if (index === -1) {
+      throw new WorkspaceError('FOLDER_MISSING', `${requested} is not part of this workspace`);
+    }
+
+    const label = this.folderLabel(name);
+    const next: IWorkspaceFolderEntry[] = entries.map((entry, position) => {
+      if (position !== index) return entry;
+      // `{ ...entry }` keeps every other key the file has, in file order.
+      const renamed: IWorkspaceFolderEntry = { ...entry };
+      if (label.length > 0) renamed.name = label;
+      else delete renamed.name;
+      return renamed;
+    });
+
+    const content = updateWorkspaceFolders(text, next);
+    writeWorkspaceFile(filePath, content);
+    return this.viewOf(filePath, content, roots);
   }
 
   /**

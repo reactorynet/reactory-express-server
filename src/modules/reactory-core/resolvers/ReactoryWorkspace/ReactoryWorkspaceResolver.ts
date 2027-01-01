@@ -14,9 +14,9 @@ import type {
 } from '../../services/ReactoryWorkspaceService';
 
 /**
- * Workspace management: read a `.code-workspace`, create one, add or remove a
- * folder, delete one — and, since WP-03, create, rename and delete what is
- * inside a workspace folder (decision D5).
+ * Workspace management: read a `.code-workspace`, create one, add, relabel or
+ * remove a folder, delete one — and, since WP-03, create, rename and delete
+ * what is inside a workspace folder (decision D5).
  *
  * The git read model (WP-04) rides on the same resolvers: `ReactoryWorkspace`
  * fills in each folder's repository, `ReactoryWorkspaceGitInfo` reports the
@@ -136,6 +136,16 @@ export class ReactoryWorkspaceResolver {
     context: Reactory.Server.IReactoryContext,
   ) {
     return attempt(() => service(context).addFolder(args.workspace, args.folder));
+  }
+
+  @roles(['USER', 'ADMIN'], 'args.context')
+  @mutation('ReactoryRenameWorkspaceFolder')
+  renameFolder(
+    _obj: unknown,
+    args: { workspace: string; folderPath: string; name?: string | null },
+    context: Reactory.Server.IReactoryContext,
+  ) {
+    return attempt(() => service(context).renameFolder(args.workspace, args.folderPath, args.name));
   }
 
   @roles(['USER', 'ADMIN'], 'args.context')

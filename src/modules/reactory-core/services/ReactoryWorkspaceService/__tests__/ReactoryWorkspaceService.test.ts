@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { ObjectId } from 'mongodb';
 import { ReactoryWorkspaceService, isUnderAppDataRoot, resolveWorkspaceRoot } from '../index';
-import { WorkspaceError, scanWorkspace } from '../workspaceFile';
+import { WorkspaceError, parseWorkspaceFile, scanWorkspace } from '../workspaceFile';
 import { WORKSPACE_GIT_FLAG } from '../featureFlag';
 
 // Keep winston out of the temp tree these tests create and delete.
@@ -354,6 +354,15 @@ describe('ReactoryWorkspaceService', () => {
     // remove folder
     expect(rejection(() => service.removeFolder(workspaceFile, '../outside'))).toBe('INVALID_PATH');
 
+    // relabel a folder
+    expect(rejection(() => service.renameFolder(workspaceFile, '../outside', 'X'))).toBe('INVALID_PATH');
+    expect(rejection(() => service.renameFolder(path.join(outside, 'theirs.code-workspace'), './server', 'X'))).toBe(
+      'PATH_OUTSIDE_WORKSPACE',
+    );
+    expect(rejection(() => service.renameFolder(path.join(home, 'link.code-workspace'), './server', 'X'))).toBe(
+      'PATH_OUTSIDE_WORKSPACE',
+    );
+
     // delete workspace
     expect(rejection(() => service.deleteWorkspace(path.join(outside, 'theirs.code-workspace')))).toBe(
       'PATH_OUTSIDE_WORKSPACE',
@@ -469,6 +478,117 @@ describe('ReactoryWorkspaceService', () => {
     it('leaves no temp file behind after a write', () => {
       service.addFolder(workspaceFile, { name: 'Extra', path: docsDir });
 
+      expect(fs.readdirSync(home).filter((name) => name.includes('.tmp'))).toEqual([]);
+    });
+  });
+
+  /* ------------------------------------------------------ relabelling a folder */
+
+  describe('renameFolder', () => {
+    it('changes the name of the matching entry and nothing else', () => {
+      const renamed = service.renameFolder(workspaceFile, './client', '  Web Client  ');
+
+      expect(renamed.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', 'Web Client', '📚 Docs']);
+      // The path, the other entries and their order are untouched.
+      expect(renamed.folders.map((folder) => folder.path)).toEqual([serverDir, clientDir, '/opt/docs']);
+
+      const text = fs.readFileSync(workspaceFile, 'utf8');
+      expect(outsideFolders(text)).toBe(outsideFolders(FIXTURE));
+      expect(text).toContain('// Reactory workspace — hand edited, keep the comments.');
+      expect(text).toContain('/* the client comes second on purpose */');
+      expect(text).toContain('"git.autofetch": true, // keep this too');
+      expect(text).toContain('"recommendations": ["eamodio.gitlens"]');
+      expect(text).toContain('"name": "Web Client"');
+      // It is still the second entry: a relabel does not append to the end.
+      expect(service.read(workspaceFile).folders.map((folder) => folder.name)).toEqual([
+        '🛠️ Server',
+        'Web Client',
+        '📚 Docs',
+      ]);
+    });
+
+    it('accepts the absolute path as well as the path string the file stores', () => {
+      const byAbsolute = service.renameFolder(workspaceFile, clientDir, 'Client App');
+      expect(byAbsolute.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', 'Client App', '📚 Docs']);
+
+      const byStored = service.renameFolder(workspaceFile, './server', 'API');
+      expect(byStored.folders.map((folder) => folder.name)).toEqual(['API', 'Client App', '📚 Docs']);
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toContain('"path": "./server"');
+    });
+
+    it('refuses a folder the workspace does not list with FOLDER_MISSING', () => {
+      expect(rejection(() => service.renameFolder(workspaceFile, './docs', 'Docs'))).toBe('FOLDER_MISSING');
+      expect(rejection(() => service.renameFolder(workspaceFile, docsDir, 'Docs'))).toBe('FOLDER_MISSING');
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(FIXTURE);
+    });
+
+    it('clears the alias when the name is blank, so the view reports the basename', () => {
+      const cleared = service.renameFolder(workspaceFile, './client', '   ');
+
+      expect(cleared.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', 'client', '📚 Docs']);
+      const text = fs.readFileSync(workspaceFile, 'utf8');
+      expect(outsideFolders(text)).toBe(outsideFolders(FIXTURE));
+      const { entries } = parseWorkspaceFile(text);
+      expect(entries[1]).toEqual({ path: './client' });
+      expect(entries.map((entry) => entry.path)).toEqual(['./server', './client', '/opt/docs']);
+    });
+
+    it('clears the alias when the name is null, as the nullable argument allows', () => {
+      const cleared = service.renameFolder(workspaceFile, './server', null);
+
+      expect(cleared.folders.map((folder) => folder.name)).toEqual(['server', '📱 Client', '📚 Docs']);
+      expect(parseWorkspaceFile(fs.readFileSync(workspaceFile, 'utf8')).entries[0]).toEqual({
+        path: './server',
+      });
+    });
+
+    it('allows a name equal to the folder basename', () => {
+      const same = service.renameFolder(workspaceFile, './client', 'client');
+
+      expect(same.folders.map((folder) => folder.name)).toEqual(['🛠️ Server', 'client', '📚 Docs']);
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toContain('"name": "client"');
+    });
+
+    it('keeps any other key the entry carries', () => {
+      fs.writeFileSync(
+        workspaceFile,
+        '{\n  "folders": [\n    {\n      "name": "App",\n      "path": "./server",\n      "extra": 1\n    }\n  ]\n}\n',
+        'utf8',
+      );
+
+      service.renameFolder(workspaceFile, './server', 'Renamed');
+
+      expect(parseWorkspaceFile(fs.readFileSync(workspaceFile, 'utf8')).entries[0]).toEqual({
+        name: 'Renamed',
+        path: './server',
+        extra: 1,
+      });
+    });
+
+    it('refuses a name with a separator, a control character or over 200 characters', () => {
+      expect(rejection(() => service.renameFolder(workspaceFile, './client', 'a/b'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.renameFolder(workspaceFile, './client', 'a\\b'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.renameFolder(workspaceFile, './client', 'tab\there'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.renameFolder(workspaceFile, './client', 'nul\0byte'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.renameFolder(workspaceFile, './client', 'x'.repeat(201)))).toBe('INVALID_PATH');
+      // A refused name leaves the file exactly as it was.
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(FIXTURE);
+
+      // 200 characters is the longest name accepted.
+      expect(service.renameFolder(workspaceFile, './client', 'x'.repeat(200)).folders[1].name).toHaveLength(200);
+    });
+
+    it('refuses a blank folder path and a path traversal', () => {
+      expect(rejection(() => service.renameFolder(workspaceFile, '   ', 'Client'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.renameFolder(workspaceFile, '../client', 'Client'))).toBe('INVALID_PATH');
+      expect(rejection(() => service.renameFolder(workspaceFile, './client/../server', 'Client'))).toBe('INVALID_PATH');
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(FIXTURE);
+    });
+
+    it('leaves no file in the folder and no temp file behind', () => {
+      service.renameFolder(workspaceFile, './client', 'Client App');
+
+      expect(fs.readdirSync(clientDir)).toEqual([]);
       expect(fs.readdirSync(home).filter((name) => name.includes('.tmp'))).toEqual([]);
     });
   });
@@ -797,6 +917,10 @@ describe('ReactoryWorkspaceService', () => {
       expect(rejection(() => stranger.createFile(ownedWorkspace, ownerFolder, '.', 'hack.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
       expect(rejection(() => stranger.renameItem(ownedWorkspace, './server', 'mine.txt', 'theirs.txt'))).toBe('PATH_OUTSIDE_WORKSPACE');
       expect(rejection(() => stranger.deleteItem(ownedWorkspace, './server', 'mine.txt', true))).toBe('PATH_OUTSIDE_WORKSPACE');
+      // A relabel is refused for a workspace this caller may not reach either.
+      expect(rejection(() => stranger.renameFolder(ownedWorkspace, './server', 'Hack'))).toBe(
+        'PATH_OUTSIDE_WORKSPACE',
+      );
 
       expect(fs.readFileSync(path.join(ownerFolder, 'mine.txt'), 'utf8')).toBe('mine');
     });

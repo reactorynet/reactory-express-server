@@ -38,6 +38,13 @@ user already has opens normally here.
   `ReactoryRemoveWorkspaceFolder` rewrites the file and touches nothing on disk.
   Creating and deleting what is inside a folder are the separate, explicit
   `ReactoryWorkspace{CreateFolder,CreateFile,RenameItem,DeleteItem}` mutations.
+- **A folder's label is metadata as well.** `ReactoryRenameWorkspaceFolder`
+  changes the `name` on one `folders` entry and rewrites only that array: the
+  entry keeps its `path` and its place in the list, and nothing on disk is
+  renamed (a rename on disk is `ReactoryWorkspaceRenameItem`, for items *inside*
+  a folder). Removing and re-adding the folder would append it to the end, which
+  is why the relabel mutation exists. A blank `name` clears the alias, so the
+  folder falls back to its own basename.
 - **Deleting a workspace** deletes the `.code-workspace` file and nothing else.
   A path that is not a `.code-workspace` file is refused.
 - **No discovery, no "recent workspaces"** (decision **Q2**). A client asks for a
@@ -203,7 +210,7 @@ rule the client's hook applies, so the two sides cannot disagree.
 |---|---|
 | 5 git mutations (`…GitPull`, `…GitPush`, `…GitCreateBranch`, `…GitCheckout`, `…GitDeleteBranch`) | `FEATURE_DISABLED`, audited, no process spawned |
 | 2 git read queries (`…GitInfo`, `…GitBranches`) | `FEATURE_DISABLED` |
-| 4 workspace CRUD mutations (`ReactoryCreateWorkspace`, `…AddWorkspaceFolder`, `…RemoveWorkspaceFolder`, `…DeleteWorkspace`) | `FEATURE_DISABLED`, nothing written |
+| 4 workspace CRUD mutations (`ReactoryCreateWorkspace`, `…AddWorkspaceFolder`, `…RenameWorkspaceFolder`, `…RemoveWorkspaceFolder`, `…DeleteWorkspace`) | `FEATURE_DISABLED`, nothing written |
 | 4 item CRUD mutations (`…CreateFolder`, `…CreateFile`, `…RenameItem`, `…DeleteItem`) | `FEATURE_DISABLED`, nothing written |
 | `ReactoryWorkspace` (read) | still reads the file; **no git state at all** (`git: null` on the workspace and every folder), so no badge is drawn |
 | `ReactoryWorkspaceDefaultRoot` | unaffected (it is a suggestion, not a write) |

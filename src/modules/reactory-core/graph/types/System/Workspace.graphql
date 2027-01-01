@@ -293,6 +293,25 @@ type Mutation {
   ReactoryAddWorkspaceFolder(workspace: String!, folder: WorkspaceFolderInput!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
 
   """
+  Change the label of a folder already in a workspace's `folders` array.
+
+  This changes the label only — the folder on disk is never touched: it is not a
+  filesystem rename (that is `ReactoryWorkspaceRenameItem`, for items *inside* a
+  folder). The entry keeps its `path` and its place in the list, so a label edit
+  never moves the folder to the end the way removing and adding it again would.
+
+  `folderPath` accepts either the absolute path the read model returns or the
+  path string the file stores. `name` is trimmed; left blank it clears the
+  alias, so the folder falls back to its own basename.
+
+  `FOLDER_MISSING` when the workspace does not list that folder; `INVALID_PATH`
+  for a traversal in `folderPath`, or for a name with a path separator, a
+  control character or more than 200 characters. Only the `folders` array is
+  written, so the rest of the file stays byte-identical (D3).
+  """
+  ReactoryRenameWorkspaceFolder(workspace: String!, folderPath: String!, name: String): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
   Remove a folder from a workspace's `folders` array (D5). Metadata only —
   nothing on disk is deleted. Accepts either the absolute path or the path
   string the file stores.
