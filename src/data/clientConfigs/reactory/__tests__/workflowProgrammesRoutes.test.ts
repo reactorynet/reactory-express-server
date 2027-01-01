@@ -109,9 +109,9 @@ describe('REACTORY-302016408/20270101/883990266 Workflow Programmes (reactory cl
     });
 
     it('declares the detail route and passes the route parameter through', () => {
-      const route = routeByKey(DETAIL_KEY);
+      const detailRoute = routeByKey(DETAIL_KEY);
 
-      expect(route).toMatchObject({
+      expect(detailRoute).toMatchObject({
         key: DETAIL_KEY,
         title: 'Workflow Programme',
         path: DETAIL_PATH,
@@ -121,7 +121,7 @@ describe('REACTORY-302016408/20270101/883990266 Workflow Programmes (reactory cl
         componentFqn: COMPONENT_FQN,
       });
       // Same `${route.x}` substitution form as the existing detail routes.
-      expect(route.componentProps).toEqual({ programmeId: '${route.programmeId}' });
+      expect(detailRoute.componentProps).toEqual({ programmeId: '${route.programmeId}' });
     });
 
     it('admits USER, because read access is owner-or-admin rather than a query directive', () => {
