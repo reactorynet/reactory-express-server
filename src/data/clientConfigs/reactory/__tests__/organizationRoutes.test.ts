@@ -430,6 +430,14 @@ const MANAGE_BASE = '/organizations/manage';
  * `library-category-home` -> `kb.LibraryHome@1.0.0`, mirrored from the booktutor
  * client config. The regression guard for it is
  * ./knowledgeBaseLibraryRoute.test.ts.
+ *
+ * REACTORY-302016408/20270101/883990266 (Workflow Programmes) adds TWO paths —
+ * `/workflows/programmes` and `/workflows/programmes/:programmeId` — for
+ * `workflows-programmes` / `workflow-programme-detail` ->
+ * `core.WorkflowProgrammeExplorer@1.0.0`. They were previously reachable only
+ * through `addApplicationRoute` (runtime origin), which is not desired-state
+ * config; the regression guard for them is
+ * ./workflowProgrammesRoutes.test.ts.
  */
 const EXPECTED_PATHS_AT_BASE = [
   '/',
@@ -488,6 +496,8 @@ const EXPECTED_PATHS_AT_BASE = [
   '/whats-new/*',
   '/workflows/editor',
   '/workflows/operation-dashboard',
+  '/workflows/programmes',
+  '/workflows/programmes/:programmeId',
   '/workflows/registry',
   '/workflows/registry/:workflowId',
 ];
