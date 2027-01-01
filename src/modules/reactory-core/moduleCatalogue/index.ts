@@ -32,6 +32,7 @@ export interface IReactoryModuleEntry {
   tools: IReactoryModuleItem[];
   services: IReactoryModuleItem[];
   forms: IReactoryModuleItem[];
+  featureFlags: IReactoryModuleItem[];
   roles: string[];
 }
 
@@ -66,6 +67,25 @@ const toolItem = (definition: unknown): IReactoryModuleItem | null => {
   if (!name) return null;
   const description = text(fn?.description);
   return { id: name, name, ...(description ? { description } : {}) };
+};
+
+/**
+ * A feature flag the module declares (`featureFlags`). Its item id is the FQN a
+ * tenant's flag value references it by, and its description is the flag's
+ * title, which is the label an administrator picks it by.
+ */
+const featureFlagItem = (definition: unknown): IReactoryModuleItem | null => {
+  const flag = definition as Named | null;
+  const name = text(flag?.name);
+  if (!name) return null;
+  const nameSpace = text(flag?.nameSpace);
+  const version = text(flag?.version);
+  const description = text(flag?.title) ?? text(flag?.description);
+  return {
+    id: nameSpace && version ? `${nameSpace}.${name}@${version}` : name,
+    name,
+    ...(description ? { description } : {}),
+  };
 };
 
 /**
@@ -106,6 +126,9 @@ export const describeModule = (reactoryModule: Reactory.Server.IReactoryModule):
   const version = text(reactoryModule.version) ?? '';
   const description = text(reactoryModule.description);
   const reactor = (reactoryModule as { reactor?: { macros?: unknown; tools?: unknown } }).reactor;
+  // `featureFlags` is not on the server-side IReactoryModule typings, but core
+  // declares its flags there, so read it through the cast.
+  const featureFlags = (reactoryModule as { featureFlags?: unknown }).featureFlags;
   return {
     id: text(reactoryModule.id) ?? `${nameSpace}.${name}@${version}`,
     nameSpace,
@@ -120,6 +143,7 @@ export const describeModule = (reactoryModule: Reactory.Server.IReactoryModule):
     tools: items(reactor?.tools, toolItem),
     services: items(reactoryModule.services, componentItem),
     forms: items(reactoryModule.forms, componentItem),
+    featureFlags: items(featureFlags, featureFlagItem),
     roles: strings(reactoryModule.roles),
   };
 };

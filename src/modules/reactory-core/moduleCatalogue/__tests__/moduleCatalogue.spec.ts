@@ -27,6 +27,10 @@ describe('describeModule', () => {
         ],
         services: [{ nameSpace: 'test', name: 'ReportService', version: '1.0.0', description: 'Builds reports' }],
         forms: [{ nameSpace: 'test', name: 'ReportViewer', version: '1.0.0', title: 'Report viewer' }],
+        featureFlags: [
+          { id: 'report-beta', nameSpace: 'test', name: 'ReportBeta', version: '1.0.0', title: 'Reports beta', description: 'Long description' },
+          { id: 'no-name' },
+        ],
         reactor: {
           macros: [{ nameSpace: 'test', name: 'RunReport', version: '1.0.0', description: 'Runs a report' }],
           tools: [{ type: 'function', function: { name: 'run_report', description: 'Run a report' } }, { type: 'function', function: {} }],
@@ -55,6 +59,7 @@ describe('describeModule', () => {
       tools: [{ id: 'run_report', name: 'run_report', description: 'Run a report' }],
       services: [{ id: 'test.ReportService@1.0.0', name: 'ReportService', description: 'Builds reports' }],
       forms: [{ id: 'test.ReportViewer@1.0.0', name: 'ReportViewer', description: 'Report viewer' }],
+      featureFlags: [{ id: 'test.ReportBeta@1.0.0', name: 'ReportBeta', description: 'Reports beta' }],
       roles: ['REPORTS_ADMIN', 'REPORTS_VIEWER'],
     });
   });
@@ -71,6 +76,7 @@ describe('describeModule', () => {
       tools: [],
       services: [],
       forms: [],
+      featureFlags: [],
       roles: [],
     });
     expect(entry).not.toHaveProperty('description');
