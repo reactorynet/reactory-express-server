@@ -37,6 +37,7 @@ describe('ReactoryWorkspaceResolver', () => {
       defaultRoot: jest.fn(),
       create: jest.fn(),
       addFolder: jest.fn(),
+      renameFolder: jest.fn(),
       removeFolder: jest.fn(),
       deleteWorkspace: jest.fn(),
       gitPull: jest.fn(),
@@ -76,6 +77,7 @@ describe('ReactoryWorkspaceResolver', () => {
       'ReactoryCreateWorkspace',
       'ReactoryDeleteWorkspace',
       'ReactoryRemoveWorkspaceFolder',
+      'ReactoryRenameWorkspaceFolder',
       'ReactoryWorkspaceCreateFile',
       'ReactoryWorkspaceCreateFolder',
       'ReactoryWorkspaceDeleteItem',
@@ -221,6 +223,30 @@ describe('ReactoryWorkspaceResolver', () => {
     harvest().Mutation.ReactoryCreateWorkspace({}, args, context);
 
     expect(workspaceService.create).toHaveBeenCalledWith(args);
+  });
+
+  it('passes a folder relabel straight through to the service', () => {
+    const view = { __typename: 'ReactoryWorkspace', id: '/w/all.code-workspace', folders: [] as unknown[] };
+    workspaceService.renameFolder.mockReturnValue(view);
+
+    const result = harvest().Mutation.ReactoryRenameWorkspaceFolder(
+      {},
+      { workspace: '/w/all.code-workspace', folderPath: './app', name: 'App' },
+      context,
+    );
+
+    expect(workspaceService.renameFolder).toHaveBeenCalledWith('/w/all.code-workspace', './app', 'App');
+    expect(result).toBe(view);
+  });
+
+  it('passes a null name through, so the alias is cleared', () => {
+    harvest().Mutation.ReactoryRenameWorkspaceFolder(
+      {},
+      { workspace: '/w/all.code-workspace', folderPath: '/w/app', name: null },
+      context,
+    );
+
+    expect(workspaceService.renameFolder).toHaveBeenCalledWith('/w/all.code-workspace', '/w/app', null);
   });
 
   it('turns a WorkspaceError into the union error arm with its code', () => {
