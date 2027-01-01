@@ -272,6 +272,7 @@ describe('workspace feature flag — core.WorkspaceGit@1.0.0 (WP-11)', () => {
 
       expect(rejection(() => service.create({ name: 'new', path: target }))).toBe('FEATURE_DISABLED');
       expect(rejection(() => service.addFolder(workspaceFile, { path: './app' }))).toBe('FEATURE_DISABLED');
+      expect(rejection(() => service.renameFolder(workspaceFile, './notes', 'Renamed'))).toBe('FEATURE_DISABLED');
       expect(rejection(() => service.removeFolder(workspaceFile, './notes'))).toBe('FEATURE_DISABLED');
       expect(rejection(() => service.deleteWorkspace(workspaceFile))).toBe('FEATURE_DISABLED');
 
