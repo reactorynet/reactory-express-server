@@ -3,7 +3,7 @@ type ReactoryFilePermissions {
   roles: [String]
   partnersIncluded: [ReactoryClient],
   partnersExcluded: [ReactoryClient],
-  usersIndcluded: [User],
+  usersIncluded: [User],
   usersExcluded: [User]
 }
 
@@ -155,6 +155,33 @@ type ReactoryFile {
   content: String
 }
 
+"""
+Who a single file is shared with. A share is an explicit, revocable grant on ONE
+file — never a folder — which is what makes `profiles/{userId}/**` liveable as
+owner-only. `usersIncluded` lists the users the file is shared with.
+"""
+input ReactoryFileShareInput {
+  fileId: String!
+  userEmails: [String]
+  userIds: [String]
+  roles: [String]
+}
+
+type ReactoryFileShareSuccess {
+  success: Boolean
+  file: ReactoryFile
+  """User ids the file is shared with after the change."""
+  sharedWith: [String]
+  message: String
+}
+
+type ReactoryFileShareError {
+  error: String
+  message: String
+}
+
+union ReactoryFileShareResult = ReactoryFileShareSuccess | ReactoryFileShareError
+
 type ReactoryFileUpdateSuccess {
   success: Boolean
   file: ReactoryFile
@@ -304,7 +331,12 @@ type ReactoryFileSessionCloseSuccess {
 """
 Typed error for <File /> operations. `code` is machine-readable
 (ACCESS_DENIED, FILE_NOT_FOUND, INVALID_PATH, STALE_REVISION, FILE_TOO_LARGE,
-UNKNOWN_SESSION, UNAUTHORIZED, TOKEN_EXPIRED).
+UNKNOWN_SESSION, UNAUTHORIZED, TOKEN_EXPIRED, PATH_OUTSIDE_WORKSPACE,
+WORKSPACE_NOT_FOUND, WORKSPACE_INVALID).
+
+`PATH_OUTSIDE_WORKSPACE` is specific to `scope: workspace`: the path — after
+symlinks are resolved — is in none of the workspace's folders, and nothing was
+read or written. `INVALID_PATH` still covers a malformed path and `..`.
 """
 type ReactoryFileError {
   code: String!
@@ -324,10 +356,16 @@ Scope of a <File /> operation:
 - `server`: rooted at APP_DATA_ROOT. Requires ADMIN or DEVELOPER role.
 - `user`: rooted at the caller's home folder. Requires only authentication;
   confinement to that user's home is enforced server-side.
+- `workspace`: confined to the folders listed by the `.code-workspace` file
+  named in the `workspace` argument. Requires only authentication, plus a
+  workspace file the caller owns (inside their home folder or their own
+  `REACTOR_WORKSPACE_ROOT/<userId>`). This is what lets a workspace folder
+  outside the caller's home be previewed and edited.
 """
 enum ReactoryFileScope {
   server
   user
+  workspace
 }
 
 input ReactoryWriteFileInput {
@@ -337,6 +375,8 @@ input ReactoryWriteFileInput {
   encoding: String = "utf-8"
   force: Boolean = false
   scope: ReactoryFileScope = server
+  "Path of the `.code-workspace` file whose folders the path is confined to. Required when scope is `workspace`."
+  workspace: String
 }
 
 type Query {
@@ -368,10 +408,12 @@ type Query {
   """
   Reads a text file for the <File /> live editor.
   `scope: server` (default) requires ADMIN/DEVELOPER; `scope: user` scopes the
-  path to the caller's home folder and requires only authentication.
+  path to the caller's home folder and requires only authentication;
+  `scope: workspace` scopes the path to the folders of the `.code-workspace`
+  file passed in `workspace`.
   Returns content + a sha256-based revision used for optimistic concurrency.
   """
-  ReactoryReadFile(path: String!, scope: ReactoryFileScope = server): ReactoryReadFileResult
+  ReactoryReadFile(path: String!, scope: ReactoryFileScope = server, workspace: String): ReactoryReadFileResult
 }
 
 type Mutation {
@@ -379,6 +421,19 @@ type Mutation {
   ReactoryUpdateFile(id: String!, alias: String, path: String, filename: String, mimetype: String, size: Int): ReactoryFileUpdateResult @auth(roles: ["USER", "ADMIN"])
   ReactoryDeleteFile(input: ReactoryFileDeleteInput!): ReactoryFileDeleteResult @auth(roles: ["USER", "ADMIN"])
   ReactorySyncFileToRemote(id: String!, remoteId: String!): ReactoryFileRemoteSyncResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Shares ONE file with the named users (by email or id) and/or roles. Owner or
+  ADMIN only. Grants read access on that file alone — the CDN then serves the
+  asset to the grantee and nobody else. Revoked by ReactoryRevokeShare.
+  """
+  ReactoryShareFile(input: ReactoryFileShareInput!): ReactoryFileShareResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Revokes a share previously granted by ReactoryShareFile. With no users/roles
+  given, every share on the file is removed (back to owner-only).
+  """
+  ReactoryRevokeShare(input: ReactoryFileShareInput!): ReactoryFileShareResult @auth(roles: ["USER", "ADMIN"])
   ReactoryCreateFolder(name: String!, path: String!): ReactoryFolderCreateResult @auth(roles: ["USER", "ADMIN"])
   ReactoryDeleteFolder(path: String!): ReactoryFolderDeleteResult @auth(roles: ["USER", "ADMIN"])
   ReactoryMoveItem(itemPath: String!, newPath: String!, itemType: String!): ReactoryItemMoveResult @auth(roles: ["USER", "ADMIN"])
@@ -392,9 +447,11 @@ type Mutation {
   """
   Opens an SSE session for live file updates. Returns endpoint + token the
   client passes on `GET /reactory/files/sse/:sessionId?token=...`.
-  `scope` mirrors ReactoryReadFile / ReactoryWriteFile.
+  `scope` and `workspace` mirror ReactoryReadFile / ReactoryWriteFile — the
+  session id is derived from the resolved absolute path, so a workspace file
+  gets a session of its own.
   """
-  ReactoryOpenFileSession(path: String!, scope: ReactoryFileScope = server): ReactoryOpenFileSessionResult @auth(roles: ["USER", "ADMIN"])
+  ReactoryOpenFileSession(path: String!, scope: ReactoryFileScope = server, workspace: String): ReactoryOpenFileSessionResult @auth(roles: ["USER", "ADMIN"])
 
   """
   Explicit best-effort close of an SSE session. Safe to call on unmount.

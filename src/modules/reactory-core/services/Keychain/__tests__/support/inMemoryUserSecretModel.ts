@@ -158,7 +158,7 @@ export const createInMemoryUserSecretModel = (): InMemoryUserSecretModel => {
     );
     if (clash) {
       throw Object.assign(
-        new Error('E11000 duplicate key error collection: reactory_user_secrets index: userId_1_clientId_1_name_1'),
+        new Error('E11000 duplicate key error collection: reactory_user_keychain_secrets index: userId_1_clientId_1_name_1'),
         { code: 11000 },
       );
     }

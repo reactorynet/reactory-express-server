@@ -1,5 +1,5 @@
 #!/bin/bash
-# Re-encrypt keychain secrets (reactory_user_secrets) under the active key of
+# Re-encrypt keychain secrets (reactory_user_keychain_secrets) under the active key of
 # REACTORY_SECRET_KEYS. See "Re-encrypting stored secrets" in
 # docs/ENVIRONMENT_CONFIGURATION.md and scripts/ops/rotate-user-secrets.ts.
 #

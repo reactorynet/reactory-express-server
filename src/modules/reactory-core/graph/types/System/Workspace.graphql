@@ -1,0 +1,372 @@
+"""
+Workspace management (WP-01) — `.code-workspace` files — and the git read model
+for their folders (WP-04).
+
+A workspace here is a standard VS Code workspace file: `folders` and nothing
+Reactory owns (D1). The file is read as JSONC, and a write replaces only the
+`folders` array's byte range, so comments, `settings`, `extensions`, key order
+and line endings survive every edit (D3).
+
+Removing a folder from a workspace is metadata only — nothing on disk is deleted
+(D5). Deleting a workspace deletes the file and nothing else.
+
+Discovery and "recent workspaces" are deliberately absent (Q2): the client asks
+for a workspace by path, and for the one folder a new workspace is suggested in.
+
+Git state is resolved per repository root (Q1). `git` on a folder, or on a path
+inside a folder, is null when it is not git controlled — that null is the signal
+the explorer draws its badge from. Remotes leave the server as web addresses
+only (D2): a remote URL can carry a token.
+"""
+type ReactoryWorkspace {
+  """Absolute path of the `.code-workspace` file."""
+  id: String!
+  """The file name without `.code-workspace`."""
+  name: String!
+  """Absolute path of the `.code-workspace` file."""
+  path: String!
+  """The folders the file lists, in the order it lists them."""
+  folders: [ReactoryWorkspaceFolder!]!
+  """
+  The folders' repositories rolled up: whether any folder is git controlled,
+  whether any is dirty, the sum of the changed / ahead / behind counts, and the
+  remotes of every repository. Null when no folder is a repository. A workspace
+  with a single repository reports that repository's own state.
+  """
+  git: ReactoryWorkspaceGitInfo
+}
+
+"""One entry of a workspace's `folders` array, resolved."""
+type ReactoryWorkspaceFolder {
+  """The label the file gives the folder, or the folder's own name."""
+  name: String!
+  """Absolute path: a relative entry is resolved against the file's own folder."""
+  path: String!
+  """The folder relative to the workspace file's folder, `/` separated."""
+  relativePath: String!
+  """
+  True when it is a folder on disk and inside a root this user may reach. The
+  folders a user may reach are their own home folder and the per-user workspace
+  root, so an entry pointing anywhere else reports false.
+  """
+  exists: Boolean!
+  """
+  The repository holding this folder, or null when it is not git controlled.
+  Resolved from the folder itself (Q1): a plain directory containing repositories
+  reports null here, and each repository reports its own state when expanded.
+  """
+  git: ReactoryWorkspaceGitInfo
+}
+
+"""
+One remote of a repository. Git state leaves the server as its web address (D2):
+`webUrl` is the browsable https page with credentials stripped, and `url` is
+present only when the configured address carries no userinfo at all.
+"""
+type ReactoryGitRemote {
+  name: String!
+  """The remote's web page, credentials stripped. Null for a local path or an unknown host."""
+  webUrl: String
+  """The configured address, only when it holds nothing that could be a credential."""
+  url: String
+}
+
+"""
+The git state of the repository holding a folder — or of the workspace, rolled
+up. `null` on a folder is the "not git controlled" signal.
+"""
+type ReactoryWorkspaceGitInfo {
+  """The repository root git reported, or null for a multi-repository roll-up."""
+  repositoryRoot: String
+  isGitRepo: Boolean!
+  """The branch HEAD is on, or null when HEAD is detached."""
+  branch: String
+  detached: Boolean!
+  ahead: Int!
+  behind: Int!
+  """The short sha HEAD points at, when there is a commit."""
+  head: String
+  dirty: Boolean!
+  """Tracked changes plus untracked entries, as `git status` counts them."""
+  changedCount: Int!
+  remotes: [ReactoryGitRemote!]!
+}
+
+"""One branch of a repository: a local branch, or a remote-tracking branch."""
+type ReactoryGitBranch {
+  """The branch name without its ref prefix; for a remote branch, without `<remote>/`."""
+  name: String!
+  isCurrent: Boolean!
+  isRemote: Boolean!
+  """The remote the branch belongs to, when it has one."""
+  remote: String
+  """The short sha of the branch tip."""
+  head: String
+  ahead: Int!
+  behind: Int!
+  """ISO-8601 commit date of the tip."""
+  lastCommitAt: String
+}
+
+type ReactoryGitBranchList {
+  """The branch HEAD is on, or null when HEAD is detached."""
+  current: String
+  local: [ReactoryGitBranch!]!
+  remote: [ReactoryGitBranch!]!
+}
+
+"""
+A git mutation that ran. `git` is the repository as the operation left it, so
+nobody has to ask for the workspace again to see the new branch or the count the
+push changed.
+"""
+type ReactoryGitOperationSuccess {
+  ok: Boolean!
+  """One sentence about what happened, e.g. `Pushed to the remote.`"""
+  message: String
+  """The repository after the operation, or null when it could not be re-read."""
+  git: ReactoryWorkspaceGitInfo
+}
+
+"""
+A refused workspace operation. The codes the client may rely on:
+
+- `WORKSPACE_NOT_FOUND` — there is no workspace file at that path
+- `WORKSPACE_INVALID` — the file is not valid JSONC, its `folders` array cannot
+  be located, the edit did not verify, a file already exists at the target of a
+  create, or the path of a delete is not a `.code-workspace` file
+- `INVALID_PATH` — a blank path, a `..` segment, a name containing a separator,
+  or no signed-in user
+- `PATH_OUTSIDE_WORKSPACE` — the path is outside the user's home folder and the
+  per-user workspace root, or outside the folders the workspace lists
+- `FOLDER_MISSING` — on add, the folder is not a folder on disk; on remove, the
+  folder is not part of this workspace; on a git read, the path is not a folder
+- `FOLDER_EXISTS` — the folder is already part of this workspace
+- `FOLDER_DUPLICATE` — the same folder is listed more than once in the request
+- `NOT_A_GIT_REPO` — the folder (or path) is not inside a git repository, or the
+  repository git reported for it is not inside a folder this workspace lists (a
+  listed folder that is not itself a repository root never reaches an ancestor
+  repository)
+- `GIT_UNAVAILABLE` — git is not installed on this host, or git could not read the
+  repository (a damaged index, a checkout too large to status), or git refused a
+  mutation in a way this service does not recognise; `details` carries git's own
+  message, and the message says which of the three it was
+
+The codes a git mutation (WP-07) adds:
+
+- `INVALID_BRANCH_NAME` — a branch, remote or start-point name git would read as
+  syntax rather than a name (a leading `-`, `..`, `@{`, `:(`, a space or a path)
+- `DIRTY_WORKING_TREE` — git refused because local changes would be overwritten
+- `NON_FAST_FORWARD` — the remote has commits this branch does not; pull first
+- `BRANCH_EXISTS` — the branch to create is already there
+- `BRANCH_NOT_FOUND` — the branch to check out or delete does not exist, locally or
+  on the remote
+- `BRANCH_CHECKED_OUT` — the branch to delete is the one checked out
+- `BRANCH_NOT_MERGED` — `git branch -d` refused to delete a branch whose commits are
+  not merged; delete it with `force` to discard them
+- `NO_UPSTREAM` — the branch has no upstream branch yet; push it with `setUpstream`
+  to publish it and set one
+- `CONFLICT` — a merge, cherry-pick or revert is in progress and must be resolved
+- `OPERATION_IN_PROGRESS` — `index.lock`, a rebase, or a second mutation on the same
+  repository while the first is still running
+- `AUTH_FAILED` — the remote wants a credential, the credential was refused, the
+  wallet entry named by `credentialRef` cannot be read, or the remote needs ssh
+  (this server supports https tokens only)
+- `REMOTE_UNREACHABLE` — the remote could not be reached, or is not a repository
+- `RATE_LIMITED` — too many git mutations in the last minute for this user
+
+The codes item CRUD inside a workspace folder (WP-03, D5) adds:
+
+- `INVALID_NAME` — a leaf name that is empty, names `.`
+  or `..`, holds a path separator or a null byte, or begins or ends with
+  whitespace
+- `ITEM_EXISTS` — on create, something is already there; on rename, the new
+  name is taken (a rename that only changes case is allowed)
+- `ITEM_NOT_FOUND` — on rename or delete, there is nothing at that path; on
+  create, the folder to create in is not there
+- `DIRECTORY_NOT_EMPTY` — a folder that still holds something, deleted without
+  `recursive: true`. Nothing is removed
+"""
+type ReactoryWorkspaceError {
+  code: String!
+  message: String!
+  details: String
+}
+
+"""The folder a new workspace file is suggested in, so the create dialog can prefill it."""
+type ReactoryWorkspaceDefaultRoot {
+  """Absolute path of the suggested folder, e.g. `REACTOR_WORKSPACE_ROOT/<userId>` when hosted."""
+  path: String!
+  """The configured base the suggestion is derived from."""
+  root: String!
+  """How the root was determined: `desktop-home`, `reactor-workspace-root` or `hosted-home`."""
+  source: String!
+  """True when the folder — or the nearest folder above it that exists — can be written."""
+  writable: Boolean!
+}
+
+"""A workspace file that was deleted. Its folders were not touched."""
+type ReactoryWorkspaceDeleteSuccess {
+  path: String!
+  name: String!
+}
+
+"""A folder to add to a workspace."""
+input WorkspaceFolderInput {
+  """The label to show for the folder. Defaults to the folder's own name."""
+  name: String
+  """Absolute, or relative to the workspace file's own folder."""
+  path: String!
+}
+
+union ReactoryWorkspaceResult = ReactoryWorkspace | ReactoryWorkspaceError
+union ReactoryWorkspaceDefaultRootResult = ReactoryWorkspaceDefaultRoot | ReactoryWorkspaceError
+union ReactoryWorkspaceDeleteResult = ReactoryWorkspaceDeleteSuccess | ReactoryWorkspaceError
+union ReactoryWorkspaceGitInfoResult = ReactoryWorkspaceGitInfo | ReactoryWorkspaceError
+union ReactoryGitBranchResult = ReactoryGitBranchList | ReactoryWorkspaceError
+union ReactoryGitOpResult = ReactoryGitOperationSuccess | ReactoryWorkspaceError
+
+type Query {
+  """
+  Read one workspace file and its resolved folders, each folder carrying its
+  git state where the folder is a repository.
+
+  `refresh` is accepted for forward compatibility; the workspace file is read
+  from disk on every call (git readings are cached for a few seconds).
+  """
+  ReactoryWorkspace(workspace: String!, refresh: Boolean): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  The folder to suggest for a new workspace file (D4). Never inside
+  `APP_DATA_ROOT`, which the CDN publishes anonymously.
+  """
+  ReactoryWorkspaceDefaultRoot: ReactoryWorkspaceDefaultRootResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  The git state of the repository holding `path` — any directory inside one of
+  the workspace's folders. This is the nested-repo badge (Q1): a workspace folder
+  that is a plain directory containing repositories reports `NOT_A_GIT_REPO`,
+  and each child that is a repository root reports its own state.
+  """
+  ReactoryWorkspaceGitInfo(workspace: String!, path: String!): ReactoryWorkspaceGitInfoResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  The local and remote-tracking branches of the repository holding `folder`.
+  `folder` is a folder the workspace lists, or a directory inside one.
+  """
+  ReactoryWorkspaceGitBranches(workspace: String!, folder: String!): ReactoryGitBranchResult @auth(roles: ["USER", "ADMIN"])
+}
+
+type Mutation {
+  """
+  Create a new `.code-workspace` file listing `folders`, in that order.
+
+  `name` names the file. `path` is the file to write (when it ends in
+  `.code-workspace`) or the folder to write it in; left out, the suggested root
+  is used. An existing file is never overwritten.
+  """
+  ReactoryCreateWorkspace(name: String!, path: String, folders: [WorkspaceFolderInput!]): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Append a folder to a workspace's `folders` array. Only that array is written;
+  the rest of the file stays byte-identical.
+  """
+  ReactoryAddWorkspaceFolder(workspace: String!, folder: WorkspaceFolderInput!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Remove a folder from a workspace's `folders` array (D5). Metadata only —
+  nothing on disk is deleted. Accepts either the absolute path or the path
+  string the file stores.
+  """
+  ReactoryRemoveWorkspaceFolder(workspace: String!, folderPath: String!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Delete a `.code-workspace` file. Its folders are left exactly as they are.
+  Refuses a path that is not a `.code-workspace` file.
+  """
+  ReactoryDeleteWorkspace(workspace: String!): ReactoryWorkspaceDeleteResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Fetch, then fast-forward the branch HEAD is on in `folder`'s repository.
+
+  `--ff-only` (or `--rebase` when `rebase` is set) means git refuses rather than
+  opening a merge editor: a diverged branch is `NON_FAST_FORWARD`, local changes
+  in the way are `DIRTY_WORKING_TREE`.
+
+  `credentialRef` names an entry in the caller's own secret wallet; a token is
+  never an argument. Left out, a remote that needs a credential answers
+  `AUTH_FAILED` at once rather than prompting.
+  """
+  ReactoryWorkspaceGitPull(workspace: String!, folder: String!, remote: String, branch: String, rebase: Boolean, credentialRef: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Push the current branch — or `branch` when named — of `folder`'s repository.
+  `setUpstream` sets the upstream on the first push (`-u`). Never forces: a push
+  that would overwrite a commit the remote has is `NON_FAST_FORWARD`.
+  """
+  ReactoryWorkspaceGitPush(workspace: String!, folder: String!, remote: String, branch: String, setUpstream: Boolean, credentialRef: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Create a branch. `checkout` switches to it as well; `startPoint` is the commit
+  or branch to start it from (HEAD when left out). A name that already exists is
+  `BRANCH_EXISTS`.
+  """
+  ReactoryWorkspaceGitCreateBranch(workspace: String!, folder: String!, name: String!, checkout: Boolean, startPoint: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """Switch `folder`'s repository to an existing branch. A missing branch is `BRANCH_NOT_FOUND`."""
+  ReactoryWorkspaceGitCheckout(workspace: String!, folder: String!, name: String!): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Delete the branch `name` — locally, and on `remote` when `deleteRemote` is set.
+
+  `-d` refuses to delete a branch whose commits are not merged
+  (`BRANCH_NOT_MERGED`); `force` asks for `-D`. `deleteRemote` deletes the remote
+  branch first, so a branch the remote does not have is `BRANCH_NOT_FOUND` and
+  leaves both sides as they were. The branch that is checked out cannot be
+  deleted (`BRANCH_CHECKED_OUT`).
+  """
+  ReactoryWorkspaceGitDeleteBranch(workspace: String!, folder: String!, name: String!, remote: String, deleteRemote: Boolean, force: Boolean, credentialRef: String): ReactoryGitOpResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Create a folder inside one of the workspace's folders (WP-03, decision D5).
+
+  `folder` is the workspace folder, named as the file stores it, by its label,
+  or by the absolute path the read model returns. `path` is the folder to create
+  the new one in — absolute, or relative to `folder`; `.` and a blank path both
+  mean the workspace folder itself. `name` is the new leaf name.
+
+  The workspace file is not touched: this writes to disk only, and it never
+  deletes. That is the point of D5 — removing a folder from a workspace stays
+  metadata only, and this is the separate, explicit action.
+  """
+  ReactoryWorkspaceCreateFolder(workspace: String!, folder: String!, path: String!, name: String!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Create a file inside one of the workspace's folders (WP-03, decision D5).
+  `content` is written as it stands; left out, the file is created empty. An
+  existing file is never overwritten (`ITEM_EXISTS`).
+  """
+  ReactoryWorkspaceCreateFile(workspace: String!, folder: String!, path: String!, name: String!, content: String): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Rename a file or folder inside one of the workspace's folders (WP-03, D5), in
+  the folder it already sits in. `path` is the item, `name` its new leaf name.
+  A symbolic link is never renamed (`PATH_OUTSIDE_WORKSPACE`), and a workspace
+  folder itself cannot be renamed here (`INVALID_PATH`).
+  """
+  ReactoryWorkspaceRenameItem(workspace: String!, folder: String!, path: String!, name: String!): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+  """
+  Delete a file or folder inside one of the workspace's folders (WP-03, D5).
+
+  A folder that still holds something is refused with `DIRECTORY_NOT_EMPTY`
+  unless `recursive` is true; when it is refused, nothing is removed. A symbolic
+  link is never followed: one named as the item is refused
+  (`PATH_OUTSIDE_WORKSPACE`), and one inside a folder deleted recursively is
+  unlinked while its target is left alone. A workspace folder itself cannot be
+  deleted here (`INVALID_PATH`) — removing it from the workspace is metadata
+  only, and deleting it is a deliberate action outside the workspace.
+  """
+  ReactoryWorkspaceDeleteItem(workspace: String!, folder: String!, path: String!, recursive: Boolean): ReactoryWorkspaceResult @auth(roles: ["USER", "ADMIN"])
+
+}

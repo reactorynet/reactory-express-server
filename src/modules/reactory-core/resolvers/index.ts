@@ -6,6 +6,7 @@ import BusinessUnitResolver from './Organization/BusinessUnitResolver';
 import TeamResolver from './Organization/TeamResolver';
 import ReactoryContent from './ReactoryContent';
 import ReactoryArtifactResolver from './ReactoryArtifact';
+import ReactoryUserSecretResolver from './ReactoryUserSecret';
 import UserEmail from './Emails/UserEmails';
 import TemplateResolver from './Template/TemplateResolver';
 import { 
@@ -19,6 +20,7 @@ import ReactorySQLResolver from './SQL/ReactorySQLResolver';
 import ReactoryGraphQLResolver from './GraphQL/ReactoryGraphQLResolver';
 import ReactoryCacheResolver from './Cache/CacheResolver';
 import ReactoryFileResolver from './ReactoryFile/ReactoryFile';
+import ReactoryWorkspaceResolver from './ReactoryWorkspace';
 import SupportResolver from './Support/SupportResolver';
 import CommentResolver from './Comment/Comment';
 import Resources from './System/Resources';
@@ -56,11 +58,13 @@ export default mergeGraphResolver([
   UserKeychainResolver,
   ReactoryContent,
   ReactoryArtifactResolver,
+  ReactoryUserSecretResolver,
   ProfileResolver,
   ReactorySQLResolver,
   ReactoryGraphQLResolver,
   ReactoryCacheResolver,
   ReactoryFileResolver,
+  ReactoryWorkspaceResolver,
   TemplateResolver,
   SupportResolver,
   CommentResolver,

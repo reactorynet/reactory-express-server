@@ -9,7 +9,7 @@
  * Needs a live MongoDB, so it is listed in `test/integrationSuites.js` and runs
  * from `jest.integration.config.ts`, never in the unit pass. It connects to
  * `USER_KEYCHAIN_MONGO_URI`, or else `MONGOOSE`. It creates the model's indexes
- * on `reactory_user_secrets` (as server startup does) and writes documents for
+ * on `reactory_user_keychain_secrets` (as server startup does) and writes documents for
  * two user ids generated for the run, with keys generated for the run. It
  * deletes only documents with those user ids and never drops anything.
  *

@@ -168,7 +168,7 @@ On a single instance, steps 1 and 2 can be one change.
 
 ### Re-encrypting stored secrets
 
-The keychain (`core.UserKeychainService`) stores each user's secrets in the MongoDB collection `reactory_user_secrets`. `bin/rotate-user-secrets.sh` walks that collection and re-encrypts every record that is not under the active key. It reads the keyring and `MONGOOSE` the same way the server does, from `./.env` or the file given with `--env-file`.
+The keychain (`core.UserKeychainService`) stores each user's secrets in the MongoDB collection `reactory_user_keychain_secrets`. `bin/rotate-user-secrets.sh` walks that collection and re-encrypts every record that is not under the active key. It reads the keyring and `MONGOOSE` the same way the server does, from `./.env` or the file given with `--env-file`.
 
 ```bash
 # Dry run: decrypts every record that needs rotation, writes nothing.

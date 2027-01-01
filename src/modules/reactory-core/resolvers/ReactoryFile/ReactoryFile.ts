@@ -294,7 +294,7 @@ export type ReactoryCloseFileSessionResult =
   | ReactoryFileSessionCloseSuccess
   | ReactoryFileError;
 
-export type ReactoryFileScope = 'server' | 'user';
+export type ReactoryFileScope = 'server' | 'user' | 'workspace';
 
 export type ReactoryWriteFileInput = {
   path: string;
@@ -303,6 +303,8 @@ export type ReactoryWriteFileInput = {
   encoding?: string;
   force?: boolean;
   scope?: ReactoryFileScope;
+  /** Path of the `.code-workspace` file; required when scope is `workspace`. */
+  workspace?: string;
 };
 
 /**
@@ -603,6 +605,103 @@ class ReactoryFile {
         __typename: "ReactoryFileUploadError",
         error: "File upload failed",
         message: error.message || "An unexpected error occurred.",
+      };
+    }
+  }
+
+  @mutation("ReactoryShareFile")
+  async shareFile(
+    obj: any,
+    params: {
+      input: {
+        fileId: string;
+        userEmails?: string[];
+        userIds?: string[];
+        roles?: string[];
+      };
+    },
+    context: Reactory.Server.IReactoryContext
+  ): Promise<any> {
+    return this.applyShare(params?.input, context, (service, input) =>
+      service.shareFile(input.fileId, input)
+    );
+  }
+
+  @mutation("ReactoryRevokeShare")
+  async revokeShare(
+    obj: any,
+    params: {
+      input: {
+        fileId: string;
+        userEmails?: string[];
+        userIds?: string[];
+        roles?: string[];
+      };
+    },
+    context: Reactory.Server.IReactoryContext
+  ): Promise<any> {
+    return this.applyShare(params?.input, context, (service, input) =>
+      service.revokeFileShare(input.fileId, input)
+    );
+  }
+
+  /**
+   * Shared body of ReactoryShareFile / ReactoryRevokeShare: run the service call
+   * and map its outcome (or refusal) onto the GraphQL union.
+   */
+  private async applyShare(
+    input: { fileId: string; userEmails?: string[]; userIds?: string[]; roles?: string[] },
+    context: Reactory.Server.IReactoryContext,
+    run: (service: any, input: any) => Promise<any>
+  ): Promise<any> {
+    context.log("ReactoryFile.applyShare", input, "debug", "ReactoryFile.ts");
+    if (!context.user?._id) {
+      return {
+        __typename: "ReactoryFileShareError",
+        error: "Unauthorized",
+        message: "You must be logged in to share files.",
+      };
+    }
+    if (!input?.fileId) {
+      return {
+        __typename: "ReactoryFileShareError",
+        error: "InvalidInput",
+        message: "fileId is required.",
+      };
+    }
+
+    try {
+      const service = context.getService(
+        "core.ReactoryFileService@1.0.0"
+      ) as any;
+      const file = await run(service, input);
+
+      if (!file) {
+        return {
+          __typename: "ReactoryFileShareError",
+          error: "FileNotFound",
+          message: "The specified file does not exist.",
+        };
+      }
+
+      const sharedWith = (file.permissions ?? [])
+        .reduce((ids: string[], entry: any) => {
+          (entry?.usersIncluded ?? []).forEach((id: any) => ids.push(String(id)));
+          return ids;
+        }, []);
+
+      return {
+        __typename: "ReactoryFileShareSuccess",
+        success: true,
+        file,
+        sharedWith: Array.from(new Set(sharedWith)),
+      };
+    } catch (error) {
+      context.log("Error sharing file", error, "error", "ReactoryFile.ts");
+      return {
+        __typename: "ReactoryFileShareError",
+        error: "ShareFailed",
+        message: error?.message || "The share could not be applied.",
       };
     }
   }
@@ -957,7 +1056,7 @@ class ReactoryFile {
   @query("ReactoryReadFile")
   async readFile(
     _obj: any,
-    params: { path: string; scope?: ReactoryFileScope },
+    params: { path: string; scope?: ReactoryFileScope; workspace?: string },
     context: Reactory.Server.IReactoryContext,
   ): Promise<ReactoryReadFileResult> {
     try {
@@ -965,7 +1064,11 @@ class ReactoryFile {
         "core.ReactoryFileService@1.0.0",
       ) as unknown as ReactoryFileService;
       const scope = params.scope ?? "server";
-      const result = await svc.readFileContent(params.path, scope);
+      // `workspace` is only passed on for the scope that uses it, so the
+      // server-scope and user-scope call shapes stay exactly as they were.
+      const result = scope === "workspace"
+        ? await svc.readFileContent(params.path, scope, params.workspace)
+        : await svc.readFileContent(params.path, scope);
       return {
         __typename: "ReactoryFileContent",
         path: params.path,
@@ -1007,13 +1110,22 @@ class ReactoryFile {
             .update(Buffer.from(input.content, "utf-8"))
             .digest("hex")
             .slice(0, 16);
-          const sessionId = mgr.sessionIdFor(
-            context.partner.key,
-            input.path,
-            scope,
-            context.user,
-            context.partner,
-          );
+          const sessionId = scope === "workspace"
+            ? mgr.sessionIdFor(
+                context.partner.key,
+                input.path,
+                scope,
+                context.user,
+                context.partner,
+                input.workspace,
+              )
+            : mgr.sessionIdFor(
+                context.partner.key,
+                input.path,
+                scope,
+                context.user,
+                context.partner,
+              );
           mgr.noteLocalWrite(sessionId, nextRevision);
         } catch {
           // noteLocalWrite is best-effort; a miss just means the originator
@@ -1021,13 +1133,22 @@ class ReactoryFile {
         }
       }
 
-      const result = await svc.writeFileContent(
-        input.path,
-        input.content,
-        input.baseRevision,
-        input.force === true,
-        scope,
-      );
+      const result = scope === "workspace"
+        ? await svc.writeFileContent(
+            input.path,
+            input.content,
+            input.baseRevision,
+            input.force === true,
+            scope,
+            input.workspace,
+          )
+        : await svc.writeFileContent(
+            input.path,
+            input.content,
+            input.baseRevision,
+            input.force === true,
+            scope,
+          );
       return {
         __typename: "ReactoryFileWriteSuccess",
         path: input.path,
@@ -1044,7 +1165,7 @@ class ReactoryFile {
   @mutation("ReactoryOpenFileSession")
   async openFileSession(
     _obj: any,
-    params: { path: string; scope?: ReactoryFileScope },
+    params: { path: string; scope?: ReactoryFileScope; workspace?: string },
     context: Reactory.Server.IReactoryContext,
   ): Promise<ReactoryOpenFileSessionResult> {
     try {
@@ -1056,22 +1177,37 @@ class ReactoryFile {
           message: "Admin or Developer role required.",
         };
       }
-      if (scope === "user" && !context.user?._id) {
+      if ((scope === "user" || scope === "workspace") && !context.user?._id) {
         return {
           __typename: "ReactoryFileError",
           code: "ACCESS_DENIED",
           message: "Authentication required.",
         };
       }
+      if (scope === "workspace" && (params.workspace ?? "").trim().length === 0) {
+        return {
+          __typename: "ReactoryFileError",
+          code: "INVALID_PATH",
+          message: 'A workspace is required for scope "workspace"',
+        };
+      }
       const mgr = context.getService(
         "core.FileSSETransportManager@1.0.0",
       ) as unknown as FileSSETransportManager;
-      const session = await mgr.openSession({
-        path: params.path,
-        user: context.user,
-        partner: context.partner,
-        scope,
-      });
+      const session = scope === "workspace"
+        ? await mgr.openSession({
+            path: params.path,
+            user: context.user,
+            partner: context.partner,
+            scope,
+            workspace: params.workspace,
+          })
+        : await mgr.openSession({
+            path: params.path,
+            user: context.user,
+            partner: context.partner,
+            scope,
+          });
       return {
         __typename: "ReactoryFileSession",
         sessionId: session.sessionId,

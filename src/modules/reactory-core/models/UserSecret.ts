@@ -5,9 +5,13 @@ const { ObjectId } = mongoose.Schema.Types;
 /**
  * One secret in a user's keychain (WP-11, design decision D4).
  *
- * Secrets live in their own collection, `reactory_user_secrets`, not in
+ * Secrets live in their own collection, `reactory_user_keychain_secrets`, not in
  * `user.authentications`. A secret belongs to one user in one Reactory client
  * and is unique on `userId`, `clientId` and `name`.
+ *
+ * The keychain and the secret wallet (`ReactorUserSecret`) are separate stores
+ * with separate collections: each has its own fields and its own unique index,
+ * and the rotation script walks keychain records only.
  *
  * The value is stored only as the record written by `security/secretCrypto`:
  * `ciphertext`, `kid` (the keyring entry it was written under) and `salt`. The
@@ -82,7 +86,7 @@ UserSecretSchema.index({ kid: 1 });
 const UserSecretModel = mongoose.model<IUserSecretDocument>(
   'UserSecret',
   UserSecretSchema,
-  'reactory_user_secrets',
+  'reactory_user_keychain_secrets',
 );
 
 export default UserSecretModel;
