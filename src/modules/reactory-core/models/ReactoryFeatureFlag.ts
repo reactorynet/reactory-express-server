@@ -38,6 +38,14 @@ export const ReactoryFeatureFlagSchema = new mongoose.Schema<Reactory.Server.IRe
 });
 
 /**
+ * A flag definition is identified by its FQN (`nameSpace.name@version`) — the
+ * same triple the catalogue seed upserts on. The unique index makes "no
+ * duplicates" a database guarantee, including when two server instances seed
+ * the catalogue at the same moment.
+ */
+ReactoryFeatureFlagSchema.index({ nameSpace: 1, name: 1, version: 1 }, { unique: true });
+
+/**
  * Schema for IReactoryFeatureFlagValue - a configured instance of a feature flag
  * bound to a specific partner/application. These are embedded in ReactoryClient.
  */

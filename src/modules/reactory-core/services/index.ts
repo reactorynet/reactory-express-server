@@ -24,6 +24,7 @@ import ReactoryContentService from './ReactoryContentService';
 import { ReactoryArtifactServiceDefinition } from './ReactoryArtifactService';
 import ReactoryNLPService from './ReactoryNLPService';
 import ReactoryModelRegistry from "./ReactoryModelRegistryService";
+import FeatureFlagCatalogueService from './FeatureFlagCatalogueService';
 import ReactorySearchService from "./ReactorySearchService";
 import { RedisService } from "./RedisService";
 import RateLimiterService from './RateLimiterService';
@@ -70,6 +71,7 @@ const services = [
   ReactoryArtifactServiceDefinition,
   ReactoryNLPService,
   ReactoryModelRegistry,
+  FeatureFlagCatalogueService,
   ReactorySearchService,
   ReactorySQLService.reactory,
   RedisService,
