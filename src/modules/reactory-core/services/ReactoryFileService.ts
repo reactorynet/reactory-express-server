@@ -14,6 +14,10 @@ import logger from "@reactory/server-core/logging";
 import { template } from "lodash";
 import { roles } from "@reactory/server-core/authentication/decorators";
 import safeUrl, { safeCDNUrl } from '@reactory/server-core/utils/url/safeUrl';
+import { WorkspaceError, parseWorkspaceFile, resolveFolderPath } from './ReactoryWorkspaceService/workspaceFile';
+import { resolveWorkspaceContentPath } from './ReactoryWorkspaceService/workspaceContent';
+import { appendCdnAssetToken } from '@reactory/server-core/utils/url/assetTokenUrl';
+import { fileAclGrantsUser } from './FileAccessControl';
 const { APP_DATA_ROOT, CDN_ROOT } = process.env;
 
 // One shared collator: `localeCompare` with an options object builds a new
@@ -47,6 +51,31 @@ interface IFileDownloadResult {
 }
 
 /**
+ * Where a `<File />` operation may point.
+ *
+ * - `server`: rooted at APP_DATA_ROOT. ADMIN/DEVELOPER only.
+ * - `user`: rooted at the caller's home folder.
+ * - `workspace`: confined to the folders a `.code-workspace` file lists, which
+ *   is what lets a workspace folder *outside* the caller's home be previewed and
+ *   edited (WP-02, finding F3). The workspace file itself must be one the caller
+ *   may reach — see `ReactoryWorkspaceService/workspaceContent.ts`.
+ */
+export type ReactoryFileContentScope = "server" | "user" | "workspace";
+
+/**
+ * Turn a `WorkspaceError` from the path-scope guards into the `ApiError` the
+ * resolvers already map onto `ReactoryFileError`. The code is preserved:
+ * `INVALID_PATH` for a malformed path or `..`, `PATH_OUTSIDE_WORKSPACE` for a
+ * path (or symlink) outside the workspace's folders, `WORKSPACE_NOT_FOUND` /
+ * `WORKSPACE_INVALID` for the workspace file itself.
+ */
+function asScopeApiError(err: WorkspaceError): ApiError {
+  const meta: any = { code: err.code };
+  if (err.details) meta.details = err.details;
+  return new ApiError(err.message, meta);
+}
+
+/**
  * True when `candidate` is `parent` itself or lives underneath it.
  */
 function isPathInsideOrEqual(candidate: string, parent: string): boolean {
@@ -54,66 +83,6 @@ function isPathInsideOrEqual(candidate: string, parent: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function stripJsonComments(jsonString: string): string {
-  let insideString = false;
-  let insideSingleComment = false;
-  let insideMultiComment = false;
-  let result = '';
-
-  for (let i = 0; i < jsonString.length; i++) {
-    const char = jsonString[i];
-    const nextChar = jsonString[i + 1];
-
-    if (insideSingleComment) {
-      if (char === '\n' || char === '\r') {
-        insideSingleComment = false;
-        result += char;
-      }
-      continue;
-    }
-
-    if (insideMultiComment) {
-      if (char === '*' && nextChar === '/') {
-        insideMultiComment = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (insideString) {
-      result += char;
-      if (char === '\\') {
-        result += nextChar;
-        i++;
-      } else if (char === '"') {
-        insideString = false;
-      }
-      continue;
-    }
-
-    if (char === '"') {
-      insideString = true;
-      result += char;
-      continue;
-    }
-
-    if (char === '/' && nextChar === '/') {
-      insideSingleComment = true;
-      i++;
-      continue;
-    }
-
-    if (char === '/' && nextChar === '*') {
-      insideMultiComment = true;
-      i++;
-      continue;
-    }
-
-    result += char;
-  }
-
-  return result.replace(/,(\s*[}\]])/g, '$1');
-}
 
 export class ReactoryFileService
   implements Reactory.Service.IReactoryFileService
@@ -215,28 +184,20 @@ export class ReactoryFileService
       let workspaceFolders: { name: string; path: string }[] = [];
 
       try {
-        const fileContent = fs.readFileSync(workspaceFilePath, "utf8");
-        const cleanContent = stripJsonComments(fileContent);
-        const workspaceJson = JSON.parse(cleanContent);
+        // One JSONC reader for the whole feature (ReactoryWorkspaceService owns
+        // it): comments, trailing commas and a BOM, the dialect VS Code writes.
+        const { entries } = parseWorkspaceFile(fs.readFileSync(workspaceFilePath, "utf8"));
 
-        if (Array.isArray(workspaceJson.folders)) {
-          workspaceJson.folders.forEach((f: { name?: string; path: string }) => {
-            if (!f || !f.path) return;
-            let resolvedFolderPath: string;
-            if (path.isAbsolute(f.path)) {
-              resolvedFolderPath = f.path;
-            } else {
-              resolvedFolderPath = path.resolve(workspaceDir, f.path);
-            }
-            const folderName = f.name || path.basename(resolvedFolderPath);
-            if (fs.existsSync(resolvedFolderPath)) {
-              workspaceFolders.push({
-                name: folderName,
-                path: resolvedFolderPath,
-              });
-            }
-          });
-        }
+        entries.forEach((f) => {
+          const resolvedFolderPath = resolveFolderPath(workspaceDir, f.path);
+          const folderName = f.name || path.basename(resolvedFolderPath);
+          if (fs.existsSync(resolvedFolderPath)) {
+            workspaceFolders.push({
+              name: folderName,
+              path: resolvedFolderPath,
+            });
+          }
+        });
       } catch (err) {
         logger.error(`ReactoryFileService.getUserFiles: Failed to parse workspace file ${workspaceFilePath}`, err);
         return emptyWorkspaceListing();
@@ -370,6 +331,27 @@ export class ReactoryFileService
         const filePath = path.join(absoluteFolder, dirent.name);
         const stats = fs.statSync(filePath);
         const ext = path.extname(dirent.name).replace(".", "");
+
+        // ONE normalised string feeds BOTH the URL and the token.
+        //
+        // The link points into the user's private profile folder, which the CDN
+        // only serves to the owner (or a share). Minting a short-lived token for
+        // THIS caller keeps the explorer's preview and download links working —
+        // see REACTORY-302016408/20261231/4075309483.
+        //
+        // The token is bound to the path it signs, so the path must be EXACTLY
+        // the one the browser will request. Building it separately from the URL
+        // is how it broke before: `linkRootPath` is the caller's root path, which
+        // is "/" for the default listing, so a segment-array join produced
+        // "profiles/{uid}/home///note.md" while the URL said
+        // "profiles/{uid}/home/note.md" and the token never verified. path.join
+        // collapses the separators once, and safeCDNUrl's own collapse cannot
+        // then diverge from the signed path.
+        const linkRelativePath = path
+          .join("profiles", userId.toString(), "home", linkRootPath, dirent.name)
+          .split(path.sep)
+          .join("/");
+
         //@ts-ignore
         files.push({
           _id: new ObjectId(),
@@ -377,13 +359,9 @@ export class ReactoryFileService
           mimetype: this.getMimeType(ext) || "application/octet-stream",
           alias: dirent.name,
           size: stats.size,
-          link: safeCDNUrl(path.join(
-            "profiles",
-            userId.toString(),
-            "home",
-            linkRootPath,
-            dirent.name
-          )),
+          link: appendCdnAssetToken(safeCDNUrl(linkRelativePath), linkRelativePath, {
+            userId: userId?.toString?.(),
+          }),
           hash: Hash(filePath),
           uploadedBy: this.context.user._id,
           createdAt: stats.birthtime,
@@ -752,12 +730,33 @@ export class ReactoryFileService
    *   template expansion. ADMIN/DEVELOPER only (caller enforces).
    * - `user` scope: rooted at the current user's home folder. No template
    *   expansion — paths are always relative to the user's home.
+   * - `workspace` scope: confined to the folders the named `.code-workspace`
+   *   file lists (`workspace` is the path of that file). No home-root
+   *   confinement — that is what lets a workspace folder outside home be
+   *   previewed and edited (finding F3).
    */
   private resolveContentPath(
     inputPath: string,
-    scope: "server" | "user" = "server",
+    scope: ReactoryFileContentScope = "server",
+    workspace?: string,
   ): string {
     const appDataRoot = process.env.APP_DATA_ROOT ?? APP_DATA_ROOT;
+
+    if (scope === "workspace") {
+      const userId = this.context?.user?._id?.toString();
+      if (!userId) {
+        throw new ApiError("Authentication required.", { code: "ACCESS_DENIED" });
+      }
+      try {
+        return resolveWorkspaceContentPath(inputPath, workspace, {
+          userId,
+          partnerId: this.context?.partner?._id?.toString(),
+        });
+      } catch (err) {
+        if (err instanceof WorkspaceError) throw asScopeApiError(err);
+        throw err;
+      }
+    }
 
     if (scope === "user") {
       const rootAbs = path.resolve(this.userHomeRoot());
@@ -816,8 +815,24 @@ export class ReactoryFileService
    * - server: ADMIN/DEVELOPER only.
    * - user: any authenticated user (confinement to their own home is enforced
    *   by `resolveContentPath('user')`).
+   * - workspace: any authenticated user, given the workspace file. Ownership is
+   *   proved when the file is resolved: it must sit in the caller's own home or
+   *   their own `REACTOR_WORKSPACE_ROOT/<userId>`, so another user's workspace
+   *   is never reachable here. A missing descriptor is refused rather than
+   *   defaulted, so nothing is read without one.
    */
-  private assertContentAccess(scope: "server" | "user"): void {
+  private assertContentAccess(scope: ReactoryFileContentScope, workspace?: string): void {
+    if (scope === "workspace") {
+      if (!this.context.user?._id) {
+        throw new ApiError("Authentication required.", { code: "ACCESS_DENIED" });
+      }
+      if (typeof workspace !== "string" || workspace.trim().length === 0) {
+        throw new ApiError('A workspace is required for scope "workspace"', {
+          code: "INVALID_PATH",
+        });
+      }
+      return;
+    }
     if (scope === "user") {
       if (!this.context.user?._id) {
         throw new ApiError("Authentication required.", { code: "ACCESS_DENIED" });
@@ -835,12 +850,16 @@ export class ReactoryFileService
    * Read a text file's contents plus a deterministic revision hash.
    * Revision = sha256(content) first 16 hex chars.
    *
-   * @param scope - 'server' (ADMIN/DEVELOPER, rooted at APP_DATA_ROOT) or
-   *   'user' (any authenticated user, rooted at their home folder).
+   * @param scope - 'server' (ADMIN/DEVELOPER, rooted at APP_DATA_ROOT),
+   *   'user' (any authenticated user, rooted at their home folder) or
+   *   'workspace' (the folders a `.code-workspace` file lists).
+   * @param workspace - path of the `.code-workspace` file; required for
+   *   'workspace' and ignored otherwise.
    */
   async readFileContent(
     inputPath: string,
-    scope: "server" | "user" = "server",
+    scope: ReactoryFileContentScope = "server",
+    workspace?: string,
   ): Promise<{
     content: string;
     revision: string;
@@ -848,9 +867,9 @@ export class ReactoryFileService
     bytes: number;
     modified: Date;
   }> {
-    this.assertContentAccess(scope);
+    this.assertContentAccess(scope, workspace);
 
-    const absolute = this.resolveContentPath(inputPath, scope);
+    const absolute = this.resolveContentPath(inputPath, scope, workspace);
 
     if (!fs.existsSync(absolute)) {
       throw new ApiError(`File not found: ${inputPath}`, {
@@ -884,16 +903,20 @@ export class ReactoryFileService
    * Optimistic concurrency: if `baseRevision` is provided and the on-disk
    * revision differs, throws STALE_REVISION unless `force === true`.
    *
-   * @param scope - 'server' (ADMIN/DEVELOPER) or 'user' (owner-scoped).
+   * @param scope - 'server' (ADMIN/DEVELOPER), 'user' (owner-scoped) or
+   *   'workspace' (the folders a `.code-workspace` file lists).
+   * @param workspace - path of the `.code-workspace` file; required for
+   *   'workspace' and ignored otherwise.
    */
   async writeFileContent(
     inputPath: string,
     content: string,
     baseRevision?: string,
     force?: boolean,
-    scope: "server" | "user" = "server",
+    scope: ReactoryFileContentScope = "server",
+    workspace?: string,
   ): Promise<{ revision: string; savedAt: Date; bytesWritten: number }> {
-    this.assertContentAccess(scope);
+    this.assertContentAccess(scope, workspace);
 
     const buffer = Buffer.from(content, "utf-8");
     if (buffer.byteLength > MAX_EDITABLE_BYTES) {
@@ -903,7 +926,7 @@ export class ReactoryFileService
       );
     }
 
-    const absolute = this.resolveContentPath(inputPath, scope);
+    const absolute = this.resolveContentPath(inputPath, scope, workspace);
 
     if (baseRevision && fs.existsSync(absolute) && force !== true) {
       const currentBuffer = fs.readFileSync(absolute);
@@ -945,8 +968,12 @@ export class ReactoryFileService
    * Public helper so callers (e.g. FileSSETransportManager, resolvers) can
    * resolve a scoped path to an absolute path without reaching into internals.
    */
-  resolveScopedPath(inputPath: string, scope: "server" | "user"): string {
-    return this.resolveContentPath(inputPath, scope);
+  resolveScopedPath(
+    inputPath: string,
+    scope: ReactoryFileContentScope,
+    workspace?: string,
+  ): string {
+    return this.resolveContentPath(inputPath, scope, workspace);
   }
 
   async downloadFile(
@@ -1199,13 +1226,35 @@ export class ReactoryFileService
   }
 
   /**
-   * A file is readable by: an ADMIN, its owner/uploader, or anybody once it is
-   * marked public or published.
+   * Roles the caller holds, for the role-based branch of a file ACL.
+   */
+  private callerRoles(): string[] {
+    const held: string[] = [];
+    const user: any = this.context?.user;
+    if (Array.isArray(user?.roles)) held.push(...user.roles.map((role: any) => String(role)));
+    for (const role of ['USER', 'ADMIN', 'DEVELOPER']) {
+      try {
+        if (this.context?.hasRole?.(role) === true && !held.includes(role)) held.push(role);
+      } catch {
+        // A context that throws on hasRole simply does not hold the role.
+      }
+    }
+    return held;
+  }
+
+  /**
+   * A file is readable by: an ADMIN, its owner/uploader, anybody once it is
+   * marked public or published, or a caller an ACL entry explicitly includes.
+   *
+   * The ACL branch is the same evaluation the served-asset route uses
+   * (`FileAccessControl.fileAclGrantsUser`), so "the API says you may read it"
+   * and "the CDN will serve it to you" cannot disagree.
    */
   private canReadFile(file: Reactory.Models.IReactoryFileModel): boolean {
     if (this.isAdmin()) return true;
     if (this.isFileOwner(file)) return true;
-    return file.public === true || file.published === true;
+    if (file.public === true || file.published === true) return true;
+    return fileAclGrantsUser(file, { userId: this.callerId(), roles: this.callerRoles() });
   }
 
   /**
@@ -1267,6 +1316,141 @@ export class ReactoryFileService
     await file.save();
     return file;
   }
+  /**
+   * Share ONE file with specific people.
+   *
+   * This is the piece that did not exist: the only access model a file had was
+   * the global `public`/`published` flag, so sharing a file with a single
+   * colleague was not expressible. A share is an ACL entry
+   * (`permissions.usersIncluded`, or a role grant) on THIS file — never on a
+   * folder, so sharing one document can never publish the user's home folder.
+   *
+   * OWNER or ADMIN only. Revoked by `revokeFileShare`.
+   */
+  @roles(["USER", "ADMIN"])
+  async shareFile(
+    id: string,
+    grant: { userEmails?: string[]; userIds?: string[]; roles?: string[] }
+  ): Promise<Reactory.Models.IReactoryFileModel> {
+    const file = await this.loadFileModel(id);
+    if (!file) return null;
+    if (this.isAdmin() === false && this.isFileOwner(file) === false) {
+      throw new InsufficientPermissions(
+        `User [${this.callerId() ?? 'anonymous'}] does not have permissions to share this file`,
+        { id }
+      );
+    }
+
+    const userIds = new Set<string>();
+    for (const candidate of grant?.userIds ?? []) {
+      if (ObjectId.isValid(String(candidate))) userIds.add(String(candidate));
+    }
+
+    const emails = (grant?.userEmails ?? [])
+      .map((email: any) => String(email).trim().toLowerCase())
+      .filter((email: string) => email.length > 0);
+
+    if (emails.length > 0) {
+      // Required lazily so importing the file service does not load every model.
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const User = require('@reactory/server-modules/reactory-core/models/User').default;
+      const users: any[] = await User.find({ email: { $in: emails } }).select('_id').lean();
+      users.forEach((user: any) => userIds.add(String(user._id)));
+    }
+
+    const existing: any[] = Array.isArray(file.permissions)
+      ? (file.permissions as any[])
+      : [];
+    const first: any = existing.length > 0 && existing[0] ? existing[0] : {};
+
+    const includedIds = (first.usersIncluded ?? []).map((value: any) => String(value));
+
+    userIds.forEach((value: string) => {
+      if (!includedIds.includes(value)) includedIds.push(value);
+    });
+
+    const roles = Array.from(new Set([
+      ...(first.roles ?? []).map((role: any) => String(role)),
+      ...(grant?.roles ?? []).map((role: any) => String(role)),
+    ]));
+
+    const entry = {
+      roles,
+      usersIncluded: includedIds.map((value: string) => new ObjectId(value)),
+      usersExcluded: first.usersExcluded ?? [],
+      partnersIncluded: first.partnersIncluded ?? [],
+      partnersExcluded: first.partnersExcluded ?? [],
+    };
+
+    (file as any).permissions = [entry, ...existing.slice(1)];
+    await file.save();
+
+    logger.debug(`Shared file ${id} with ${includedIds.length} user(s) and ${roles.length} role(s)`);
+    return file;
+  }
+
+  /**
+   * Revoke a share previously granted by `shareFile`.
+   *
+   * Removes the named users/roles from the ACL entry; when nothing is left the
+   * entry is dropped entirely, returning the file to owner-only.
+   */
+  @roles(["USER", "ADMIN"])
+  async revokeFileShare(
+    id: string,
+    grant: { userEmails?: string[]; userIds?: string[]; roles?: string[] }
+  ): Promise<Reactory.Models.IReactoryFileModel> {
+    const file = await this.loadFileModel(id);
+    if (!file) return null;
+    if (this.isAdmin() === false && this.isFileOwner(file) === false) {
+      throw new InsufficientPermissions(
+        `User [${this.callerId() ?? 'anonymous'}] does not have permissions to revoke a share on this file`,
+        { id }
+      );
+    }
+
+    const revokeIds = new Set<string>();
+    for (const candidate of grant?.userIds ?? []) {
+      if (ObjectId.isValid(String(candidate))) revokeIds.add(String(candidate));
+    }
+
+    const emails = (grant?.userEmails ?? [])
+      .map((email: any) => String(email).trim().toLowerCase())
+      .filter((email: string) => email.length > 0);
+
+    if (emails.length > 0) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const User = require('@reactory/server-modules/reactory-core/models/User').default;
+      const users: any[] = await User.find({ email: { $in: emails } }).select('_id').lean();
+      users.forEach((user: any) => revokeIds.add(String(user._id)));
+    }
+
+    const revokeRoles = new Set((grant?.roles ?? []).map((role: any) => String(role)));
+    const revokeEverything = revokeIds.size === 0 && revokeRoles.size === 0;
+
+    const existing: any[] = Array.isArray(file.permissions) ? (file.permissions as any[]) : [];
+    const remaining = existing
+      .map((entry: any) => {
+        if (revokeEverything) return null;
+        const usersIncluded = (entry?.usersIncluded ?? [])
+          .filter((value: any) => !revokeIds.has(String(value)));
+        const roles = (entry?.roles ?? [])
+          .filter((role: any) => !revokeRoles.has(String(role)));
+        const stillHasGrant =
+          usersIncluded.length > 0 || roles.length > 0
+          || (entry?.partnersIncluded ?? []).length > 0;
+        if (!stillHasGrant) return null;
+        return { ...entry, usersIncluded, roles };
+      })
+      .filter((entry: any) => entry !== null);
+
+    (file as any).permissions = remaining;
+    await file.save();
+
+    logger.debug(`Revoked share on file ${id}; ${remaining.length} ACL entry(ies) remain`);
+    return file;
+  }
+
   sync(): Promise<Reactory.Models.IReactoryFileModel[]> {
     throw new Error("Method not implemented.");
   }
