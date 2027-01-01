@@ -23,6 +23,11 @@
  * database. Production loaders require the mongoose models lazily, for the same
  * reason YamlFlowRuntime requires the context factory lazily: the YAML bridge
  * must not pull the whole app module graph in at import time.
+ *
+ * Each lazy `require` names its module with a string literal. The build's
+ * module alias plugin rewrites the `@reactory/...` prefix in literal
+ * specifiers only, so a specifier held in a variable would stay unresolved
+ * wherever nothing maps the alias at run time.
  */
 
 import type Reactory from '@reactorynet/reactory-core';
@@ -136,28 +141,36 @@ export interface WorkflowIdentityLoaders {
   findClientByKey(key: string): Promise<Reactory.Models.IReactoryClientDocument | null>;
 }
 
-function requireDefault(path: string): any {
-  // eslint-disable-next-line global-require, @typescript-eslint/no-var-requires, import/no-dynamic-require
-  const mod = require(path);
+function defaultExport(mod: any): any {
   return mod?.default || mod;
 }
 
+/* eslint-disable global-require, @typescript-eslint/no-var-requires */
+function mongooseModule(): any {
+  return defaultExport(require('mongoose'));
+}
+
+function userModel(): any {
+  return defaultExport(require('@reactory/server-modules/reactory-core/models/User'));
+}
+
+function reactoryClientModel(): any {
+  return defaultExport(require('@reactory/server-modules/reactory-core/models/ReactoryClient'));
+}
+/* eslint-enable global-require, @typescript-eslint/no-var-requires */
+
 const defaultLoaders: WorkflowIdentityLoaders = {
   async findUserById(id: string) {
-    const mongoose = requireDefault('mongoose');
     // A malformed id cannot name a user; findById would throw a CastError and
     // turn "no such user" into a retryable lookup failure.
-    if (!mongoose.isValidObjectId(id)) return null;
-    const UserModel = requireDefault('@reactory/server-modules/reactory-core/models/User');
-    return (await UserModel.findById(id).exec()) as Reactory.Models.IUserDocument | null;
+    if (!mongooseModule().isValidObjectId(id)) return null;
+    return (await userModel().findById(id).exec()) as Reactory.Models.IUserDocument | null;
   },
   async findUserByEmail(email: string) {
-    const UserModel = requireDefault('@reactory/server-modules/reactory-core/models/User');
-    return (await UserModel.findOne({ email }).exec()) as Reactory.Models.IUserDocument | null;
+    return (await userModel().findOne({ email }).exec()) as Reactory.Models.IUserDocument | null;
   },
   async findClientByKey(key: string) {
-    const ClientModel = requireDefault('@reactory/server-modules/reactory-core/models/ReactoryClient');
-    return (await ClientModel.findOne({ key }).exec()) as Reactory.Models.IReactoryClientDocument | null;
+    return (await reactoryClientModel().findOne({ key }).exec()) as Reactory.Models.IReactoryClientDocument | null;
   },
 };
 
