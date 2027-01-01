@@ -428,6 +428,127 @@ describe('WP-11 e2e matrix — hosted workspace root and a folder outside the ho
 
 /* -------------------------------------------------------------------------- */
 
+/**
+ * The ssh rule is the one thing about the git transport that is a deployment
+ * decision (REACTORY-302016408/20270101/2877480512).
+ *
+ * A hosted server holds no ssh key by decision D2, so an ssh remote is refused
+ * at the transport layer — and with its own code, `REMOTE_TRANSPORT_UNSUPPORTED`,
+ * because `AUTH_FAILED` says a credential was refused and here nothing was even
+ * connected to. A desktop install runs on the user's own machine as the user, so
+ * ssh is their own credential; that side is in the §6 suite below, which is a
+ * desktop install.
+ *
+ * Hosted is also this suite's fixture: no `IS_DESKTOP_INSTALL`, a CDN-served
+ * `APP_DATA_ROOT` and a workspace root outside it — so the workspace and its
+ * repository live in `REACTOR_WORKSPACE_ROOT/<userId>`, the way they do on a
+ * hosted install.
+ */
+describe('WP-11 — hosted: an ssh remote is refused with its own code (§6.4/§6.6)', () => {
+  let tmp: string;
+  let appData: string;
+  let workspaceRoot: string;
+  let repo: string;
+  let workspaceFile: string;
+  let savedEnv: Record<string, string | undefined>;
+  let service: ReactoryWorkspaceService;
+  let audit: { logAuditEvent: jest.Mock };
+  let wallet: { resolveForUse: jest.Mock };
+  let userId: string;
+
+  beforeEach(() => {
+    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-ssh-hosted-')));
+    appData = path.join(tmp, 'app-data');
+    workspaceRoot = path.join(tmp, 'reactor-workspaces');
+    [appData, workspaceRoot].forEach((dir) => fs.mkdirSync(dir, { recursive: true }));
+
+    savedEnv = {};
+    ENV_KEYS.forEach((key) => {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    });
+    process.env.APP_DATA_ROOT = appData;
+    process.env.REACTOR_WORKSPACE_ROOT = workspaceRoot;
+
+    userId = new ObjectId().toString();
+    repo = path.join(workspaceRoot, userId, 'projects', 'app');
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q', '-b', 'main']);
+    git(repo, ['config', 'commit.gpgsign', 'false']);
+    fs.writeFileSync(path.join(repo, 'f.txt'), 'one\n', 'utf8');
+    git(repo, ['add', 'f.txt']);
+    git(repo, ['commit', '-q', '-m', 'one']);
+    // An ssh remote, as a hosted user's own repository usually has. The upstream
+    // is recorded locally so the push reaches the transport layer (and not the
+    // "no upstream branch" refusal, which is a different answer entirely).
+    git(repo, ['remote', 'add', 'origin', 'git@github.com:reactorynet/nope.git']);
+    git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    git(repo, ['branch', '--set-upstream-to=origin/main', 'main']);
+
+    workspaceGit.clear();
+    audit = { logAuditEvent: jest.fn(async () => ({})) };
+    wallet = { resolveForUse: jest.fn(async () => null) };
+    // The caller has to be the user whose workspace root the repository sits in:
+    // the roots are per user, so the context carries the same id as the path.
+    const context: any = {
+      user: { _id: userId, email: 'ann@example.com' },
+      partner: { _id: new ObjectId(), key: 'reactory', featureFlags: FLAG_ON },
+      hasRole: jest.fn((role: string) => role === 'USER'),
+      getService: jest.fn((id: string) => {
+        if (id === 'core.ReactoryAuditService@1.0.0') return audit;
+        if (id === USER_SECRET_SERVICE_ID) return wallet;
+        throw new Error(`no service ${id}`);
+      }),
+      log: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+    };
+    service = new ReactoryWorkspaceService(
+      {} as any,
+      context,
+      undefined,
+      undefined,
+      new GitMutationLimiter({ max: 100, windowMs: 60_000 }),
+    );
+    workspaceFile = service.create({ name: 'hosted', folders: [{ name: 'App', path: repo }] }).path;
+  });
+
+  afterEach(() => {
+    ENV_KEYS.forEach((key) => {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    });
+    removeTree(tmp);
+  });
+
+  it('refuses as REMOTE_TRANSPORT_UNSUPPORTED, not AUTH_FAILED, and records that code on the audit row', async () => {
+    const error = await service.gitPush(workspaceFile, 'App').catch((err) => err);
+    expect(error).toBeInstanceOf(WorkspaceError);
+    // Not AUTH_FAILED: no credential was refused — nothing was connected to, so
+    // git stopped at the transport layer.
+    expect(error.code).toBe('REMOTE_TRANSPORT_UNSUPPORTED');
+    expect(error.message).toMatch(/supports https token remotes only/i);
+    expect(error.details).toMatch(/fatal: transport 'ssh' not allowed/i);
+
+    const record = audit.logAuditEvent.mock.calls[audit.logAuditEvent.mock.calls.length - 1][0];
+    expect(record.metadata ?? record).toBeDefined();
+    expect(JSON.stringify(record)).toContain('REMOTE_TRANSPORT_UNSUPPORTED');
+
+    // The ssh:// spelling takes the same path, on a pull too.
+    git(repo, ['remote', 'set-url', 'origin', 'ssh://git@github.com/reactorynet/nope.git']);
+    const pull = await service.gitPull(workspaceFile, 'App').catch((err) => err);
+    expect((pull as WorkspaceError).code).toBe('REMOTE_TRANSPORT_UNSUPPORTED');
+
+    // And the reading the client draws its buttons from says ssh is not usable
+    // here, while the remote still reports what it is.
+    const info = await service.gitInfo(workspaceFile, repo);
+    expect(info.sshAllowed).toBe(false);
+    expect(info.remotes[0].protocol).toBe('ssh');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
 describe('WP-11 security review — what a repository of the user\'s own may not do (§6)', () => {
   let tmp: string;
   let home: string;
@@ -556,19 +677,22 @@ describe('WP-11 security review — what a repository of the user\'s own may not
     expect(fs.existsSync(pushMarker)).toBe(false);
   });
 
-  it('§6.4/§6.6 — an ssh remote is refused as AUTH_FAILED and nothing is spawned against it', async () => {
-    git(repo, ['remote', 'set-url', 'origin', 'git@github.com:reactorynet/nope.git']);
+  it('§6.4 — desktop: an ssh remote is no longer refused at the transport layer', async () => {
+    // IS_DESKTOP_INSTALL=true is this suite's default: the server runs on the
+    // user's own machine, so ssh is the user's own credential. Nothing here can
+    // authenticate — port 9 on the loopback refuses at once — but the refusal is
+    // ssh's, not git's:
+    //   hosted:   fatal: transport 'ssh' not allowed
+    //   desktop:  ssh: connect to host 127.0.0.1 port 9: Connection refused
+    expect(process.env.IS_DESKTOP_INSTALL).toBe('true');
+    git(repo, ['remote', 'set-url', 'origin', 'ssh://git@127.0.0.1:9/nope.git']);
 
     const error = await service.gitPush(workspaceFile, 'Repo').catch((err) => err);
     expect(error).toBeInstanceOf(WorkspaceError);
-    expect(error.code).toBe('AUTH_FAILED');
-    expect(error.message).toMatch(/supports https token remotes only/i);
-    expect(error.details).toMatch(/transport 'ssh' not allowed/i);
-
-    // The ssh:// spelling, and a delete on the remote, take the same path.
-    git(repo, ['remote', 'set-url', 'origin', 'ssh://git@github.com/reactorynet/nope.git']);
-    const pull = await service.gitPull(workspaceFile, 'Repo').catch((err) => err);
-    expect(pull.code).toBe('AUTH_FAILED');
+    expect(error.code).toBe('REMOTE_UNREACHABLE');
+    expect(error.code).not.toBe('REMOTE_TRANSPORT_UNSUPPORTED');
+    expect(error.details).not.toMatch(/transport 'ssh' not allowed/i);
+    expect(error.details).toMatch(/ssh|connection refused|could not read from remote repository/i);
   });
 
   it('§6.4 — another transport git does allow by default is refused too', async () => {

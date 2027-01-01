@@ -15,6 +15,13 @@
  */
 import { WorkspaceError } from '../workspaceFile';
 import { GitArgumentError, GitCommandError, runGit, type GitRunner } from './runner';
+import {
+  remoteProtocol,
+  sshAllowed,
+  SSH_NOT_SUPPORTED_MESSAGE,
+  TRANSPORT_NOT_ALLOWED_MESSAGE,
+  type GitRemoteProtocol,
+} from './transport';
 
 export interface IGitRemote {
   name: string;
@@ -22,6 +29,13 @@ export interface IGitRemote {
   webUrl: string | null;
   /** The address as configured — only when it carries no userinfo that could be a token. */
   url?: string | null;
+  /**
+   * The transport the address names — `https`, `http`, `ssh`, `git`, `file` (a
+   * path on this host) or `other`. Read from the address itself, so it says
+   * nothing about whether this deployment may *use* it: an ssh remote is
+   * `protocol: ssh` on a hosted server too, where `sshAllowed` is false.
+   */
+  protocol: GitRemoteProtocol;
 }
 
 export interface IGitInfo {
@@ -39,6 +53,17 @@ export interface IGitInfo {
   /** Tracked changes plus untracked entries, as `git status --porcelain` counts them. */
   changedCount: number;
   remotes: IGitRemote[];
+  /**
+   * True when this deployment may use an ssh remote: a desktop install
+   * (`IS_DESKTOP_INSTALL=true`) runs on the user's own machine as the user, so
+   * ssh is their own credential; a hosted server holds no ssh key (D2) and
+   * falls back to https tokens.
+   *
+   * A deployment-level fact, not a property of this repository, so it is the
+   * same on every reading — the client reads it beside `remotes[].protocol` to
+   * decide whether Pull/Push can be offered for an ssh remote.
+   */
+  sshAllowed: boolean;
 }
 
 export interface IGitBranch {
@@ -142,7 +167,10 @@ export function parseRemotes(output: string): IGitRemote[] {
   });
   return Array.from(urls.entries()).map(([name, url]) => {
     const safe = safeRemoteUrl(url);
-    return safe ? { name, webUrl: remoteWebUrl(url), url: safe } : { name, webUrl: remoteWebUrl(url) };
+    const protocol = remoteProtocol(url);
+    return safe
+      ? { name, webUrl: remoteWebUrl(url), url: safe, protocol }
+      : { name, webUrl: remoteWebUrl(url), protocol };
   });
 }
 
@@ -283,6 +311,9 @@ export interface WorkspaceGitReaderOptions {
 const isUnavailable = (error: unknown): boolean =>
   error instanceof WorkspaceError && error.code === 'GIT_UNAVAILABLE';
 
+/** git's own refusal of a transport the runner does not allow. */
+const TRANSPORT_NOT_ALLOWED = /transport '[^']*' not allowed/i;
+
 /**
  * A repository git could not read — a corrupt index, a checkout too large to
  * `status` inside the buffer cap, a checkout owned by another user and refused
@@ -301,6 +332,19 @@ function gitFailure(error: unknown, dir: string): unknown {
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0)[0];
+  // A transport git refused (`fatal: transport 'ssh' not allowed`) is not a
+  // repository git could not read: nothing was connected to. The read commands
+  // this module runs do not reach the network today, so this is the same
+  // classification the write path makes, applied here so that a read that ever
+  // does reach a remote answers with the code the client acts on.
+  if (TRANSPORT_NOT_ALLOWED.test(error.stderr)) {
+    const ssh = /transport 'ssh' not allowed/i.test(error.stderr);
+    return new WorkspaceError(
+      'REMOTE_TRANSPORT_UNSUPPORTED',
+      ssh ? SSH_NOT_SUPPORTED_MESSAGE : TRANSPORT_NOT_ALLOWED_MESSAGE,
+      `${error.command}: ${reason ?? 'no output'}`,
+    );
+  }
   return new WorkspaceError(
     'GIT_UNAVAILABLE',
     `git could not read the repository holding ${dir}`,
@@ -419,6 +463,7 @@ export class WorkspaceGitReader {
       ...parseStatus(status),
       head: headOut.split('\n')[0].trim() || null,
       remotes: parseRemotes(remotesOut),
+      sshAllowed: sshAllowed(),
     };
   }
 
@@ -476,7 +521,7 @@ export function aggregateGit(folders: Array<{ git: IGitInfo | null }>): IGitInfo
   });
   const repositories = Array.from(seen.values());
   if (repositories.length === 0) return null;
-  if (repositories.length === 1) return { ...repositories[0] };
+  if (repositories.length === 1) return { ...repositories[0], sshAllowed: sshAllowed() };
 
   const remotes: IGitRemote[] = [];
   const remoteKeys = new Set<string>();
@@ -501,6 +546,7 @@ export function aggregateGit(folders: Array<{ git: IGitInfo | null }>): IGitInfo
     dirty: repositories.some((info) => info.dirty),
     changedCount: repositories.reduce((total, info) => total + info.changedCount, 0),
     remotes,
+    sshAllowed: sshAllowed(),
   };
 }
 

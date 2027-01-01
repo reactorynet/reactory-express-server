@@ -5,6 +5,7 @@ import path from 'path';
 import { WorkspaceError } from '../../workspaceFile';
 import {
   GIT_ALLOWED_PROTOCOLS,
+  GIT_ALLOWED_PROTOCOLS_DESKTOP,
   GIT_SSH_COMMAND,
   GIT_WRITE_TIMEOUT_MS,
   GitArgumentError,
@@ -261,6 +262,7 @@ describe('assertWriteArgs — the write allow-list (WP-07, §6.2)', () => {
 
 describe('runGitWrite — the environment a mutation runs in (WP-07, §6.3-6.4)', () => {
   let tmp: string;
+  let savedDesktop: string | undefined;
 
   beforeAll(() => {
     tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-git-write-runner-')));
@@ -268,6 +270,21 @@ describe('runGitWrite — the environment a mutation runs in (WP-07, §6.3-6.4)'
   });
 
   afterAll(() => removeTree(tmp));
+
+  // The transport policy is read from the environment, so each test states the
+  // deployment it is testing: this suite is about the hosted pin, the one below
+  // about the desktop install. IS_DESKTOP_INSTALL=true is set on a developer's
+  // own machine, which is exactly where the desktop branch belongs — but a test
+  // that inherited it would prove nothing about the hosted one.
+  beforeEach(() => {
+    savedDesktop = process.env.IS_DESKTOP_INSTALL;
+    process.env.IS_DESKTOP_INSTALL = 'false';
+  });
+
+  afterEach(() => {
+    if (savedDesktop === undefined) delete process.env.IS_DESKTOP_INSTALL;
+    else process.env.IS_DESKTOP_INSTALL = savedDesktop;
+  });
 
   it('spawns git with the write config, no hooks, no credential helper and no interactive env', async () => {
     const childProcess = require('child_process');
@@ -315,6 +332,43 @@ describe('runGitWrite — the environment a mutation runs in (WP-07, §6.3-6.4)'
     expect(options.timeout).toBe(GIT_WRITE_TIMEOUT_MS);
     expect(options.maxBuffer).toBeGreaterThan(0);
     expect(options.windowsHide).toBe(true);
+  });
+
+  it('desktop: allows ssh and sets no GIT_SSH_COMMAND, so the user ssh config supplies the identity', async () => {
+    process.env.IS_DESKTOP_INSTALL = 'true';
+    const childProcess = require('child_process');
+    const spy = jest.spyOn(childProcess, 'execFile').mockImplementation(((
+      _file: string,
+      _args: string[],
+      _options: unknown,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      callback(null, 'ok\n', '');
+    }) as never);
+
+    let env: Record<string, string | undefined> = {};
+    try {
+      await expect(runGitWrite(tmp, ['pull', '--ff-only', 'origin', 'main'])).resolves.toBe('ok\n');
+      env = (spy.mock.calls[0] as unknown as [string, string[], { env: Record<string, string | undefined> }])[2].env;
+    } finally {
+      spy.mockRestore();
+    }
+
+    // ssh is a transport this deployment may use, and nothing the server pins
+    // stands between git and the user's own ssh config and agent: `-F /dev/null`
+    // there would discard `Host github.com / IdentityFile …` and fail with
+    // `Permission denied (publickey)`.
+    expect(env.GIT_ALLOW_PROTOCOL).toBe(GIT_ALLOWED_PROTOCOLS_DESKTOP);
+    expect(env.GIT_ALLOW_PROTOCOL).toBe('file:https:http:ssh');
+    expect(env.GIT_ALLOW_PROTOCOL).toContain('ssh');
+    expect(env.GIT_SSH_COMMAND).toBeUndefined();
+
+    // Everything else a write is hardened with is unchanged on a desktop install.
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe('1');
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    expect(env.GIT_ASKPASS).toBe('');
+    expect(env.GIT_OPTIONAL_LOCKS).toBe('1');
   });
 
   it('lets the caller add to the child environment and nothing else', async () => {

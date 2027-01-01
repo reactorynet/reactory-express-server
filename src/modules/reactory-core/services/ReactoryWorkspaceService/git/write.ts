@@ -26,12 +26,15 @@
  * refusal as `DIRTY_WORKING_TREE` — it does not decide on git's behalf which
  * local changes matter.
  *
- * No SSH. Decision D2: a key stored in a profile folder is publicly served by
- * the CDN, so this server holds none. A remote that needs ssh cannot be used:
- * the runner allows three transports (`GIT_ALLOW_PROTOCOL=file:https:http`) and
- * pins `GIT_SSH_COMMAND` non-interactive, so git refuses the transport before
- * ssh is started, and that refusal is reported as `AUTH_FAILED` (measured, see
- * `SSH_NOT_SUPPORTED_MESSAGE`).
+ * No SSH on a hosted server. Decision D2: a key stored in a profile folder is
+ * publicly served by the CDN, so this server holds none. A remote that needs ssh
+ * cannot be used there: the runner allows three transports
+ * (`GIT_ALLOW_PROTOCOL=file:https:http`) and pins `GIT_SSH_COMMAND`
+ * non-interactive, so git refuses the transport before ssh is started, and that
+ * refusal is reported as `REMOTE_TRANSPORT_UNSUPPORTED` (measured, see
+ * `SSH_NOT_SUPPORTED_MESSAGE`). A desktop install (`IS_DESKTOP_INSTALL=true`)
+ * runs on the user's own machine as the user, so ssh is their own credential and
+ * is allowed there — see `transport.ts`.
  */
 import fs from 'fs';
 import path from 'path';
@@ -48,6 +51,15 @@ import {
   type GitWriteRunner,
 } from './runner';
 import { scrubToken, truncateGitOutput, withGitAskPass } from './credentials';
+import {
+  SSH_NOT_SUPPORTED_MESSAGE,
+  TRANSPORT_NOT_ALLOWED_MESSAGE,
+} from './transport';
+
+// Both messages are part of what this module answers with, so they are exported
+// from here as well as from `transport.ts` — where they live beside the policy
+// that decides which of them can be reached.
+export { SSH_NOT_SUPPORTED_MESSAGE, TRANSPORT_NOT_ALLOWED_MESSAGE };
 
 /** What a mutation reports back: `git` is filled in by the service, which re-reads it. */
 export interface IGitWriteResult {
@@ -163,23 +175,6 @@ export const IDENTITY_MISSING_MESSAGE =
   'git has no author identity for this repository — set user.name and user.email in its git config, then try again';
 
 /**
- * What a remote that needs ssh is told (decision D2, WP-11). The runner allows
- * three transports (`GIT_ALLOW_PROTOCOL=file:https:http`) and pins
- * `GIT_SSH_COMMAND` non-interactive, so git refuses an `ssh` remote itself —
- * `fatal: transport 'ssh' not allowed` — and this turns that into the code the
- * client already acts on rather than an unclassified `GIT_UNAVAILABLE`.
- *
- * Measured: with `GIT_ALLOW_PROTOCOL` set, git fails at the transport layer and
- * never starts ssh, for both `git@host:path` and `ssh://host/path`.
- */
-export const SSH_NOT_SUPPORTED_MESSAGE =
-  'This server supports https token remotes only — a remote that needs ssh cannot be used';
-
-/** The same, for any other transport the runner does not allow (`git://`, `ext::`). */
-export const TRANSPORT_NOT_ALLOWED_MESSAGE =
-  'The remote uses a transport this server does not allow (https, http and local paths only)';
-
-/**
  * git's stderr, classified. The order matters: a URL git could not reach for a
  * `401` is an authentication failure, not an unreachable host, so the auth
  * patterns are tested before the transport ones.
@@ -212,10 +207,16 @@ const GIT_FAILURES: Array<{ code: WorkspaceErrorCode; pattern: RegExp; message?:
       /remote ref does not exist|couldn't find remote ref|pathspec '[^']*' did not match any|unknown revision or path|not a valid object name|invalid reference|no such remote ref|\[rejected\][^\n]*\(stale info\)|unable to delete '[^']*'/i,
   },
   {
-    // WP-11: git's own refusal of a transport the runner does not allow. Tested
-    // before the generic transport patterns below, so an ssh remote reads as an
-    // auth answer (the server holds no ssh key — D2) and not as a dead host.
-    code: 'AUTH_FAILED',
+    // WP-11: git's own refusal of an ssh remote on a hosted server, where the
+    // server holds no ssh key (D2). The connection is never attempted: git stops
+    // at the transport layer, before ssh is started, for both `git@host:path`
+    // and `ssh://host/path` (measured). Kept ahead of the generic transport
+    // pattern below, so an ssh remote reads as "this deployment does not allow
+    // ssh" and not as a dead host or a refused credential.
+    //
+    // A desktop install allows ssh (`transport.ts`), so this pattern is only
+    // reached there if git itself still refuses the transport.
+    code: 'REMOTE_TRANSPORT_UNSUPPORTED',
     pattern: /transport 'ssh' not allowed/i,
     message: SSH_NOT_SUPPORTED_MESSAGE,
   },
@@ -272,6 +273,7 @@ const FAILURE_MESSAGES: Partial<Record<WorkspaceErrorCode, string>> = {
   CONFLICT: 'The repository is in a conflicted state — resolve it before continuing',
   OPERATION_IN_PROGRESS: 'Another git operation is running in this repository',
   AUTH_FAILED: 'The remote refused the credential, or needs one that has not been set',
+  REMOTE_TRANSPORT_UNSUPPORTED: 'The remote needs a transport this deployment does not allow',
   REMOTE_UNREACHABLE: 'The remote could not be reached',
   GIT_UNAVAILABLE: 'git is not available on this host',
   BRANCH_CHECKED_OUT: 'That branch is checked out — switch to another branch before deleting it',

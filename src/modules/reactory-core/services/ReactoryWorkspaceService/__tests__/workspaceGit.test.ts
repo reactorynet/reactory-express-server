@@ -198,7 +198,11 @@ describe('ReactoryWorkspaceService — git read model (WP-04)', () => {
         changedCount: 1,
       });
       expect(byName.App.git?.head).toMatch(/^[0-9a-f]{7,}$/);
-      expect(byName.App.git?.remotes).toEqual([{ name: 'origin', webUrl: 'https://github.com/reactory/server' }]);
+      expect(byName.App.git?.remotes).toEqual([
+        { name: 'origin', webUrl: 'https://github.com/reactory/server', protocol: 'https' },
+      ]);
+      // This suite is a desktop install, so ssh is a transport it may use.
+      expect(byName.App.git?.sshAllowed).toBe(true);
 
       // A plain directory containing repositories is not itself a repository (Q1).
       expect(byName.Plain.git).toBeNull();
@@ -357,8 +361,31 @@ describe('ReactoryWorkspaceService — git read model (WP-04)', () => {
     it('returns the credential-free web URL only for a remote carrying a token', async () => {
       const info = await service.gitInfo(workspaceFile, appDir);
 
-      expect(info.remotes).toEqual([{ name: 'origin', webUrl: 'https://github.com/reactory/server' }]);
+      expect(info.remotes).toEqual([
+        { name: 'origin', webUrl: 'https://github.com/reactory/server', protocol: 'https' },
+      ]);
       expect(JSON.stringify(info)).not.toContain('ghp_supersecrettoken');
+    });
+
+    it('says which transport each remote uses, and whether this deployment may use ssh (desktop)', async () => {
+      // The suite is a desktop install (IS_DESKTOP_INSTALL=true): ssh is the
+      // user's own credential and the client keeps Pull/Push enabled for it.
+      git(appDir, ['remote', 'add', 'ssh-origin', 'git@github.com:reactorynet/repo.git']);
+
+      const info = await service.gitInfo(workspaceFile, appDir);
+      const byName = Object.fromEntries(info.remotes.map((remote) => [remote.name, remote]));
+      expect(byName.origin.protocol).toBe('https');
+      // An scp-like address has no scheme and is still ssh.
+      expect(byName['ssh-origin'].protocol).toBe('ssh');
+      expect(byName['ssh-origin'].webUrl).toBe('https://github.com/reactorynet/repo');
+      expect(info.sshAllowed).toBe(true);
+      // Nothing about the address that could be a credential leaves the server.
+      expect(JSON.stringify(info)).not.toContain('ghp_supersecrettoken');
+
+      // The same repository read on a hosted server: its path roots are a
+      // different fixture, so the hosted side of `sshAllowed` is measured in
+      // `workspaceGitHardening.test.ts` and `git/__tests__/read.test.ts` — the
+      // protocol a remote reports never depends on the deployment.
     });
   });
 

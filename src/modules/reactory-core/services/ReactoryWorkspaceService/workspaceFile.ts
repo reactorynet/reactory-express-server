@@ -46,6 +46,10 @@ export type WorkspaceErrorCode =
   | 'CONFLICT'
   | 'OPERATION_IN_PROGRESS'
   | 'AUTH_FAILED'
+  // The remote uses a transport this deployment does not allow — ssh on a
+  // hosted server, `git://`, `ext::`. Nothing was connected to: git refused
+  // before a socket was opened.
+  | 'REMOTE_TRANSPORT_UNSUPPORTED'
   | 'REMOTE_UNREACHABLE'
   | 'RATE_LIMITED'
   | 'BRANCH_CHECKED_OUT'
@@ -76,6 +80,7 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'CONFLICT',
   'OPERATION_IN_PROGRESS',
   'AUTH_FAILED',
+  'REMOTE_TRANSPORT_UNSUPPORTED',
   'REMOTE_UNREACHABLE',
   'RATE_LIMITED',
   'BRANCH_CHECKED_OUT',
