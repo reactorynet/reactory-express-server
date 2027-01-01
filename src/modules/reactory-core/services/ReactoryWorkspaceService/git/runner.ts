@@ -247,8 +247,12 @@ export const GIT_ALLOWED_PROTOCOLS = 'file:https:http';
 /**
  * Pinned so ssh can never be interactive, never read `~/.ssh/config` (whose
  * `ProxyCommand` is arbitrary command execution) and never offer a key: this
- * server holds no SSH key by decision D2. A remote that needs ssh is refused
- * before a process starts (see `write.ts`) — this is the second lock.
+ * server holds no SSH key by decision D2.
+ *
+ * This is the second lock. The first is `GIT_ALLOW_PROTOCOL` below: git refuses
+ * an `ssh` (or `git://`, or `ext::`) transport itself, before it would start
+ * ssh — `fatal: transport 'ssh' not allowed` — and `write.ts` reports that as
+ * `AUTH_FAILED`.
  */
 export const GIT_SSH_COMMAND =
   'ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes';

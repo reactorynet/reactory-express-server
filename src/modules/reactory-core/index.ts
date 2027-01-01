@@ -172,6 +172,20 @@ const ReactoryCoreModule: Reactory.Server.IReactoryModule = {
         admin: ['ADMIN']
       },
       form: 'core.WorkflowEditorFeatureFlagForm@1.0.0'
+    },
+    {
+      id: 'workspace-git',
+      nameSpace: 'core',
+      name: 'WorkspaceGit',
+      version: '1.0.0',
+      title: 'Workspace git operations (beta)',
+      description: 'Gates the whole workspace-and-git feature (WP-11): the git UI, the git mutations (pull, push, branch create/checkout/delete) and the workspace CRUD mutations and UI. OFF unless the tenant sets it to enabled: true, value: true — the server refuses every workspace write and every git call with code FEATURE_DISABLED otherwise, so a disabled feature cannot be reached by calling the mutation directly. Reads of a .code-workspace file stay available; a workspace opened with the flag off reports no git state at all (no badge). Clients read it through ReactoryEffectiveFeatureFlags as core.WorkspaceGit@1.0.0.',
+      permissions: {
+        viewer: ['USER', 'ADMIN'],
+        editor: ['ADMIN'],
+        admin: ['ADMIN']
+      },
+      form: 'core.WorkflowEditorFeatureFlagForm@1.0.0'
     }
   ]
 };

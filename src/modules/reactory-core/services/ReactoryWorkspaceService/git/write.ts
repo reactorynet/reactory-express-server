@@ -27,8 +27,11 @@
  * local changes matter.
  *
  * No SSH. Decision D2: a key stored in a profile folder is publicly served by
- * the CDN. A remote that needs ssh is refused with `AUTH_FAILED` before a
- * process starts, and `GIT_SSH_COMMAND` is pinned non-interactive in the runner.
+ * the CDN, so this server holds none. A remote that needs ssh cannot be used:
+ * the runner allows three transports (`GIT_ALLOW_PROTOCOL=file:https:http`) and
+ * pins `GIT_SSH_COMMAND` non-interactive, so git refuses the transport before
+ * ssh is started, and that refusal is reported as `AUTH_FAILED` (measured, see
+ * `SSH_NOT_SUPPORTED_MESSAGE`).
  */
 import fs from 'fs';
 import path from 'path';
@@ -160,6 +163,23 @@ export const IDENTITY_MISSING_MESSAGE =
   'git has no author identity for this repository — set user.name and user.email in its git config, then try again';
 
 /**
+ * What a remote that needs ssh is told (decision D2, WP-11). The runner allows
+ * three transports (`GIT_ALLOW_PROTOCOL=file:https:http`) and pins
+ * `GIT_SSH_COMMAND` non-interactive, so git refuses an `ssh` remote itself —
+ * `fatal: transport 'ssh' not allowed` — and this turns that into the code the
+ * client already acts on rather than an unclassified `GIT_UNAVAILABLE`.
+ *
+ * Measured: with `GIT_ALLOW_PROTOCOL` set, git fails at the transport layer and
+ * never starts ssh, for both `git@host:path` and `ssh://host/path`.
+ */
+export const SSH_NOT_SUPPORTED_MESSAGE =
+  'This server supports https token remotes only — a remote that needs ssh cannot be used';
+
+/** The same, for any other transport the runner does not allow (`git://`, `ext::`). */
+export const TRANSPORT_NOT_ALLOWED_MESSAGE =
+  'The remote uses a transport this server does not allow (https, http and local paths only)';
+
+/**
  * git's stderr, classified. The order matters: a URL git could not reach for a
  * `401` is an authentication failure, not an unreachable host, so the auth
  * patterns are tested before the transport ones.
@@ -190,6 +210,19 @@ const GIT_FAILURES: Array<{ code: WorkspaceErrorCode; pattern: RegExp; message?:
     code: 'BRANCH_NOT_FOUND',
     pattern:
       /remote ref does not exist|couldn't find remote ref|pathspec '[^']*' did not match any|unknown revision or path|not a valid object name|invalid reference|no such remote ref|\[rejected\][^\n]*\(stale info\)|unable to delete '[^']*'/i,
+  },
+  {
+    // WP-11: git's own refusal of a transport the runner does not allow. Tested
+    // before the generic transport patterns below, so an ssh remote reads as an
+    // auth answer (the server holds no ssh key — D2) and not as a dead host.
+    code: 'AUTH_FAILED',
+    pattern: /transport 'ssh' not allowed/i,
+    message: SSH_NOT_SUPPORTED_MESSAGE,
+  },
+  {
+    code: 'REMOTE_UNREACHABLE',
+    pattern: /transport '[^']*' not allowed/i,
+    message: TRANSPORT_NOT_ALLOWED_MESSAGE,
   },
   {
     code: 'AUTH_FAILED',

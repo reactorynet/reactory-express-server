@@ -37,6 +37,7 @@ import type { IGitSecretReader } from './git/credentials';
 import { gitMutationLimiter } from './git/rateLimit';
 import type { GitMutationLimiter } from './git/rateLimit';
 import * as items from './workspaceItem';
+import { assertWorkspaceGitEnabled, isWorkspaceGitEnabled } from './featureFlag';
 
 export * from './workspaceFile';
 export * from './pathScope';
@@ -47,6 +48,7 @@ export * from './git/runner';
 export * from './git/write';
 export * from './git/credentials';
 export * from './git/rateLimit';
+export * from './featureFlag';
 
 export const WORKSPACE_SERVICE_ID = 'core.ReactoryWorkspaceService@1.0.0';
 
@@ -387,6 +389,10 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    */
   async readWithGit(workspace: string): Promise<IWorkspaceView> {
     const view = this.read(workspace);
+    // WP-11 — with the flag off a workspace still reads (the explorer shows its
+    // folders), but nothing is asked of git and every folder reports no
+    // repository, so no badge is drawn and no git action is offered.
+    if (!isWorkspaceGitEnabled(this.context)) return { ...view, git: null };
     const roots = this.scopeRoots(this.userId());
     const folders = await Promise.all(
       view.folders.map(async (folder) => ({
@@ -429,6 +435,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    * repository of its own?" (Q1) and what a nested-repo badge is drawn from.
    */
   async gitInfo(workspace: string, path: string): Promise<IGitInfo> {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
@@ -442,6 +449,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
 
   /** The local and remote-tracking branches of the repository holding `folder`. */
   async gitBranches(workspace: string, folder: string): Promise<IGitBranchList> {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
@@ -608,6 +616,10 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     let code: string | null = null;
 
     try {
+      // WP-11: the flag is checked before anything else, so a tenant with the
+      // feature off answers FEATURE_DISABLED — audited as such — without
+      // spending the caller's rate-limit budget and without spawning a process.
+      assertWorkspaceGitEnabled(this.context);
       this.gitLimiter.check(userId);
 
       const roots = this.scopeRoots(userId);
@@ -884,6 +896,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
     folder: string,
     run: (folderRoot: string) => unknown,
   ): IWorkspaceView {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
@@ -949,6 +962,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    * never overwritten — an existing file is refused.
    */
   create(input: ICreateWorkspaceInput): IWorkspaceView {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const root = resolveWorkspaceRoot(userId);
@@ -1001,6 +1015,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
 
   /** Add a folder to an existing workspace. Only the `folders` array is written. */
   addFolder(workspace: string, folder: IWorkspaceFolderInput): IWorkspaceView {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
@@ -1026,6 +1041,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    * absolute path from the read model or the string the file stores works.
    */
   removeFolder(workspace: string, folderPath: string): IWorkspaceView {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
@@ -1062,6 +1078,7 @@ export class ReactoryWorkspaceService implements Reactory.Service.IReactoryDefau
    * not parse as a workspace, so a mistaken path cannot delete another file.
    */
   deleteWorkspace(workspace: string): IWorkspaceDeleteView {
+    assertWorkspaceGitEnabled(this.context);
     const userId = this.userId();
     const roots = this.scopeRoots(userId);
     const filePath = this.workspaceFile(workspace, userId, roots);
