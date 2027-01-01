@@ -38,6 +38,8 @@ same file, so they get the same answer.
 | **private** | `organization/<orgId>/**` (outside the `public/` sub-tree) | a member of that organisation, an ADMIN, a shared caller, or a token holder |
 | **denied** | everything else — `logging/`, `tmp/`, `imports/`, `www/`, `templates/`, `workflows/`, any new folder | nobody (404) |
 
+The `workflows/` folder is answered before this policy by its own guards (see Related): a run's archived log, live log and artifacts go to a signed-in caller who may see that run, and every other path in the folder is a 404.
+
 ### The one public corner of a profile folder
 
 Everything under `profiles/<id>/{files,home,chats,personas}/` is private. What IS
@@ -121,6 +123,8 @@ mongoose query would otherwise stall the request for ten seconds before failing.
 
 - Archive guard (predates this policy and still runs first):
   `src/express/routes/serveArchivedWorkflowLog.ts`.
+- Workflow files guard (runs after the archive guard and before this policy):
+  `src/express/routes/serveWorkflowFiles.ts`.
 - Regression tests: `src/express/__tests__/cdnProfileExposure.test.ts` and
   `src/express/__tests__/cdnArchiveExposure.test.ts`.
 - Ticket: REACTORY-302016408/20261231/4075309483.
