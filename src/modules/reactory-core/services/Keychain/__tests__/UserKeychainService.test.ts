@@ -13,6 +13,7 @@ import mongoose from 'mongoose';
 import { Kind, parse, print } from 'graphql';
 import { parseSecretKeys } from '@reactory/server-core/security/secretCrypto';
 import UserSecret from '../../../models/UserSecret';
+import ReactorUserSecret from '../../../models/ReactorUserSecret';
 import { ServiceInvokeStep } from '../../../workflow/YamlFlow/steps/core/ServiceInvokeStep';
 import UserKeychainResolver from '../../../resolvers/User/UserKeychainResolver';
 import UserKeychainService from '../UserKeychainService';
@@ -130,10 +131,13 @@ describe('UserKeychainService', () => {
     expect(index).toMatch(/const services = \[[\s\S]*\n  UserKeychainService,\n[\s\S]*\]/);
   });
 
-  it('uses the UserSecret model on reactory_user_secrets by default', () => {
+  it('uses the UserSecret model on reactory_user_keychain_secrets by default', () => {
     const service = new UserKeychainService({}, contextFor(hex(), hex()));
     expect((service as any).model).toBe(UserSecret);
-    expect(UserSecret.collection.collectionName).toBe('reactory_user_secrets');
+    expect(UserSecret.collection.collectionName).toBe('reactory_user_keychain_secrets');
+    // The keychain and the secret wallet are separate stores: each keeps its
+    // own collection, so neither one's unique index applies to the other's records.
+    expect(UserSecret.collection.collectionName).not.toBe(ReactorUserSecret.collection.collectionName);
     const indexes = UserSecret.schema.indexes();
     expect(indexes).toEqual(
       expect.arrayContaining([

@@ -46,7 +46,7 @@ const INTEGRATION_SUITES = [
   },
   {
     path: 'src/modules/reactory-core/services/Keychain/__tests__/UserKeychainService.mongo.test.ts',
-    needs: 'a live MongoDB, from USER_KEYCHAIN_MONGO_URI or else MONGOOSE. It runs the keychain and rotation scenarios against the real reactory_user_secrets collection, creating its indexes, with keys generated for the run, and deletes only the documents it wrote (by user ids generated for the run). Rotation reads other records but cannot decrypt them, so it never writes them.',
+    needs: 'a live MongoDB, from USER_KEYCHAIN_MONGO_URI or else MONGOOSE. It runs the keychain and rotation scenarios against the real reactory_user_keychain_secrets collection, creating its indexes, with keys generated for the run, and deletes only the documents it wrote (by user ids generated for the run). Rotation reads other records but cannot decrypt them, so it never writes them.',
   },
   {
     path: 'src/modules/reactory-core/workflow/Scheduler/__tests__/ScheduleStore.mongo.test.ts',

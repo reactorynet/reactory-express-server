@@ -1,5 +1,5 @@
 /**
- * Re-encrypt keychain secrets (`reactory_user_secrets`) under the active key.
+ * Re-encrypt keychain secrets (`reactory_user_keychain_secrets`) under the active key.
  *
  * Run through `bin/rotate-user-secrets.sh`; see "Re-encrypting stored
  * secrets" in docs/ENVIRONMENT_CONFIGURATION.md. Dry run by default: nothing

@@ -5,7 +5,7 @@
  * `bin/rotate-user-secrets.sh`); see "Re-encrypting stored secrets" in
  * `docs/ENVIRONMENT_CONFIGURATION.md`.
  *
- * Walks `reactory_user_secrets` in `_id` order, in batches. For each record
+ * Walks `reactory_user_keychain_secrets` in `_id` order, in batches. For each record
  * that `needsRotation` reports, it decrypts with the record's own key and
  * encrypts again under the active key (`reencrypt`), with the same
  * authenticated data the service uses. The write is conditional on the record
