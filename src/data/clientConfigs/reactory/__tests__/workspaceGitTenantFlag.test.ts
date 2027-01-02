@@ -27,8 +27,6 @@
  *     indistinguishable from the first).
  */
 
-import config from '../index';
-
 interface IFeatureFlagEntryConfig {
   feature?: string;
   enabled?: boolean;
@@ -36,14 +34,34 @@ interface IFeatureFlagEntryConfig {
   roles?: string[];
 }
 
+interface IClientConfig {
+  key?: string;
+  featureFlags?: IFeatureFlagEntryConfig[];
+}
+
 const FLAG_FQN = 'core.WorkspaceGit@1.0.0';
 const DECLARED_VIEWER_ROLES = ['USER', 'ADMIN'];
 
-const FLAGS = ((config as unknown as { featureFlags?: IFeatureFlagEntryConfig[] }).featureFlags ||
-  []) as IFeatureFlagEntryConfig[];
+/**
+ * Load the seed config lazily: `index.ts` hard-exits (`process.exit(1)`) when
+ * REACTORY_APPLICATION_PASSWORD is absent, and the unit suite runs without a
+ * `.env` in CI (the local runner loads one). The fallback has to be in place
+ * before the module is evaluated — imports are hoisted, hence `require` inside
+ * the helper rather than a top-level import. Same pattern as
+ * `pluginCoverage.test.ts`.
+ */
+const loadConfig = (): IClientConfig => {
+  process.env.REACTORY_APPLICATION_PASSWORD =
+    process.env.REACTORY_APPLICATION_PASSWORD || 'workspace-git-flag-test-password';
+
+  // eslint-disable-next-line @typescript-eslint/no-var-requires, global-require
+  const loaded = require('../index');
+
+  return (loaded.default ?? loaded) as IClientConfig;
+};
 
 const flagEntries = (): IFeatureFlagEntryConfig[] =>
-  FLAGS.filter((entry) => entry && entry.feature === FLAG_FQN);
+  (loadConfig().featureFlags || []).filter((entry) => entry && entry.feature === FLAG_FQN);
 
 /** The tenant's single entry for the flag — the thing that turns the feature on. */
 const workspaceGitFlag = (): IFeatureFlagEntryConfig => {
