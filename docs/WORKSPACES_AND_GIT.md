@@ -162,11 +162,24 @@ finally: shim unlinked, temp dir removed
 - **Remotes leave the server as web addresses only** — `remoteWebUrl` strips
   credentials, and `url` is present only when the configured address carries no
   userinfo at all (`git/read.ts` `remoteWebUrl`, `safeRemoteUrl`).
-- **HTTPS (and `http://`, and a local path) only.** `GIT_ALLOW_PROTOCOL` is
-  `file:https:http`, so a remote that needs ssh is refused by git at the
-  transport layer before ssh is started, and is reported as `AUTH_FAILED`; any
-  other transport (`git://`, an `ext::` remote helper) is `REMOTE_UNREACHABLE`
-  (`git/runner.ts:245`, `git/write.ts:219`).
+- **The transport policy is the deployment's** (`git/transport.ts`
+  `gitTransportPolicy`, keyed on `isDesktop()` from `pathScope.ts`):
+  - **hosted (default)** — `GIT_ALLOW_PROTOCOL=file:https:http` and a
+    non-interactive `GIT_SSH_COMMAND` (`ssh -F /dev/null …`), so a remote that
+    needs ssh is refused by git at the transport layer before ssh is started and
+    is reported as `REMOTE_TRANSPORT_UNSUPPORTED` (not `AUTH_FAILED`: no
+    credential was refused); any other transport (`git://`, an `ext::` remote
+    helper) is `REMOTE_UNREACHABLE`.
+  - **desktop (`IS_DESKTOP_INSTALL=true`)** — `GIT_ALLOW_PROTOCOL` adds `ssh`
+    and **no** `GIT_SSH_COMMAND` is set, so git and ssh use the user's own
+    `~/.ssh/config` and ssh-agent: the identity *is* the user's own credential,
+    as it is for `git push` in a terminal. `-F /dev/null` there discards the
+    `Host … / IdentityFile` block and fails with
+    `Permission denied (publickey)`.
+  The client learns which deployment it is talking to from
+  `ReactoryWorkspaceGitInfo.sshAllowed`, beside each remote's `protocol`
+  (`https` | `http` | `ssh` | `git` | `file` | `other`, read from the address —
+  both `ssh://…` and the scp-like `git@host:path`).
 
 ### The rule: never store a secret in a profile folder
 
@@ -233,7 +246,7 @@ fail if it regressed.
 | 1 | **No shell.** `execFile('git', argv)` only; never `exec`, never `sh -c`, never a string built from caller input. | `git/runner.ts:169` (read), `:397` (write); no `exec(`/`execSync`/`shell: true` anywhere in `git/` | `runner.test.ts` "spawns git directly with the safe config…" |
 | 2 | **Allow-list the subcommand and validate every positional.** Read: `rev-parse`, `status`, `symbolic-ref`, `for-each-ref`, `remote`. Write: `fetch`, `pull`, `push`, `branch`, `checkout`. Flags are a per-subcommand regex list; names match `^[A-Za-z0-9][A-Za-z0-9._/-]*$`, may not start with `-`, and may not contain `..`, `@{`, `:(`. Refused **before** spawning. | `git/runner.ts:42-56` (`SAFE_GIT_NAME`, `isSafeGitName`), `:66` (`READ_COMMANDS`), `:120` (`assertReadArgs`), `:293` (`WRITE_COMMANDS`), `:335` (`assertWriteArgs`) | `runner.test.ts` "assertReadArgs — the allow-list" (8), "assertWriteArgs — the write allow-list (§6.2)" (5) |
 | 3 | **Neutralise config that runs programs.** `-c core.fsmonitor=false -c log.showSignature=false -c core.pager=cat`; writes add `-c core.hooksPath=/dev/null -c credential.helper=`; `--no-verify` on push. | `git/runner.ts:36` (`SAFE_CONFIG`), `:228` (`SAFE_WRITE_CONFIG`); `git/write.ts` `push` args | `runner.test.ts` "…no hooks, no credential helper…"; **end-to-end** `workspaceGitHardening.test.ts`: a repository's own `core.fsmonitor` script does not run on a read, and a `post-checkout` + `pre-push` hook do not run (each with a control run that proves the hook/script *would* run without the override) |
-| 4 | **Environment.** `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=''`, `GIT_SSH_COMMAND` pinned non-interactive (`ssh -F /dev/null …`), `GIT_OPTIONAL_LOCKS=0` for reads and `1` for writes; writes get `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=file:https:http`. | reads `git/runner.ts:178-180`; writes `:406-414`; `GIT_ALLOWED_PROTOCOLS` `:245`; `GIT_SSH_COMMAND` `:257` | `runner.test.ts` ("…and no interactive env", "lets the caller add to the child environment and nothing else"); `workspaceGitHardening.test.ts` (ssh remote → `AUTH_FAILED`, `git://` → `REMOTE_UNREACHABLE`, `ext::` never executes) |
+| 4 | **Environment.** `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=''`, `GIT_OPTIONAL_LOCKS=0` for reads and `1` for writes; writes get `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and the transport policy of the deployment: hosted `GIT_ALLOW_PROTOCOL=file:https:http` plus the pinned non-interactive `GIT_SSH_COMMAND` (`ssh -F /dev/null …`), desktop (`IS_DESKTOP_INSTALL=true`) `file:https:http:ssh` and **no** `GIT_SSH_COMMAND` at all. | reads `git/runner.ts` (`runGit`); writes `git/runner.ts` (`runGitWrite`, `gitTransportPolicy()`); policy in `git/transport.ts` | `runner.test.ts` ("…and no interactive env", "desktop: allows ssh and sets no GIT_SSH_COMMAND…", "lets the caller add to the child environment and nothing else"); `transport.test.ts`; `workspaceGitHardening.test.ts` (hosted ssh remote → `REMOTE_TRANSPORT_UNSUPPORTED`, desktop ssh remote no longer refused at the transport layer, `git://` → `REMOTE_UNREACHABLE`, `ext::` never executes) |
 | 5 | **Confinement.** Every path — the workspace file, a folder, a file, a git cwd, and the repository root git reports — resolves through `fs.realpath` and must sit inside the user's home folder or the user's workspace root, and a repository root inside a folder the workspace lists. `..` is refused on the raw string before resolution. | `pathScope.ts:32` (`canonicaliseExistingPrefix`), `:52` (`isInsideOrEqual`), `:66` (`hasTraversal`), `:181` (`resolveScopedPath`); service `workspaceFile`, `workspaceDirectory:801`, `workspaceFolderRoot:845`, `listedFolders:762`, `confineRepositoryRoot:787`; `git/write.ts:534` (`confinedRoot`) | `pathScope.test.ts`; `ReactoryWorkspaceService.test.ts`; `workspaceGitWrite.test.ts` (a repository that holds the user's whole home is refused, and the ancestor is byte-identical afterwards) |
 | 6 | **Credentials (D2).** An encrypted HTTPS token per user in the wallet; a mutation names it by `credentialRef`; the token reaches only a `GIT_ASKPASS` shim's *environment*, in a server-owned temp dir, deleted in a `finally`; no SSH key, no key path, no host ssh agent; `AUTH_FAILED` when there is none; remote URLs redacted in every response. | `git/credentials.ts:36-151` (`resolveGitToken`, `createGitAskPass`, `withGitAskPass`, `scrubToken`); `git/write.ts:175-183` (ssh/transport messages); `git/read.ts` `remoteWebUrl`, `safeRemoteUrl` | `credentials.test.ts`; `workspaceGitHardening.test.ts` "the wallet token reaches neither the repository, the audit record nor the response" |
 | 7 | **Concurrency.** One mutation per repository at a time — an in-process mutex keyed by the realpath of the repository root (and of the folder asked for, so two folders of one repository cannot race); `index.lock`, `rebase-merge`/`rebase-apply` → `OPERATION_IN_PROGRESS`; `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` → `CONFLICT`. | `git/write.ts:317` (`busy`), `:489` (`mutate`), `:551` (`busyError`), `:605` (`assertIdle`), `:618`, `:632`, `:656` (`gitDir`) | `write.test.ts` (mutex → `OPERATION_IN_PROGRESS`, lock detection); `workspaceGitWrite.test.ts` |
@@ -247,7 +260,8 @@ fail if it regressed.
 
 | # | Finding | Disposition |
 |---|---|---|
-| F1 | An `ssh` remote was reported as `GIT_UNAVAILABLE` / "git refused the command", while the schema, `runner.ts` and `write.ts` all promised `AUTH_FAILED`. Measured: git itself refuses the transport (`fatal: transport 'ssh' not allowed`) because of `GIT_ALLOW_PROTOCOL`, so **no ssh process is ever started** — the hole was in the answer, not in the boundary. | **Fixed here.** `transport 'ssh' not allowed` is classified as `AUTH_FAILED` with `SSH_NOT_SUPPORTED_MESSAGE`, and any other `transport '…' not allowed` as `REMOTE_UNREACHABLE` (`git/write.ts:219`, `:175`, `:179`); the two docstrings that claimed "refused before a process starts" now say what actually happens. Pinned by `workspaceGitHardening.test.ts`. |
+| F1 | An `ssh` remote was reported as `GIT_UNAVAILABLE` / "git refused the command", while the schema, `runner.ts` and `write.ts` all promised `AUTH_FAILED`. Measured: git itself refuses the transport (`fatal: transport 'ssh' not allowed`) because of `GIT_ALLOW_PROTOCOL`, so **no ssh process is ever started** — the hole was in the answer, not in the boundary. | **Fixed.** On a hosted server `transport 'ssh' not allowed` is classified as `REMOTE_TRANSPORT_UNSUPPORTED` with `SSH_NOT_SUPPORTED_MESSAGE` (REACTORY-302016408/20270101/2877480512 — `AUTH_FAILED` says a credential was refused, and here nothing was connected to), and any other `transport '…' not allowed` as `REMOTE_UNREACHABLE`; the two docstrings that claimed "refused before a process starts" now say what actually happens. Pinned by `workspaceGitHardening.test.ts`. |
+| F2 | The runner pinned `GIT_ALLOW_PROTOCOL=file:https:http` and `GIT_SSH_COMMAND='ssh -F /dev/null …'` unconditionally, so on a **desktop install** (server on the user's own machine, as the user) an ssh remote was refused *and* the pinned ssh command discarded the user's `~/.ssh/config` (`Host github.com` → `IdentityFile`) — a terminal `git pull` worked while the service's did not. | **Fixed** (REACTORY-302016408/20270101/2877480512). The policy is deployment-aware (`git/transport.ts`): desktop allows `ssh` and sets no `GIT_SSH_COMMAND`. Measured on this machine: `runGitWrite` fetch of `git@github.com:reactorynet/reactory-express-server.git` succeeds with `IS_DESKTOP_INSTALL=true` and is refused with `fatal: transport 'ssh' not allowed` without it. Pinned by `transport.test.ts`, `runner.test.ts` and `workspaceGitHardening.test.ts`. |
 | F2 | `REACTOR_WORKSPACE_ROOT` was documented nowhere a hosted operator would look (`config/reactory/env.sample` is not tracked in this repository). | **Fixed here** — §2 of this page, and the fallback behaviour is stated. |
 | F3 | The feature had no flag: a tenant could not turn it off, and there was no single switch for the UI. | **Fixed here** — §4. |
 | F4 | The in-process mutex and the rate limiter are **per server process**: a second process on one host has its own lock and its own window. | **Accepted and documented** (§6, and `git/rateLimit.ts:1-12`). A shared lock would need a store the git runner does not have. |
@@ -263,9 +277,13 @@ fail if it regressed.
   location.
 - **No individual files in a workspace** (D1). `folders` only — Reactory adds no
   keys to the file, and a single-file entry is not a thing a workspace can hold.
-- **No SSH keys** (D2). Git auth is an HTTPS token in the wallet. A remote that
-  needs ssh cannot be used (`AUTH_FAILED`), and no code path accepts a key, a key
-  path or an ssh config path.
+- **No SSH keys stored by the server** (D2). Hosted git auth is an HTTPS token
+  in the wallet; an ssh remote cannot be used there
+  (`REMOTE_TRANSPORT_UNSUPPORTED`), and no code path accepts a key, a key path or
+  an ssh config path. A desktop install (`IS_DESKTOP_INSTALL=true`) is the
+  exception by scope rather than by rule: the server runs on the user's own
+  machine as the user, so ssh uses their own config and agent — the server still
+  stores no key and still takes none from a client.
 - **No commit, merge, rebase, stash or conflict-resolution UI.** The git surface
   is: read state, list branches, pull (`--ff-only` or `--rebase`), push (never
   forced), create a branch, check one out, delete one (local and remote). A

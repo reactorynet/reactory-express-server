@@ -105,9 +105,44 @@ describe('remoteWebUrl / safeRemoteUrl (D2 — no credentials leave the server)'
     ].join('\n');
 
     expect(parseRemotes(output)).toEqual([
-      { name: 'origin', webUrl: 'https://github.com/reactory/server' },
-      { name: 'upstream', webUrl: 'https://github.com/reactory/upstream', url: 'https://github.com/reactory/upstream.git' },
+      { name: 'origin', webUrl: 'https://github.com/reactory/server', protocol: 'https' },
+      {
+        name: 'upstream',
+        webUrl: 'https://github.com/reactory/upstream',
+        url: 'https://github.com/reactory/upstream.git',
+        protocol: 'https',
+      },
     ]);
+  });
+
+  it('names the transport of each remote — both spellings of ssh, and a local path', () => {
+    const output = [
+      'origin\tgit@github.com:reactorynet/reactory-express-server.git (fetch)',
+      'origin\tgit@github.com:reactorynet/reactory-express-server.git (push)',
+      'upstream\tssh://git@github.com/reactory/upstream.git (fetch)',
+      'mirror\t/srv/git/mirror.git (fetch)',
+      '',
+    ].join('\n');
+
+    expect(parseRemotes(output)).toEqual([
+      // An scp-like remote has no scheme: `protocol` has to be read from the colon.
+      { name: 'origin', webUrl: 'https://github.com/reactorynet/reactory-express-server', protocol: 'ssh' },
+      { name: 'upstream', webUrl: 'https://github.com/reactory/upstream', protocol: 'ssh' },
+      { name: 'mirror', webUrl: null, protocol: 'file' },
+    ]);
+  });
+
+  it('reports `protocol: ssh` whatever this deployment allows — that is what sshAllowed is for', () => {
+    const saved = process.env.IS_DESKTOP_INSTALL;
+    try {
+      // A hosted server refuses to USE the remote, but its address is still ssh.
+      process.env.IS_DESKTOP_INSTALL = 'false';
+      const [remote] = parseRemotes('origin\tgit@github.com:reactorynet/nope.git (fetch)\n');
+      expect(remote.protocol).toBe('ssh');
+    } finally {
+      if (saved === undefined) delete process.env.IS_DESKTOP_INSTALL;
+      else process.env.IS_DESKTOP_INSTALL = saved;
+    }
   });
 });
 
@@ -225,6 +260,7 @@ describe('aggregateGit', () => {
     dirty: false,
     changedCount: 0,
     remotes: [],
+    sshAllowed: false,
     ...overrides,
   });
 
@@ -234,14 +270,35 @@ describe('aggregateGit', () => {
 
   it('reports a single repository as that repository', () => {
     const only = info({ branch: 'feature', ahead: 2 });
-    expect(aggregateGit([{ git: null }, { git: only }])).toEqual(only);
+    // `sshAllowed` is the deployment's, so the roll-up re-reads it rather than
+    // taking the folder's copy — everything else is that repository's own.
+    expect(aggregateGit([{ git: null }, { git: only }])).toEqual({
+      ...only,
+      sshAllowed: process.env.IS_DESKTOP_INSTALL === 'true',
+    });
+  });
+
+  it('carries whether this deployment may use ssh, on the roll-up as on a folder', () => {
+    const saved = process.env.IS_DESKTOP_INSTALL;
+    try {
+      process.env.IS_DESKTOP_INSTALL = 'true';
+      const desktop = aggregateGit([{ git: info({ repositoryRoot: '/a' }) }, { git: info({ repositoryRoot: '/b' }) }]);
+      expect(desktop?.sshAllowed).toBe(true);
+
+      process.env.IS_DESKTOP_INSTALL = 'false';
+      const hosted = aggregateGit([{ git: info({ repositoryRoot: '/a' }) }, { git: info({ repositoryRoot: '/b' }) }]);
+      expect(hosted?.sshAllowed).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.IS_DESKTOP_INSTALL;
+      else process.env.IS_DESKTOP_INSTALL = saved;
+    }
   });
 
   it('rolls several repositories up: counts summed, dirty as any, remotes deduped, branch and head left null', () => {
     const result = aggregateGit([
-      { git: info({ repositoryRoot: '/a', ahead: 1, changedCount: 2, dirty: true, remotes: [{ name: 'origin', webUrl: 'https://x/a', url: 'https://x/a.git' }] }) },
+      { git: info({ repositoryRoot: '/a', ahead: 1, changedCount: 2, dirty: true, remotes: [{ name: 'origin', webUrl: 'https://x/a', url: 'https://x/a.git', protocol: 'https' }] }) },
       { git: info({ repositoryRoot: '/a', ahead: 9, changedCount: 9, dirty: true }) },
-      { git: info({ repositoryRoot: '/b', behind: 3, remotes: [{ name: 'origin', webUrl: 'https://x/a' }, { name: 'upstream', webUrl: 'https://x/b' }] }) },
+      { git: info({ repositoryRoot: '/b', behind: 3, remotes: [{ name: 'origin', webUrl: 'https://x/a', protocol: 'https' }, { name: 'upstream', webUrl: 'https://x/b', protocol: 'ssh' }] }) },
     ]);
 
     expect(result).toEqual({
@@ -256,9 +313,10 @@ describe('aggregateGit', () => {
       dirty: true,
       changedCount: 2,
       remotes: [
-        { name: 'origin', webUrl: 'https://x/a', url: 'https://x/a.git' },
-        { name: 'upstream', webUrl: 'https://x/b' },
+        { name: 'origin', webUrl: 'https://x/a', url: 'https://x/a.git', protocol: 'https' },
+        { name: 'upstream', webUrl: 'https://x/b', protocol: 'ssh' },
       ],
+      sshAllowed: process.env.IS_DESKTOP_INSTALL === 'true',
     });
   });
 });
@@ -358,14 +416,30 @@ describe('WorkspaceGitReader against real repositories', () => {
       head: mainHead.slice(0, 7),
       dirty: true,
       changedCount: 2,
-      remotes: [{ name: 'origin', webUrl: 'https://github.com/reactory/server' }],
+      remotes: [{ name: 'origin', webUrl: 'https://github.com/reactory/server', protocol: 'https' }],
+      sshAllowed: process.env.IS_DESKTOP_INSTALL === 'true',
     });
+  });
+
+  it('reports whether this deployment may use an ssh remote — true only on a desktop install', async () => {
+    const saved = process.env.IS_DESKTOP_INSTALL;
+    try {
+      process.env.IS_DESKTOP_INSTALL = 'true';
+      expect((await reader().info(repo))?.sshAllowed).toBe(true);
+      process.env.IS_DESKTOP_INSTALL = 'false';
+      expect((await reader().info(repo))?.sshAllowed).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.IS_DESKTOP_INSTALL;
+      else process.env.IS_DESKTOP_INSTALL = saved;
+    }
   });
 
   it('leaves the raw remote out when it carries a token (D2)', async () => {
     const info = await reader().info(repo);
 
-    expect(info?.remotes).toEqual([{ name: 'origin', webUrl: 'https://github.com/reactory/server' }]);
+    expect(info?.remotes).toEqual([
+      { name: 'origin', webUrl: 'https://github.com/reactory/server', protocol: 'https' },
+    ]);
     expect(JSON.stringify(info)).not.toContain('ghp_supersecrettoken');
   });
 
@@ -479,6 +553,7 @@ describe('WorkspaceGitReader against real repositories', () => {
       dirty: false,
       changedCount: 0,
       remotes: [],
+      sshAllowed: process.env.IS_DESKTOP_INSTALL === 'true',
     });
   });
 

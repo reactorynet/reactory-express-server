@@ -23,6 +23,12 @@
 import { execFile } from 'child_process';
 import path from 'path';
 import { WorkspaceError } from '../workspaceFile';
+import { gitTransportPolicy } from './transport';
+
+// The transport constants live in `transport.ts`, beside the policy that decides
+// which of them this deployment uses. Re-exported here because the runner is
+// what a reader of the hardening looks at first.
+export { GIT_ALLOWED_PROTOCOLS, GIT_ALLOWED_PROTOCOLS_DESKTOP, GIT_SSH_COMMAND } from './transport';
 
 export type GitRunner = (repoPath: string, args: string[]) => Promise<string>;
 
@@ -237,26 +243,6 @@ export const SAFE_WRITE_CONFIG = [
 export const GIT_WRITE_TIMEOUT_MS = 45_000;
 const GIT_WRITE_MAX_BUFFER = 2 * 1024 * 1024;
 
-/**
- * The transports a write may use. `GIT_ALLOW_PROTOCOL` makes git refuse any
- * other — `ssh`, `git://`, and above all a `ext::` style remote helper, which is
- * a command line. `file` covers a repository on this host's disk.
- */
-export const GIT_ALLOWED_PROTOCOLS = 'file:https:http';
-
-/**
- * Pinned so ssh can never be interactive, never read `~/.ssh/config` (whose
- * `ProxyCommand` is arbitrary command execution) and never offer a key: this
- * server holds no SSH key by decision D2.
- *
- * This is the second lock. The first is `GIT_ALLOW_PROTOCOL` below: git refuses
- * an `ssh` (or `git://`, or `ext::`) transport itself, before it would start
- * ssh — `fatal: transport 'ssh' not allowed` — and `write.ts` reports that as
- * `AUTH_FAILED`.
- */
-export const GIT_SSH_COMMAND =
-  'ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes';
-
 export interface IGitWriteOptions {
   /**
    * Extra environment for this one child — the askpass shim's path, and the
@@ -374,8 +360,14 @@ export function assertWriteArgs(args: string[]): void {
  * Run one git command that changes `repoPath` — through the same allow-list, the
  * same no-shell `execFile`, and the same bounded time and output as a read, but
  * with the settings a write needs: no hooks, no credential helper, no system or
- * global config, no transport this server has not allowed, no ssh key, and no
- * prompt that could hang the request.
+ * global config, no transport this deployment has not allowed, and no prompt
+ * that could hang the request.
+ *
+ * The transport policy comes from `transport.ts` and is the one thing that
+ * differs by deployment: a hosted server is pinned to `file:https:http` with a
+ * non-interactive ssh command and holds no key (D2), while a desktop install
+ * (`IS_DESKTOP_INSTALL=true`) allows `ssh` and is given no `GIT_SSH_COMMAND` at
+ * all, so ssh uses the user's own config and agent.
  *
  * The environment a caller may add (`options.env`) only ever comes from
  * `credentials.ts`: the path of an askpass shim that exists for the length of
@@ -394,6 +386,8 @@ export const runGitWrite: GitWriteRunner = (repoPath, args, options = {}) =>
       return;
     }
 
+    const transport = gitTransportPolicy();
+
     execFile(
       'git',
       [...SAFE_WRITE_CONFIG, '-C', repoPath, ...args],
@@ -404,10 +398,18 @@ export const runGitWrite: GitWriteRunner = (repoPath, args, options = {}) =>
         env: {
           ...process.env,
           GIT_TERMINAL_PROMPT: '0',
+          // `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM` stay in both deployments:
+          // ssh takes its identity from ssh, not from git config, so a desktop
+          // user's `credential.helper = osxkeychain` is neither needed here nor
+          // allowed to run — a credential helper is a program this server did
+          // not choose.
           GIT_CONFIG_NOSYSTEM: '1',
           GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_ALLOW_PROTOCOL: GIT_ALLOWED_PROTOCOLS,
-          GIT_SSH_COMMAND,
+          GIT_ALLOW_PROTOCOL: transport.allowProtocol,
+          // A hosted server pins ssh non-interactive and blind to `~/.ssh/config`;
+          // a desktop install is given no `GIT_SSH_COMMAND` at all, so the user's
+          // own ssh config and agent supply the identity (see transport.ts).
+          ...(transport.sshCommand ? { GIT_SSH_COMMAND: transport.sshCommand } : {}),
           // A write needs the index lock, so the read runner's GIT_OPTIONAL_LOCKS=0
           // is deliberately not carried over.
           GIT_OPTIONAL_LOCKS: '1',

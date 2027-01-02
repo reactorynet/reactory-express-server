@@ -69,6 +69,17 @@ type ReactoryGitRemote {
   webUrl: String
   """The configured address, only when it holds nothing that could be a credential."""
   url: String
+  """
+  The transport the configured address names: `https`, `http`, `ssh`, `git`,
+  `file` (a path on this host) or `other` for an address in no shape this server
+  recognises — a remote helper such as `ext::…` is the case that matters.
+
+  Both spellings of ssh are recognised: `ssh://git@host/path` by its scheme, and
+  the scp-like `git@host:path` — which has no scheme at all — by its colon. An
+  ssh remote is `ssh` here whatever the deployment allows, so read it with
+  `ReactoryWorkspaceGitInfo.sshAllowed` before offering Pull or Push.
+  """
+  protocol: String
 }
 
 """
@@ -90,6 +101,20 @@ type ReactoryWorkspaceGitInfo {
   """Tracked changes plus untracked entries, as `git status` counts them."""
   changedCount: Int!
   remotes: [ReactoryGitRemote!]!
+  """
+  Whether this deployment may use an ssh remote.
+
+  True on a desktop install (`IS_DESKTOP_INSTALL=true`), where the server runs
+  on the user's own machine as the user and ssh is their own credential — the
+  same one a terminal `git push` uses. False on a hosted server, which holds no
+  ssh key by decision D2 and allows https token remotes only.
+
+  A deployment-level fact, not a property of this repository: it is the same on
+  every git reading. The client reads it beside `remotes[].protocol` to decide
+  whether Pull and Push can be offered for an ssh remote — on a desktop install
+  they stay enabled.
+  """
+  sshAllowed: Boolean!
 }
 
 """One branch of a repository: a local branch, or a remote-tracking branch."""
@@ -169,9 +194,14 @@ The codes a git mutation (WP-07) adds:
 - `CONFLICT` — a merge, cherry-pick or revert is in progress and must be resolved
 - `OPERATION_IN_PROGRESS` — `index.lock`, a rebase, or a second mutation on the same
   repository while the first is still running
-- `AUTH_FAILED` — the remote wants a credential, the credential was refused, the
-  wallet entry named by `credentialRef` cannot be read, or the remote needs ssh
-  (this server supports https tokens only)
+- `AUTH_FAILED` — the remote wants a credential, the credential was refused, or
+  the wallet entry named by `credentialRef` cannot be read. A credential the
+  remote itself refused; an ssh remote on a hosted server is not this
+- `REMOTE_TRANSPORT_UNSUPPORTED` — the remote needs a transport this deployment
+  does not allow: an ssh remote on a hosted server, which holds no ssh key (a
+  desktop install allows ssh, so it never answers this for an ssh remote). The
+  connection is never attempted — `details` carries git's own
+  `fatal: transport 'ssh' not allowed`
 - `REMOTE_UNREACHABLE` — the remote could not be reached, or is not a repository
 - `RATE_LIMITED` — too many git mutations in the last minute for this user
 
