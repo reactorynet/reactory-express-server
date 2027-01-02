@@ -806,6 +806,41 @@ const routes: Reactory.Routing.IReactoryRoute[] = [
       workflowId: "${route.workflowId}",
     },
   },
+
+  // Workflow Programmes explorer (`core.WorkflowProgrammeExplorer@1.0.0`,
+  // shipped by reactory-pwa-client PR #204).
+  //
+  // USER is deliberately in the roles: the `programme(programmeId)` /
+  // `programmes(...)` queries carry no `@auth` directive, read access is decided
+  // in `WorkflowProgrammeService.authoriseRead` (the owner — any signed-in user
+  // — or an administrative role). The ADMIN/WORKFLOW_* - only roles of the
+  // routes above would hide the page from an ordinary programme owner.
+  //
+  // These two routes were reached by runtime means only (addApplicationRoute),
+  // which does not survive a reseed of the desired-state config; they are the
+  // source of truth from here on.
+  {
+    key: "workflows-programmes",
+    title: "Workflow Programmes",
+    path: "/workflows/programmes",
+    exact: true,
+    public: false,
+    roles: ["USER", "ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"],
+    componentFqn: "core.WorkflowProgrammeExplorer@1.0.0",
+  },
+
+  {
+    key: "workflow-programme-detail",
+    title: "Workflow Programme",
+    path: "/workflows/programmes/:programmeId",
+    exact: true,
+    public: false,
+    roles: ["USER", "ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"],
+    componentFqn: "core.WorkflowProgrammeExplorer@1.0.0",
+    componentProps: {
+      programmeId: "${route.programmeId}",
+    },
+  },
   // Communicator email-template editor (communicator.EmailTemplates@1.0.0).
   // Opt-in per client; see the note on the export in defaultRoutes.
   communicatortemplatesroute,

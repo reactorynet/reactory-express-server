@@ -201,6 +201,26 @@ const MainMenu: Reactory.UX.IReactoryMenuConfig = {
           icon: "edit_document",
           roles: ["USER"],
         },
+        {
+          // Workflow Programmes explorer (core.WorkflowProgrammeExplorer@1.0.0).
+          // Same roles as the parent entry and its sibling child: the programme
+          // queries carry no `@auth`, read access is owner-or-admin and is
+          // decided in WorkflowProgrammeService.authoriseRead.
+          //
+          // This entry must live here, in the seed config: `synchronizeMenus`
+          // replaces a menu's `entries` from config on every server start, so a
+          // row pushed straight into the `reactory_menus` collection is lost on
+          // the next reconcile.
+          //
+          // `icon: "hub"` matches the WorkflowCommander's Programmes action.
+          // The label is an i18n key like every other entry in this file; the
+          // strings for it are added by the reactory-data companion ticket.
+          ordinal: 2,
+          title: "reactory:reactory.menu.workflows-programmes",
+          link: "/workflows/programmes",
+          icon: "hub",
+          roles: ["USER"],
+        },
       ],
     },
     {
