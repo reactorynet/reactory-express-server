@@ -124,6 +124,20 @@ const REACTORY_CONFIG: Reactory.Server.IReactoryClientConfig = {
       enabled: true,
       value: true,
       roles: ['ADMIN', 'DEVELOPER'],
+    },
+    {
+      // Workspace + git (WP-11). OFF unless the tenant sets it: while it is off
+      // the server refuses every git call and every workspace write with
+      // FEATURE_DISABLED, and `readWithGit` returns git: null so no badge is
+      // drawn and no git action offered. `enabled` must be explicitly true —
+      // the embedded ReactoryFeatureFlagValue schema defaults it to false.
+      //
+      // `roles` mirrors the flag's declared viewer permission; the entry only
+      // reaches a user whose membership roles include one of them.
+      feature: 'core.WorkspaceGit@1.0.0',
+      enabled: true,
+      value: true,
+      roles: ['USER', 'ADMIN'],
     }
   ]
 };
